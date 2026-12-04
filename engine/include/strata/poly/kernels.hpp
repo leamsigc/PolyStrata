@@ -31,6 +31,14 @@ void gemv_set(const float* const* w, const float* const* x, float* const* y, con
 /// for each group of rows_per_x outputs.  It sums in another order than gemv_f32, so a row does not come out
 /// to the last bit as it does there.  Throws std::runtime_error.
 void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows);
+#if defined(STRATA_GPU_METAL)
+bool mm_rows_active(int64_t cols);
+bool gemm_bf16(const uint16_t* w, const float* x, const void* x_h, void* scratch_h, size_t scratch_bytes,
+               float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
+void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows, void* stream);
+#else
+inline bool mm_rows_active(int64_t) { return false; }
+#endif
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
@@ -234,6 +242,18 @@ void scale_expert_rows(const float* gate_up, float* out, int n, int rows, const 
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
+#if defined(STRATA_GPU_METAL)
+bool situ_half_rows(const float* gate_up, void* out_h, int n, int rows, float beta, float lb, void* stream,
+                    const ExpertScales* scales = nullptr);
+bool swiglu_clamp_half_rows(const float* gate_up, void* out_h, int n, int rows, float limit, void* stream,
+                            const ExpertScales* scales = nullptr);
+bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* stream,
+                     const ExpertScales* scales = nullptr);
+#else
+inline bool situ_half_rows(const float*, void*, int, int, float, float, void*, const ExpertScales* = nullptr) { return false; }
+inline bool swiglu_clamp_half_rows(const float*, void*, int, int, float, void*, const ExpertScales* = nullptr) { return false; }
+inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertScales* = nullptr) { return false; }
+#endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
 /// code calls it (Engine::situ_beta_); the kernel is inkling2.cu's, and Metal has none.
@@ -286,10 +306,18 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
 /// lacks and goes on with its own, the host computes those and answers, and the card waits for the answer only where
 /// it adds their sum.  Its fields are each a cache line from the others'.
 constexpr int kBellJobs = 128;
+/// One ping-pong slot for deferred CPU experts (--defer-rank >= 0): [0..n_imm) run immediately for the current layer,
+/// [n_imm..n_imm+n_def) run asynchronously while the card advances and are merged at the next MoE step.
+struct BellDeferSlot {
+    int32_t layer, n_imm, n_def, rows;
+    int32_t e[kBellJobs];
+    int32_t row[kBellJobs];
+    float w[kBellJobs];
+};
 struct ExpertBell {
     volatile uint32_t ring;    ///< the card's rings so far; a new value is a new job
     uint32_t pad0[15];
-    volatile uint32_t ack;     ///< the ring the host (or second card) has answered
+    volatile uint32_t ack;     ///< the ring the host (or second card) has answered (immediate share under deferral)
     uint32_t pad1[15];
     volatile uint32_t abort;   ///< the host gave up: every wait ends at once
     uint32_t pad2[15];
@@ -297,6 +325,9 @@ struct ExpertBell {
     int32_t e[kBellJobs];      ///< their ids
     int32_t row[kBellJobs];    ///< each job's token row (0..rows-1)
     float w[kBellJobs];        ///< their router weights
+    alignas(64) volatile uint32_t ack_def;   ///< the ring whose deferred share the host has finished writing
+    uint32_t pad3[15];
+    BellDeferSlot dslot[2];    ///< ping-pong job descriptions indexed by (ring_seq & 1)
 };
 /// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
 /// under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the rings;
@@ -305,6 +336,17 @@ void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int
                const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+/// Doorbell ring with Expert Deferral: misses whose min rank across the call's rows is >= defer_from go into the
+/// deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending deferred ring)
+/// is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g. the last MoE layer).
+void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
+                     int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
+                     uint32_t* seq, void* stream, int rows = 1);
+/// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
+/// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
+/// seq[3] = 0, seq[1] = 0.
+void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,
+                    const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream);
 /// Pokes bell->ack = seq from a CUDA/HIP stream after its preceding D2H writes are visible to the peer.
 void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
 /// copy2() with a third run.  CUDA and HIP only.

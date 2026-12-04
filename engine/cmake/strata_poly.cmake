@@ -17,6 +17,21 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_guesses_test src/poly/guesses_test.cpp src/spec/draft_policy.cpp)
   target_include_directories(poly_guesses_test PRIVATE include)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
+  add_executable(poly_cold_budget_test src/poly/cold_budget_test.cpp)
+  target_include_directories(poly_cold_budget_test PRIVATE include)
+  add_test(NAME poly_cold_budget_test COMMAND poly_cold_budget_test)
+  add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
+  target_include_directories(poly_vram_budget_test PRIVATE include)
+  add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
+  add_executable(poly_cpu_topology_test src/poly/cpu_topology_test.cpp)
+  target_include_directories(poly_cpu_topology_test PRIVATE include)
+  add_test(NAME poly_cpu_topology_test COMMAND poly_cpu_topology_test)
+  add_executable(poly_cover_rollback_order_test src/poly/cover_rollback_order_test.cpp)
+  target_include_directories(poly_cover_rollback_order_test PRIVATE include)
+  add_test(NAME poly_cover_rollback_order_test COMMAND poly_cover_rollback_order_test)
+  add_executable(sparse_logits_test src/poly/sparse_logits_test.cpp)
+  target_include_directories(sparse_logits_test PRIVATE src/poly)
+  add_test(NAME sparse_logits_test COMMAND sparse_logits_test)
 
 endif()
 
@@ -275,6 +290,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(poly_bell_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME poly_bell_test COMMAND poly_bell_test)
   set_tests_properties(poly_bell_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # Expert Deferral: doorbell ping-pong deferral, disabled parity, window min_rank and Inkling 2 linear f_conv
+  add_executable(poly_defer_test src/poly/defer_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
+  target_include_directories(poly_defer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                    ${_strata_gpu_include_directories})
+  target_link_libraries(poly_defer_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME poly_defer_test COMMAND poly_defer_test)
+  set_tests_properties(poly_defer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the fused residual sum, RMS norm and Q8_1 quantization against the three launches; needs a card, run by hand
   add_executable(poly_norm_q8_test src/poly/norm_q8_test.cu src/poly/kernels.cu)
   target_include_directories(poly_norm_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -316,6 +338,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_include_directories(poly_inkling2_kvq8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
   target_link_libraries(poly_inkling2_kvq8_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+                                                        ${_strata_gpu_runtime_target})
+  # Inkling 2's Q4_0 attention caches (--kv q4_0): stores and readers against the host; needs a card, run by hand
+  add_executable(poly_inkling2_kvq4_test src/poly/inkling2_kvq4_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
+  target_include_directories(poly_inkling2_kvq4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${_strata_gpu_include_directories})
+  target_link_libraries(poly_inkling2_kvq4_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
                                                         ${_strata_gpu_runtime_target})
   # DeepSeek V4's hyper-connection read for a batch against the rows one at a time; needs a card, run by hand
   add_executable(poly_hc_test src/poly/hc_test.cu src/poly/kernels.cu)
@@ -437,6 +465,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
+  # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
+  add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(tmac_bench PRIVATE strata_quant Threads::Threads)
   # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand
   if(TARGET ggml-base)
     add_executable(poly_mxfp4_test src/poly/mxfp4_test.cu)

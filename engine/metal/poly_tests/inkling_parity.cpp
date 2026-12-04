@@ -131,10 +131,12 @@ struct AttnCase {
     int rows, pos, window, ring, extent;
     bool at;
     bool batch = false;   ///< ink_attend_batch(): the matrix units' kernel, q and the weights in fp16
+    int nh = 6;
+    int fmt = 0;          ///< 0 fp16, 1 fp8, 2 q8_0, 3 q4_0
 };
 
 int attention(const AttnCase& c) {
-    const int nh = 6, nkv = 2, dim = 128, nrel = 16, per = nh / nkv;
+    const int nh = c.nh, nkv = 2, dim = 128, nrel = 16, per = nh / nkv;
     const int cells = c.ring ? c.ring : c.pos + c.rows;
     const float scale = 1 / std::sqrt(float(dim));
     auto q = values((size_t) c.rows * nh * dim, .6f), r = values((size_t) c.rows * nh * nrel, .4f),
@@ -142,8 +144,65 @@ int attention(const AttnCase& c) {
          gate = values((size_t) c.rows * nh * dim, 2.f);
     auto kf = values((size_t) cells * nkv * dim, .8f), vf = values((size_t) cells * nkv * dim, 1.1f);
     for (size_t i = 0; i < kf.size(); ++i) kf[i] += 0.2f * std::cos(float(i) * 0.013f);
-    std::vector<uint16_t> kh(kf.size()), vh(vf.size());
-    for (size_t i = 0; i < kf.size(); ++i) kh[i] = to_half(kf[i]), vh[i] = to_half(vf[i]);
+    const size_t row_b = c.fmt == 0 ? size_t(nkv) * dim * 2
+                       : c.fmt == 1 ? ink_kv8_row(nkv, dim)
+                       : c.fmt == 2 ? ink_kvq8_row(nkv, dim)
+                                    : ink_kvq4_row(nkv, dim);
+    Buffer Q(q), R(r), SK(sink), B(bias), G(gate), K(size_t(cells) * row_b), V(size_t(cells) * row_b),
+        O((size_t) c.rows * nh * dim * 4), SC(4 * 1024), AT(2 * c.rows * 8), Q8(kernels::native_q8_1_bytes(nh * dim));
+    std::vector<float> kd(kf.size()), vd(vf.size());
+    if (c.fmt == 0) {
+        std::vector<uint16_t> kh(kf.size()), vh(vf.size());
+        for (size_t i = 0; i < kf.size(); ++i) {
+            kh[i] = to_half(kf[i]); vh[i] = to_half(vf[i]);
+            kd[i] = from_half(kh[i]); vd[i] = from_half(vh[i]);
+        }
+        K.put(kh.data(), kh.size() * 2);
+        V.put(vh.data(), vh.size() * 2);
+    } else {
+        // Store through ink_clips (exercises GPU quantization) and decode on CPU for exact reference!
+        Buffer KF(kf), VF(vf);
+        InkClips cl;
+        cl.x[0] = KF.as(), cl.x[1] = VF.as();
+        cl.dim[0] = cl.dim[1] = dim;
+        cl.heads[0] = cl.heads[1] = nkv;
+        cl.thr[0] = 1e6f; cl.rms[1] = true; cl.eps = 1e-6f;
+        cl.cache[0] = K.as<uint16_t>(); cl.cache[1] = V.as<uint16_t>();
+        cl.rows = cells; cl.ring = 0;
+        cl.kv8 = (c.fmt == 1); cl.kvq8 = (c.fmt == 2); cl.kvq4 = (c.fmt == 3);
+        ink_clips(cl, nullptr);
+        auto e4m3 = [](uint8_t u) -> float {
+            uint32_t s = uint32_t(u >> 7) << 31, e = (u >> 3) & 15u, m = u & 7u;
+            if (e == 0u) return m ? std::ldexp(float(m), -9) * (s ? -1.f : 1.f) : 0.f;
+            if (e == 15u && m == 7u) return NAN;
+            uint32_t bits = s | ((e + 120u) << 23) | (m << 20);
+            float f; std::memcpy(&f, &bits, 4); return f;
+        };
+        auto dec = [&](const std::vector<uint8_t>& raw, std::vector<float>& out) {
+            for (int row = 0; row < cells; ++row) {
+                const uint8_t* rp = raw.data() + size_t(row) * row_b;
+                for (int h = 0; h < nkv; ++h)
+                    for (int i = 0; i < dim; ++i) {
+                        const size_t idx = (size_t(row) * nkv + h) * dim + i;
+                        if (c.fmt == 1) {
+                            float sc; std::memcpy(&sc, rp + size_t(nkv) * dim + size_t(h) * 4, 4);
+                            out[idx] = e4m3(rp[size_t(h) * dim + i]) * sc;
+                        } else if (c.fmt == 2) {
+                            uint16_t sh; std::memcpy(&sh, rp + size_t(nkv) * dim + ((size_t(h) * dim + i) >> 5) * 2, 2);
+                            out[idx] = float(int8_t(rp[size_t(h) * dim + i])) * from_half(sh);
+                        } else {
+                            const size_t blk = (size_t(h) * dim + i) >> 5;
+                            uint16_t sh; std::memcpy(&sh, rp + size_t(nkv) * dim / 2 + blk * 2, 2);
+                            const uint8_t byte = rp[blk * 16 + (i & 15)];
+                            const int qv = ((i & 31) < 16 ? (byte & 15) : (byte >> 4)) - 8;
+                            out[idx] = float(qv) * from_half(sh);
+                        }
+                    }
+            }
+        };
+        dec(K.read<uint8_t>(size_t(cells) * row_b), kd);
+        dec(V.read<uint8_t>(size_t(cells) * row_b), vd);
+    }
     std::vector<float> ref((size_t) c.rows * nh * dim);
     for (int t = 0; t < c.rows; ++t) {
         const long p = c.pos + t, lo = c.window > 0 ? std::max<long>(0, p - c.window + 1) : 0;
@@ -155,7 +214,7 @@ int attention(const AttnCase& c) {
                 const size_t cell = size_t(c.ring ? j % c.ring : j);
                 double d = 0;
                 for (int i = 0; i < dim; ++i)
-                    d += double(q[((size_t) t * nh + h) * dim + i]) * scale * from_half(kh[(cell * nkv + g) * dim + i]);
+                    d += double(q[((size_t) t * nh + h) * dim + i]) * scale * kd[(cell * nkv + g) * dim + i];
                 const long dist = p - j;
                 if (dist < c.extent)
                     for (int i = 0; i < nrel; ++i) d += double(r[((size_t) t * nh + h) * nrel + i]) * bias[dist * nrel + i];
@@ -169,7 +228,7 @@ int attention(const AttnCase& c) {
                 const size_t cell = size_t(c.ring ? j % c.ring : j);
                 const double w = std::exp(sc[size_t(j - lo)] - m);
                 total += w;
-                for (int i = 0; i < dim; ++i) acc[i] += w * from_half(vh[(cell * nkv + g) * dim + i]);
+                for (int i = 0; i < dim; ++i) acc[i] += w * vd[(cell * nkv + g) * dim + i];
             }
             for (int i = 0; i < dim; ++i) {
                 const size_t at = ((size_t) t * nh + h) * dim + i;
@@ -177,10 +236,6 @@ int attention(const AttnCase& c) {
             }
         }
     }
-    Buffer Q(q), R(r), SK(sink), B(bias), G(gate), K(kh.size() * 2), V(vh.size() * 2), O(ref.size() * 4),
-        SC(4 * 1024), AT(2 * c.rows * 8), Q8(kernels::native_q8_1_bytes(nh * dim));
-    K.put(kh.data(), kh.size() * 2);
-    V.put(vh.data(), vh.size() * 2);
     std::vector<long long> at(2 * (size_t) c.rows);
     for (int t = 0; t < c.rows; ++t) at[2 * t] = c.pos + t;
     AT.put(at.data(), at.size() * 8);
@@ -190,6 +245,7 @@ int attention(const AttnCase& c) {
     a.pos = c.at ? 0 : c.pos, a.at = c.at ? AT.as<long long>() : nullptr, a.room = c.at ? c.pos + c.rows : 0;
     a.rows = c.rows, a.n_head = nh, a.n_kv = nkv, a.dim = dim, a.n_rel = nrel, a.extent = c.extent;
     a.window = c.window, a.ring = c.ring, a.scale = scale;
+    a.kv8 = (c.fmt == 1); a.kvq8 = (c.fmt == 2); a.kvq4 = (c.fmt == 3);
     if (c.rows == 1) a.q8 = Q8.as();
     if (c.batch) {
         strata::gpu::metal::set_optimize(true);
@@ -554,6 +610,241 @@ int loopcd_extrap() {
     return bad;
 }
 
+int defer_add() {
+    const int ch = 2304, taps = 4, rows = 4;
+    const float norm = 1.0f / std::sqrt(float(taps + 1));
+    const auto def0 = values((size_t) rows * ch, 0.7f);
+    const auto dst0 = values((size_t) rows * ch, 1.3f);
+    const auto w0 = values((size_t) ch * taps, 0.5f);
+    const auto st0 = values((size_t) (taps - 1) * ch, 0.9f);
+    const unsigned snap_bits = 0b0101u;  // after row 0 and row 2
+    const size_t snap_stride = (size_t) (taps - 1) * ch + 64;
+    const auto sn0 = values(2 * snap_stride, 0.4f);
+
+    // 1) exact f_conv injection + state + snapshot patch (and pinned host def buffer, matching Engine::h_cpu_def_)
+    float* h_def = nullptr;
+    if (strata::gpu::malloc_host(&h_def, def0.size() * sizeof(float)) != strata::gpu::kSuccess) {
+        std::printf("ink_defer_add: malloc_host failed\n");
+        return 1;
+    }
+    std::memcpy(h_def, def0.data(), def0.size() * sizeof(float));
+    Buffer D(dst0), W(w0), ST(st0), SN(sn0);
+    ink_defer_add(h_def, D.as(), W.as(), ST.as(), SN.as(), snap_stride, snap_bits, ch, taps, rows, nullptr);
+
+    std::vector<float> dst_ref = dst0, st_ref = st0, sn_ref = sn0;
+    for (int c = 0; c < ch; ++c) {
+        for (int t = 0; t < rows; ++t) {
+            float acc = 0.0f;
+            for (int k = 0; k < taps && k <= t; ++k) acc += def0[(size_t) (t - k) * ch + c] * w0[(size_t) c * taps + (taps - 1 - k)];
+            dst_ref[(size_t) t * ch + c] += (def0[(size_t) t * ch + c] + acc) * norm;
+        }
+        const int keep = taps - 1;
+        for (int k = 0; k < keep; ++k) {
+            const int u = rows - keep + k;
+            if (u >= 0) st_ref[(size_t) k * ch + c] += def0[(size_t) u * ch + c];
+        }
+        const int snap_rows[2] = {1, 3};
+        for (int s = 0; s < 2; ++s) {
+            for (int k = 0; k < keep; ++k) {
+                const int u = snap_rows[s] - keep + k;
+                if (u >= 0) sn_ref[(size_t) s * snap_stride + (size_t) k * ch + c] += def0[(size_t) u * ch + c];
+            }
+        }
+    }
+    int bad = compare(D.read(dst_ref.size()), dst_ref, "ink_defer_add exact dst", 1e-4f) +
+              compare(ST.read(st_ref.size()), st_ref, "ink_defer_add exact state", 1e-4f) +
+              compare(SN.read(sn_ref.size()), sn_ref, "ink_defer_add exact snap", 1e-4f);
+
+    // 2) naive fo injection (prev_w == nullptr)
+    Buffer D2(dst0);
+    ink_defer_add(h_def, D2.as(), nullptr, nullptr, nullptr, 0, 0, ch, taps, rows, nullptr);
+    std::vector<float> dst_fo = dst0;
+    for (size_t i = 0; i < dst_fo.size(); ++i) dst_fo[i] += def0[i];
+    bad += compare(D2.read(dst_fo.size()), dst_fo, "ink_defer_add naive", 1e-5f);
+
+    // 3) multi-sequence ink_defer_add_rows (4 independent sequences)
+    Buffer D3(dst0);
+    Buffer S0(st0), S1(st0), S2(st0), S3(st0);
+    InkStateRows sr{};
+    sr.p[0] = S0.as(), sr.p[1] = S1.as(), sr.p[2] = S2.as(), sr.p[3] = S3.as();
+    ink_defer_add_rows(h_def, D3.as(), W.as(), sr, ch, taps, rows, nullptr);
+    std::vector<float> dr_ref = dst0;
+    std::vector<std::vector<float>> sr_ref(rows, st0);
+    for (int t = 0; t < rows; ++t) {
+        for (int c = 0; c < ch; ++c) {
+            const size_t idx = (size_t) t * ch + c;
+            dr_ref[idx] += def0[idx] * (1.0f + w0[(size_t) c * taps + (taps - 1)]) * norm;
+            sr_ref[(size_t) t][(size_t) (taps - 2) * ch + c] += def0[idx];
+        }
+    }
+    bad += compare(D3.read(dr_ref.size()), dr_ref, "ink_defer_add_rows dst", 1e-4f) +
+           compare(S0.read(st0.size()), sr_ref[0], "ink_defer_add_rows st0", 1e-4f) +
+           compare(S1.read(st0.size()), sr_ref[1], "ink_defer_add_rows st1", 1e-4f) +
+           compare(S2.read(st0.size()), sr_ref[2], "ink_defer_add_rows st2", 1e-4f) +
+           compare(S3.read(st0.size()), sr_ref[3], "ink_defer_add_rows st3", 1e-4f);
+
+    strata::gpu::free_host(h_def);
+    return bad;
+}
+
+int dflash2_metal() {
+    int bad = 0;
+    const int E = 2304, nb = 8, nd = 7, taps = 2, group = 16, groups = E / group, dyn_row = 2 * taps * groups;
+    // 1. ds2_cat
+    const size_t stride = (size_t) nb * E + 64;
+    const auto tap = values(4 * stride, 1.0f);
+    Buffer Tap(tap), Cat((size_t) nb * 4 * E * 4);
+    ds2_cat(Tap.as(), stride, E, nb, Cat.as(), nullptr);
+    std::vector<float> cat_ref((size_t) nb * 4 * E);
+    for (int t = 0; t < nb; ++t)
+        for (int k = 0; k < 4; ++k)
+            for (int i = 0; i < E; ++i)
+                cat_ref[((size_t) t * 4 + k) * E + i] = tap[(size_t) k * stride + (size_t) t * E + i];
+    bad += compare(Cat.read(cat_ref.size()), cat_ref, "ds2_cat", 0.0f);
+
+    // 2. ds2_block_in & ds2_conv (side 0 without acc, side 1 in-place with acc)
+    const auto x0 = values((size_t) nb * E, 1.0f), mask = values(E, 0.8f);
+    Buffer X(x0), M(mask);
+    ds2_block_in(X.as(), M.as(), E, nb, nullptr);
+    std::vector<float> x_ref = x0;
+    for (int t = 1; t < nb; ++t)
+        for (int i = 0; i < E; ++i) x_ref[(size_t) t * E + i] = mask[i];
+    bad += compare(X.read(x_ref.size()), x_ref, "ds2_block_in", 0.0f);
+
+    const auto dyn = values((size_t) nb * dyn_row, 0.3f), base = values((size_t) 2 * taps * E, 0.4f);
+    const auto acc0 = values((size_t) nb * E, 0.9f);
+    Buffer Dyn(dyn), Base(base), Acc(acc0), Out((size_t) nb * E * 4);
+    ds2_conv(X.as(), Dyn.as(), dyn_row, Base.as(), 0, taps, group, E, nb, nullptr, Out.as(), nullptr);
+    std::vector<float> conv_ref((size_t) nb * E, 0.0f);
+    for (int t = 0; t < nb; ++t)
+        for (int c = 0; c < E; ++c) {
+            float s = 0.0f;
+            for (int j = 0; j < taps && j <= t; ++j)
+                s += (base[(size_t) j * E + c] + dyn[(size_t) t * dyn_row + j * groups + c / group]) *
+                     x_ref[(size_t) (t - j) * E + c];
+            conv_ref[(size_t) t * E + c] = s;
+        }
+    bad += compare(Out.read(conv_ref.size()), conv_ref, "ds2_conv side 0", 1e-4f);
+    ds2_conv(Out.as(), Dyn.as(), dyn_row, Base.as(), 1, taps, group, E, nb, Acc.as(), Acc.as(), nullptr);
+    std::vector<float> acc_ref = acc0;
+    for (int t = 0; t < nb; ++t)
+        for (int c = 0; c < E; ++c) {
+            float s = acc0[(size_t) t * E + c];
+            for (int j = 0; j < taps && j <= t; ++j)
+                s += (base[(size_t) (taps + j) * E + c] + dyn[(size_t) t * dyn_row + (taps + j) * groups + c / group]) *
+                     conv_ref[(size_t) (t - j) * E + c];
+            acc_ref[(size_t) t * E + c] = s;
+        }
+    bad += compare(Acc.read(acc_ref.size()), acc_ref, "ds2_conv side 1 acc", 1e-4f);
+
+    // 3. ds_attend with R = 32 (8 block rows x 4 query heads per kv head)
+    const int heads = 32, kvh = 8, hd = 128, cap = 64, pos0 = 20;
+    const auto q = values((size_t) nb * heads * hd, 0.5f);
+    const auto k_f = values((size_t) cap * kvh * hd, 0.5f), v_f = values((size_t) cap * kvh * hd, 0.5f);
+    std::vector<uint16_t> kh(k_f.size()), vh(v_f.size());
+    for (size_t i = 0; i < k_f.size(); ++i) kh[i] = to_half(k_f[i]), vh[i] = to_half(v_f[i]);
+    std::vector<long long> tags(cap, -1);
+    for (int p = 0; p < pos0 + nb; ++p) tags[p % cap] = p;
+    Buffer Q(q), KH(kh.size() * 2), VH(vh.size() * 2), TG(tags.size() * 8),
+        Part(ds_attend_floats(kvh) * 4), Att((size_t) nb * heads * hd * 4);
+    KH.put(kh.data(), kh.size() * 2);
+    VH.put(vh.data(), vh.size() * 2);
+    TG.put(tags.data(), tags.size() * 8);
+    const float scale = 1.0f / std::sqrt(float(hd));
+    ds_attend(Q.as(), KH.as<uint16_t>(), VH.as<uint16_t>(), TG.as<long long>(), cap, DsPos{nullptr, pos0}, 16, nb,
+              heads, kvh, scale, Part.as(), Att.as(), nullptr);
+    std::vector<float> att_ref((size_t) nb * heads * hd, 0.0f);
+    const int lo = pos0 - 16;
+    for (int t = 0; t < nb; ++t)
+        for (int h = 0; h < heads; ++h) {
+            const int g = h / (heads / kvh);
+            std::vector<double> sc(pos0 + nb - lo);
+            double mx = -1e30;
+            for (int p = lo; p < pos0 + nb; ++p) {
+                double d = 0;
+                for (int i = 0; i < hd; ++i)
+                    d += (double) q[((size_t) t * heads + h) * hd + i] *
+                         from_half(kh[((size_t) (p % cap) * kvh + g) * hd + i]);
+                d *= scale;
+                sc[(size_t) (p - lo)] = d;
+                mx = std::max(mx, d);
+            }
+            double z = 0;
+            for (double& x : sc) z += (x = std::exp(x - mx));
+            for (int i = 0; i < hd; ++i) {
+                double acc = 0;
+                for (int p = lo; p < pos0 + nb; ++p)
+                    acc += sc[(size_t) (p - lo)] / z * from_half(vh[((size_t) (p % cap) * kvh + g) * hd + i]);
+                att_ref[((size_t) t * heads + h) * hd + i] = float(acc);
+            }
+        }
+    bad += compare(Att.read(att_ref.size()), att_ref, "ds_attend R=32 (8x4)", 2e-4f);
+
+    // 4. ds2_topk + ds2_select
+    const int n_tok = 4096, rank = 256;
+    const auto logits = values((size_t) nd * n_tok, 8.0f);
+    Buffer Log(logits), Tki(nd * 16 * 4), Tkv(nd * 16 * 4), Ptki(nd * kDs2TopKSplits * 16 * 4),
+        Ptkv(nd * kDs2TopKSplits * 16 * 4);
+    ds2_topk(Log.as(), n_tok, n_tok, nd, Tki.as<int32_t>(), Tkv.as(), Ptki.as<int32_t>(), Ptkv.as(), nullptr);
+    const auto got_i = Tki.read<int32_t>(nd * 16);
+    const auto got_v = Tkv.read(nd * 16);
+    int top_bad = 0;
+    for (int r = 0; r < nd; ++r) {
+        std::vector<std::pair<float, int>> row(n_tok);
+        for (int v = 0; v < n_tok; ++v) row[v] = {logits[(size_t) r * n_tok + v], v};
+        std::partial_sort(row.begin(), row.begin() + 16, row.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        for (int k = 0; k < 16; ++k)
+            if (got_i[r * 16 + k] != row[k].second || got_v[r * 16 + k] != row[k].first) ++top_bad;
+    }
+    std::printf("ds2_topk 7x4096: %s (%d mismatches)\n", top_bad ? "FAIL" : "ok", top_bad);
+    bad += top_bad > 0;
+
+    const auto gate = values((size_t) nd * rank, 0.5f);
+    const auto pcb_f = values((size_t) n_tok * rank, 0.3f), scb_f = values((size_t) n_tok * rank, 0.3f);
+    std::vector<uint16_t> pcb(pcb_f.size()), scb(scb_f.size());
+    auto to_bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return uint16_t(u >> 16);
+    };
+    auto from_bf16 = [](uint16_t b) {
+        uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    for (size_t i = 0; i < pcb.size(); ++i) pcb[i] = to_bf16(pcb_f[i]), scb[i] = to_bf16(scb_f[i]);
+    const long long anchor_v = 42;
+    Buffer Gate(gate), Pcb(pcb.size() * 2), Scb(scb.size() * 2), Anc(8), Pick(nd * sizeof(Likeliest));
+    Pcb.put(pcb.data(), pcb.size() * 2);
+    Scb.put(scb.data(), scb.size() * 2);
+    Anc.put(&anchor_v, 8);
+    ds2_select(Tki.as<int32_t>(), Tkv.as(), Gate.as(), rank, Pcb.as<uint16_t>(), Scb.as<uint16_t>(), nd,
+               Anc.as<long long>(), 30.0f, n_tok, Pick.as<Likeliest>(), nullptr);
+    const auto picks = Pick.read<Likeliest>(nd);
+    int prev = (int) anchor_v, sel_bad = 0;
+    for (int s = 0; s < nd; ++s) {
+        float sc[16];
+        int best = 0;
+        for (int k = 0; k < 16; ++k) {
+            const int cand = got_i[s * 16 + k];
+            float dot = 0.0f;
+            for (int r = 0; r < rank; ++r)
+                dot += from_bf16(pcb[(size_t) prev * rank + r]) * gate[(size_t) s * rank + r] *
+                       from_bf16(scb[(size_t) cand * rank + r]);
+            sc[k] = 30.0f * std::tanh((got_v[s * 16 + k] + dot) / 30.0f);
+            if (k > 0 && (sc[k] > sc[best] || (sc[k] == sc[best] && cand < got_i[s * 16 + best]))) best = k;
+        }
+        const int want_tok = got_i[s * 16 + best];
+        if (picks[s].token != want_tok) ++sel_bad;
+        prev = want_tok;
+    }
+    std::printf("ds2_select 7 steps: %s (%d mismatches)\n", sel_bad ? "FAIL" : "ok", sel_bad);
+    bad += sel_bad > 0;
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -567,11 +858,23 @@ int main() {
     bad += attention({"ink_attend: 4 tokens, positions on the card, a ring", 4, 500, 128, 136, 128, true});
     bad += attention({"ink_attend_batch: 100 tokens after 300", 100, 300, 0, 0, 64, false, true});
     bad += attention({"ink_attend_batch: 70 tokens, a window of 128 in a ring", 70, 500, 128, 198, 128, false, true});
+    // Native fp8 / q8_0 / q4_0 + ring > 0 + per = 4, 8 GQA
+    for (int fmt : {1, 2, 3}) {
+        const char* nm = fmt == 1 ? "fp8" : fmt == 2 ? "q8_0" : "q4_0";
+        bad += attention({nm, 1, 700, 256, 260, 256, false, false, 6, fmt});
+        bad += attention({nm, 4, 2400, 0, 0, 128, false, false, 6, fmt});
+        bad += attention({nm, 70, 500, 128, 198, 128, false, true, 6, fmt});
+    }
+    bad += attention({"ink_attend: per=4 GQA", 1, 2400, 0, 0, 128, false, false, 8, 0});
+    bad += attention({"ink_attend: per=8 GQA", 4, 2400, 0, 0, 128, false, false, 16, 0});
+    bad += attention({"ink_attend_batch: per=8 GQA", 70, 500, 128, 198, 128, false, true, 16, 0});
     bad += convolutions(5) + convolutions(40);
     bad += conv_mixes(1, 1) + conv_mixes(1, 3) + conv_mixes(4, 1) + conv_mixes(4, 3);
     bad += qkv();
     bad += situ_gates();
     bad += loopcd_extrap();
+    bad += defer_add();
+    bad += dflash2_metal();
     std::printf("%s\n", bad ? "FAILED" : "all passed");
     return bad != 0;
 }

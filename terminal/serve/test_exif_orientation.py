@@ -96,9 +96,15 @@ class DecoderAllowlist(unittest.TestCase):
             return real(*a, **kw)
 
         data = self.sample("WEBP")
+        # Non-JPEG with EXIF Orientation=6 so _jpeg_exif_rotated returns None
+        # and Vision._exif_rotated exercises its Pillow formats=PICTURE_FORMATS fallback.
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        fallback_img = self.sample("WEBP", exif=exif)
+        self.assertIsNone(Vision._jpeg_exif_rotated(fallback_img))
         with mock.patch.object(Image, "open", spy):
             Vision.normalize(data)
-            Vision._exif_rotated(jpeg((8, 8), 6))
+            self.assertTrue(Vision._exif_rotated(fallback_img))
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(f and "JPEG2000" not in f and "JPEG" in f for f in seen), seen)
 

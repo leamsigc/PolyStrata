@@ -3,14 +3,25 @@
 Back to [README.md](../../README.md)
 
 **Inkling 2 Mini** by Thinking Machines: a file of 9 to 18 GB. It is experimental here. It has run on Linux with an
-RTX 5090, on Windows with an 8 GB laptop card and on a Mac with an M5 Ultra (a beta there). It
+RTX 4090 D (24 GB) and an RTX 5090, on Windows with an 8 GB laptop card and on a Mac with an M5 Ultra (a beta there). It
 reads pictures too. Its 24 layers of weights run as 48: the twelve in the middle run three
 times for every token. Forty of the 48 look back 1,024 tokens only, so a long conversation takes little VRAM:
 32,768 bytes a token.
 
 ## How fast is it?
 
-Measured on an RTX 5090 (32 GB) with a Xeon Platinum 8470Q (25 vCPU) and 90 GB of RAM, on Linux. The card holds
+Measured on an RTX 4090 D (24 GB) with a Xeon Gold 6330 and 62 GB of RAM on Linux (`python polystrata.py benchmark --model <id> --prompt-tokens 24000`, three runs after warm-up; the card holds every expert of all four sizes, and the default drafter is `Inkling-2-Mini-DFlash2-mix.safetensors`):
+
+| Size | Drafter | Writes answers (median / fastest) | Writes after a 24K prompt | Reads a 24K prompt (median / fastest) | Peak VRAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **UD-Q4_K_XL** (24 GB default) | DFlash2 (default) | 219.6 / 220.5 tokens/s | 180.3 tokens/s | 3,103 / 3,106 tokens/s | 20.9 GiB |
+| **GSQ-RCO IQ3_S** | DFlash2 (default) | 255.2 / 257.1 tokens/s | 192.5 tokens/s | 4,202 / 4,202 tokens/s | 15.1 GiB |
+| **UD-Q3_K_XL** | DFlash2 (default) | 256.0 / 268.2 tokens/s | 192.1 tokens/s | 3,273 / 3,284 tokens/s | 17.1 GiB |
+| **UD-Q2_K_XL** | DFlash2 (default) | 238.4 / 239.0 tokens/s | 197.7 tokens/s | 3,904 / 3,905 tokens/s | 12.7 GiB |
+| **UD-Q4_K_XL** | `--no-draft` | 140.6 / 140.9 tokens/s | 117.0 tokens/s | 3,105 / 3,106 tokens/s | 19.3 GiB |
+| **GSQ-RCO IQ3_S** | `--no-draft` | 151.5 / 151.5 tokens/s | 124.3 tokens/s | 4,213 / 4,218 tokens/s | 13.2 GiB |
+
+Earlier comparison without speculative decoding on an RTX 5090 (32 GB) with a Xeon Platinum 8470Q (25 vCPU) and 90 GB of RAM, on Linux. The card holds
 every expert of all three sizes. Each run writes 256 tokens, the most likely one each time, at a 32K context, and each
 number is the range of three runs.
 
@@ -245,7 +256,14 @@ the bus once for the group instead of once for every call and every pass of the 
 a 32K context.
 `--kv fp8` needs an NVIDIA card from Ampere on. `--kv q8_0` saves about the same (Q8_0 blocks: 8-bit codes and a
 16-bit scale for every 32 values) without FP8 hardware: checked on Turing by its kernel test; ran on AMD Windows
-([#347](https://github.com/simplexai-labs/PolyStrata/issues/347), RX 9070 XT up to 256K/512K); a Mac refuses it. Both are opt-in and change the answers slightly.
+([#347](https://github.com/simplexai-labs/PolyStrata/issues/347), RX 9070 XT up to 256K/512K); a Mac refuses it. Both are opt-in and change the answers slightly. Setup takes both as `--kv q8_0` and `--kv fp8` and writes
+them into the model's run config; on a card without FP8 hardware (RTX 20, AMD) it says so and leaves `--kv fp8` out.
+`--kv q4_0` keeps them in 4 bits (Q4_0 blocks: 4-bit codes and a 16-bit scale for every 32 values), 576 bytes a row
+where fp8 takes 1,056. Like `--kv fp8` it needs an NVIDIA card from Ampere on, since only the flash kernel reads a
+prompt from it; AMD and Mac refuse it. Measured on an RTX 5050 8 GB (PCIe 3.0 x8, Ryzen 5 5500, 32 GB) with the
+IQ4_NL file at a 200K context: 1,144 experts in VRAM at load where fp8 had 1,100, writing 40.1 tok/s in a short chat
+(fp8 39.5) and 26.1 after a 73,625-token prompt (fp8 25.1), reading that prompt at 884 tok/s (fp8 886). The gain grows
+with the context, as the caches take more VRAM. Opt-in; its codes round the keys and values more than fp8 or q8_0.
 With `--kv q8_0`, `STRATA_KV_INT8=1` (the name of Kolibri's opt-in) takes the attention scores of a written token that
 reads 32,768 keys or more (only the full-attention layers' tokens do) by `__dp4a`, with the queries quantized to Q8_0
 codes too. Written tokens are a token alone (the prompt's last token is read so too) or a window of guessed ones; the
@@ -271,16 +289,18 @@ and without it (`--no-draft` at setup):
 
 Given the 128 tokens the CUDA engine wrote after a 4,526-token prompt (UD-Q3_K_XL), it picks the same most likely token
 at 126 of the 128 steps. UD-Q2_K_XL has run there too (73 tokens/s in the short chat). UD-Q4_K_XL has not been measured
-on a Mac. Pictures are read on the Mac's CPU, because the picture tower has no Metal kernels: a screenshot read as 984
-rows took 3.4 s.
+on a Mac. Pictures run on Apple Silicon Metal by default through `strata-vision` (about 29x faster than CPU on an M5
+Ultra: a 1,012-row screenshot dropped from 3.55 s on CPU to 122 ms on Metal, and a 676-row invoice from 1.93 s to 66 ms,
+cosine similarity 0.999998; pass `--vision cpu` to keep vision on CPU). Multi-batch serving (`--batch 2` and `--batch 4`)
+runs on Metal as well, reaching 106.9 and 142.9 aggregate tokens/s on IQ3_S (+34% and +79% over a single stream).
 
 ## What you need
 
 | | |
 | --- | --- |
 | **Graphics card** | One **NVIDIA** card with **8 GB of VRAM or more**. It has run on an RTX 5090 (32 GB) and on an RTX 4070 Laptop (8 GB). About 3.7 GB are taken before any expert at a 32K context. Or an **Apple Silicon Mac** (beta): it has run on an M5 Ultra. |
-| **RAM** | About **21, 17 or 13 GB** beside an 8 GB card for UD-Q4_K_XL, UD-Q3_K_XL and UD-Q2_K_XL, the installer's estimate. A 32 GB card holds any of them whole. On a Mac, setup takes UD-Q3_K_XL from 32 GB of unified memory and UD-Q2_K_XL below that. |
-| **Disk** | 9.5 to 18.0 GB (the model file and its 0.4 GB DSpark drafter). |
+| **RAM** | About **21, 15, 17 or 13 GB** beside an 8 GB card for UD-Q4_K_XL, IQ3_S, UD-Q3_K_XL and UD-Q2_K_XL, the installer's estimate. A 32 GB card holds any of them whole (a 12 or 16 GB card holds IQ3_S whole). On a Mac, setup takes IQ3_S from 24 GB of unified memory and UD-Q2_K_XL below that. |
+| **Disk** | 9.7 to 18.2 GB (the model file and its 0.55 GB DFlash2 drafter). |
 | **System** | Linux or Windows 10 / 11, and a current NVIDIA driver; or macOS 15 or newer. |
 
 **AMD (HIP), experimental, not ready:** the engine builds for RDNA3 and RDNA4 (gfx1100, gfx1200, gfx1201). It has run
@@ -300,15 +320,138 @@ RX 9060 XT on Linux ([#309](https://github.com/simplexai-labs/PolyStrata/issues/
 
 Not run yet: `--expert-gpu` on two cards (built but not run), `--layer-split`
 on two unequal cards (below; it has run on two RTX 2070 Super), UD-Q4_K_XL on the 8 GB card and UD-Q4_K_XL on a Mac.
-Pictures go through Unsloth's mmproj-F16.gguf, read on the CPU (`--vision cpu`) or the card; on a Mac, on the CPU.
-Setup downloads the DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB) and enables `--draft-model` by default on
+Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA or Apple Silicon Metal) or on the CPU (`--vision cpu`).
+Setup downloads the DFlash2 drafter (`Inkling-2-Mini-DFlash2-mix.safetensors`, 0.55 GB) and enables `--draft-model` by default on
 a Mac or an NVIDIA card that holds all of the model's experts (`--no-draft` or `--mtp off` at setup leaves it off; on a
 card that holds only part of the experts it stays off by default so it does not crowd out cached experts, and `--mtp on`
 opts in; it is also left off on AMD, with `--layer-split`, and when `"parallel"` is 2 or more). Several requests at once (`"parallel"`, see [BATCHING.md](../BATCHING.md))
-are opt-in on an NVIDIA card (up to 16 slots), not with the draft file, not with `--layer-split` and not on AMD. With
-`--tail-skip` (setup's small-card flags) a chat's answer can then depend on the other chats writing at the same time.
-On a Mac the engine takes one request at a time for this model, and the installer writes `"parallel": 1` there. Its
+are opt-in on NVIDIA cards and Apple Silicon Macs (up to 16 slots), not with the draft file, not with `--layer-split` and not on AMD. With
+`--tail-skip` (setup's small-card flags) a chat's answer can then depend on the other chats writing at the same time. Its
 license is Apache 2.0.
+
+**DFlash2 and DSpark drafters (`--draft-model`).** `strata-poly` runs DFlash2 drafters on both CUDA and Metal from either
+SafeTensors (`Inkling-2-Mini-DFlash2-mix.safetensors` with mixed I8/NVFP4 weights, or raw BF16 `model.safetensors`) or GGUF
+(with `selector_hidden.weight`), and stays compatible with both Unsloth's original DSpark GGUF (`dspark-Inkling-2-Mini-Q8_0.gguf`)
+and newer `markov_w2` / `ctx_mix` DSpark files. For target models with Q8_0, Q4_K, or Q5_K output heads, the DFlash2 head is
+scored from 2-bit copies of the output matrix (about 150 MB of extra GPU memory; `STRATA_DS2_SCREEN=0` disables it) with an
+optional vocabulary shortlist (`STRATA_DS2_SHORTLIST=<file.u32>`). At decode time, AngelSpec D-cut adapts the verified block length
+online from drafter confidence (`STRATA_DCUT=0` disables it) and greedy decode fuses verification acceptance with the next block
+proposal in a single device sync on CUDA (`STRATA_SINGLE_SYNC=0` disables it; opt-in on Metal with `STRATA_SINGLE_SYNC=1`), keeping exact greedy token parity with drafting off.
+
+## Reading a prompt faster on an NVIDIA card: the NVFP4 expert tile
+
+Inkling 2 Mini's UD-Q4_K_XL stores the experts of layers 0 to 19 as NVFP4. A prompt's expert products turn each weight
+block into FP16 in shared memory before the tensor cores multiply it, and two changes make that cheaper:
+
+- The conversion handles eight values at a time (one table lookup for four codes, one FP16 product with the scale)
+  where it took one value at a time, and no longer recomputes the scale for every value. It gives the same FP16 values
+  (`iq_dequant_f16_test` now checks NVFP4 against ggml's values exactly), so nothing else changes.
+- `STRATA_PF_WMMA2=1` (off by default) takes NVFP4 experts through the 128 weight rows x 64 prompt rows tile that
+  IQ2_S and IQ4_NL already had: 32 KB of shared memory and 122 registers a thread, two blocks a multiprocessor, where
+  the default tile takes 85 KB (gate and up) or 52 KB (down) and 241 registers and runs one. On the cases of
+  `gemm_nvfp4_grouped_test` its output is bit for bit the default tile's.
+
+Measured on an RTX 4060 8 GB (PCIe 4.0 x8), Core i9-12900H, UD-Q4_K_XL, a prompt of this repository's C++ source cut to
+the token counts below, default `--prompt-batch`, `strata-poly` built from this branch's parent for the baseline
+(runs alternated, tokens per second):
+
+| Prompt | Baseline | Conversion change | + `STRATA_PF_WMMA2=1` |
+| --- | ---: | ---: | ---: |
+| 2,048 tokens, three runs | 468.8 to 472.1 | 508.6 to 509.7 | 583.9 to 591.9 |
+| 7,580 tokens | 591.2 | 671.7 | 867.2 |
+
+The decode speed of 512 tokens did not change (41.8 and 42.0 tokens/s on the baseline, 42.0 to 42.2 with the conversion
+change, three runs, and 42.2 with `STRATA_PF_WMMA2=1`, three runs). The expert products took 1.65 s of a 2,048-token prompt, 1.42 s after the conversion change
+and 0.74 s with the second tile (Nsight Systems, one run each). What is left is mostly the 22.8 GB of copies the card's
+missing experts need and 0.5 s of the window where neither a kernel nor a copy runs. With `--stage-ring 1`
+(which overlaps those copies with the multiplications) the same prompt read at 627 to 630 tokens/s and
+the 7,580-token one at 882. Not run: other cards, other models, HIP.
+
+## Reading a prompt faster on an NVIDIA card: pinned copies for the experts the prompt sends out
+
+On a card that holds only part of the experts, the engine keeps a pinned copy of the ones outside VRAM (the mirror) and
+the card copies a prompt's missing experts from it. A prompt also takes VRAM from the expert cache, for its buffers and a
+wider staging buffer, and the cached experts of the least value go out to make room. An expert that left with no spare
+slot in the mirror to be copied into had no pinned copy, and every batch of the prompt then staged it from the mapped
+file through a host copy, with the card idle: on an RTX 4060 8 GB with UD-Q4_K_XL, 30 to 41 of the 64 experts of a
+staging round in each of the last three layers, and three calls of 160 to 300 ms (513 MB in the longest) in a
+2,048-token prompt.
+
+The experts that will go out are now given their pinned copy when the mirror is made, ranked as the cache ranks them, so
+they are staged by the card's own copy and leave with no copy from the card. It takes about the RAM the prompt takes VRAM
+(2.0 GiB more, 12.2 GiB of pinned memory in all for this model on that card, and 0.8 s more at load) and is left out when
+the mirror and 4 GiB more do not fit in the free RAM. `STRATA_POLY_MIRROR_LENT=0` turns it off.
+
+Measured on an RTX 4060 8 GB (PCIe 4.0 x8), Core i9-12900H, UD-Q4_K_XL, a prompt of this repository's C++ source cut to
+the token counts below, default settings, three runs of the 2,048-token prompt (tokens per second):
+
+| Prompt | `STRATA_POLY_MIRROR_LENT=0` | Default |
+| --- | ---: | ---: |
+| 2,048 tokens | 467.8 to 469.5 | 500.9 to 501.1 |
+| 7,580 tokens, one run | 589.7 | 605.1 |
+
+Decode of 512 tokens did not slow (42.1 tokens/s on the unmodified build, 42.5 to 42.6 with this change, three runs
+each). Not run: other cards, other models, a card that holds every expert (nothing leaves it), HIP (no mirror there).
+
+## Reading a prompt faster on a card that holds only part of the experts
+
+On a card that holds only part of the experts, a prompt batch copies every expert it lacks through the staging buffer, and
+the card multiplies them once they are there; with one buffer the copy of the next layer cannot start until the layer
+before has read it, so the multiplications wait on the copies for a third of a long prompt. `STRATA_POLY_STAGE_RING=1`
+(`--stage-ring 1`) splits the same buffer into two halves: each round is copied while the one before it is multiplied,
+and the next layer's first rounds are copied under this layer's last. It takes no more VRAM, it is off by default, and
+it works from `--stage-ahead` tokens (1,024) a batch. Where a layer's next batch finds its experts in the halves, as in a
+prompt of several batches, it copies nothing.
+
+Measured on an RTX 4060 (8 GB, PCIe 4.0 x8) with a Core i9-12900H and 30 GB of RAM, on Linux (CUDA 13.4, sm_89), UD-Q4_K_XL (1,001
+of 3,072 experts on the card), the prompt read cold with one token written, in tokens/s (the same two tokens written each time):
+
+| Prompt | `--prompt-batch` | Default | `--stage-ring 1` |
+| --- | ---: | ---: | ---: |
+| 512 tokens | 1,024 | 254-258 | 252-256 (not engaged under 1,024 a batch) |
+| 2,048 tokens | 1,024 | 534-539 | 607-612 |
+| 2,048 tokens | 2,048 | 616 | 745 |
+| 7,580 tokens | 1,024 | 689-695 | 722 |
+| 7,580 tokens | 2,048 | 840 | 885 |
+
+A larger `--prompt-batch` reads a long prompt faster by itself (7,580 tokens: 695 to 840 at 2,048) but each token of it costs
+1.4 MiB of VRAM, which the expert cache gives up (1,001 experts at 1,024, 842 at 2,048, 527 at 4,096), so the ring is the part
+that costs nothing. With the experts' cache frozen (`--expert-swaps 0`) 40 tokens written after the 2,048-token prompt are the
+same with and without it. Not measured: a card that holds every expert (nothing is staged there), a CPU share of the
+experts, a Mac, an AMD card (the code is the same, not built), and `--layer-split`.
+
+## A new install starts from the experts the model picks most
+
+On a card that holds only part of the experts, the engine fills the expert cache with the ones its profile counts as
+used most (`--expert-profile`, a file of `layer expert count` lines that the engine adds to as it routes). Setup copies a
+profile into the pack the first time it prepares one, and for Inkling 2 Mini there was none, so a new install began
+with a cache chosen by no counts and learned its profile from the first answers. `terminal/data/expert-profile-inkling-mini.txt`
+is now that first profile.
+
+It was made on the Q4_K_XL file: 29 windows of 1,100 tokens, each read as a prompt with 96 tokens then written, from this
+repository's own files, of different kinds: its English documentation (8 windows), CUDA and C++ sources (8), Python (4), the
+README in seven other languages (6) and JSON data (3), 13.3 million picks in all. The files the measurements below read
+are not among them: `docs/models/inkling.md`, `terminal/strata_control/`, the web pages of `terminal/` and the C++ of the
+engine's `poly` directory.
+
+Measured on an RTX 4060 8 GB (PCIe 4.0 x8), Core i9-12900H, 30 GB RAM, the Q4_K_XL file, the engine built from this
+branch's parent, one run each, with the profile (`--expert-profile` on a copy of it) and without. Four of the prompts are 2,048 tokens, read cold, 200 tokens then written;
+the fifth is the 20 tokens of a short chat turn, 300 then written. For comparison, the profile the engine learned on one
+user's own answers:
+
+| Prompt | Experts on the card, none / this / learned | Prompt, tokens/s: none / this / learned | Writing, tokens/s: none / this / learned |
+| --- | --- | --- | --- |
+| 2,048 tokens of `docs/models/inkling.md` | 1,001 / 1,129 / 1,123 | 463.6 / 524.9 / 525.8 | 38.4 / 38.4 / 38.0 |
+| 2,048 tokens of Python (`strata_control`) | 1,001 / 1,129 / 1,123 | 468.3 / 523.8 / 526.3 | 37.4 / 37.5 / 37.4 |
+| 2,048 tokens of HTML and JavaScript (`terminal/`) | 1,001 / 1,129 / 1,123 | 470.3 / 522.7 / 526.2 | 39.5 / 38.6 / 38.1 |
+| 2,048 tokens of C++ (the engine's `poly` directory) | 1,001 / 1,129 / 1,123 | 468.5 / 526.9 / 529.2 | 37.4 / 38.1 / 37.5 |
+| 20 tokens, a chat turn | 1,001 / 1,129 / 1,123 | 24.6 / 36.0 / 35.8 | 40.6 / 40.7 / 40.4 |
+
+A long prompt reads about 12% faster, a short one about 46% (0.81 s to 0.56 s), and writing is the same within what one
+run of 200 tokens varies (the share of picks served from the card went from 81.6% to 85.1% on the chat turn). The cache
+holds more experts because the engine ranks them by picks a byte, which with a profile favours the 4.3 MiB NVFP4 experts
+over the 8.1 MiB Q8_0 ones of the last four layers. Load took 1 to 3.5 s longer in the runs where I timed it (13.0 to 16.5
+s with a profile). The 13.6 and 9.1 GB sizes read the same profile; it was not measured on them.
 
 ## Install
 
@@ -316,19 +459,23 @@ license is Apache 2.0.
 ./setup.sh --family inkling
 ```
 
-Add `--model UD-Q3_K_XL` or `--model UD-Q2_K_XL` for a smaller size.
+Add `--model IQ3_S`, `--model UD-Q3_K_XL` or `--model UD-Q2_K_XL` for a smaller size.
 
 ## Which model should I pick?
 
 | Size | What it is | Download | RAM beside an 8 GB card |
 | --- | --- | ---: | ---: |
-| **UD-Q4_K_XL** | 4-bit experts, 8-bit where they write ([Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)) | 18.0 GB | about 21 GB |
-| **UD-Q3_K_XL** | 3- and 4-bit experts mixed | 14.0 GB | about 17 GB |
-| **UD-Q2_K_XL** | 1- to 2-bit experts: the smallest | 9.5 GB | about 13 GB |
+| **UD-Q4_K_XL** | 4-bit experts, 8-bit where they write ([Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)) | 18.2 GB | about 21 GB |
+| **IQ3_S** | 3.5-bit GSQ-RCO mixed quantization ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)): fits 12 and 16 GB cards whole | 12.0 GB | about 15 GB |
+| **UD-Q3_K_XL** | 3- and 4-bit experts mixed ([Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)) | 14.2 GB | about 17 GB |
+| **UD-Q2_K_XL** | 1- to 2-bit experts: the smallest ([Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)) | 9.7 GB | about 13 GB |
 
-Each download includes the 0.4 GB DSpark draft model (`dspark-Inkling-2-Mini-Q8_0.gguf`), fetched from the top of the
-repository. The installer downloads the main files under the repository's `Mainline_Support` folder, the layout llama.cpp runs
-(`inkling2_loop`). The files at the top of the repository (architecture `inkling2`, for example UD-IQ3_XXS) are
+Each download includes the 0.55 GB DFlash2 draft model (`Inkling-2-Mini-DFlash2-mix.safetensors`). Existing DSpark GGUF
+files (`dspark-Inkling-2-Mini-Q8_0.gguf`, both Unsloth's original layout and ISTA-DASLab's `markov_w2` layout) remain
+supported via `--draft-model`. For the Unsloth sizes, the installer downloads the main files under the repository's `Mainline_Support`
+folder, the layout llama.cpp runs (`inkling2_loop`); `IQ3_S` is fetched directly from ISTA-DASLab's repository (already
+`inkling2_loop`, with a BF16 `token_embd` that stays memory-mapped on the host so only 9.52 GB of routed experts compete
+for VRAM). The files at the top of Unsloth's repository (architecture `inkling2`, for example UD-IQ3_XXS) are
 Unsloth's layout of the same weights: the engine reads them too. Setup takes them with `--gguf-dir` or
 `--custom-gguf`; the engine run by hand takes the file as its `--model`.
 `setup --custom-gguf <file>` also takes a quantization the installer does not offer (for example IQ4_NL) as a

@@ -1,8 +1,10 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -1282,6 +1284,34 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     const float g = fminf(row[i] * sc.x, limit);
     const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
+}
+
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "q8_1 block");
+
+__global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
+                                            float limit, ExpertScales s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float2 sc = row_scales(s, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(h, d, amax);
+    const size_t idx = size_t(blockIdx.y) * n + i;
+    q8[idx >> 5].qs[idx & 31] = q;
+    if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
 // swiglu_clamp_rows_kernel's values quantized where they are made, as gemm_iq_i8_quantize's kernel quantizes them
@@ -3251,6 +3281,7 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
+template <bool SIGMOID = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                const float* __restrict__ o_norm, int dim, float norm_eps) {
     __shared__ float part[8];
@@ -3258,7 +3289,8 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
+    const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
+    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
 }
 
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
@@ -4195,6 +4227,14 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                        const ExpertScales* scales) {
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit,
                                                                                 scales ? *scales : ExpertScales{});
+}
+
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(
+        gate_up, (Q81Block*) q8, n, limit, scales ? *scales : ExpertScales{});
 }
 
 void swiglu_clamp_i8_rows(const float* gate_up, void* xq, int n, int rows, float limit, void* stream,
@@ -5199,8 +5239,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
-    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && kq8.codes == nullptr &&
-        vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
+    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
+        kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
         const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH256_SMEM);
         if (e != cudaSuccess)
@@ -5426,9 +5466,10 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 }
 
 #ifdef STRATA_POLY_GDN_MMA
-bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
-                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                  float norm_eps, void* stream, bool snapshots) {
+template <bool SIGMOID>
+static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                              const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
+                              int rows, float norm_eps, void* stream, bool snapshots) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -5454,14 +5495,29 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
     return true;
+}
+
+bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                  float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                    stream, snapshots);
+}
+
+bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                   stream, snapshots);
 }
 #endif
 
-void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
-              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+template <bool SIGMOID>
+static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, float* snap, size_t stride, unsigned snaps) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
@@ -5481,7 +5537,21 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+              float* snap, size_t stride, unsigned snaps) {
+    gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                         stride, snaps);
+}
+
+void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+                      const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
+                      void* stream, float* snap, size_t stride, unsigned snaps) {
+    gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                        stride, snaps);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
@@ -5497,9 +5567,10 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
-                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                   float norm_eps, void* stream) {
+template <bool SIGMOID>
+static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                               const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                               int n_head, int k_heads, int rows, float norm_eps, void* stream) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step_seqs: a head of 32 to 256 values, in 32s");
     if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
@@ -5515,7 +5586,21 @@ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const
     case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
     default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                   float norm_eps, void* stream) {
+    gdn_step_seqs_impl<false>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                              stream);
+}
+
+void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                           int n_head, int k_heads, int rows, float norm_eps, void* stream) {
+    gdn_step_seqs_impl<true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                             stream);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

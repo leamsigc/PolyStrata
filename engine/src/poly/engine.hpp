@@ -115,6 +115,13 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
+    bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
+    int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
+    int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
+    std::string basinkv_index = "quest";    ///< BasinKV GPU block summary index: "quest" or "sphere" (--basinkv-index)
+    std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
+    float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
+    float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
@@ -524,6 +531,21 @@ protected:
     virtual void check_draft_block() {}
     /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
     virtual void load_drafter();
+    /// Optional external block drafter (e.g. DFlash2) loaded after dense weights and output_ are resident, before
+    /// block_guess_ and fill_expert_cache().
+    virtual void load_block_drafter() {}
+    /// Lifecycle hooks for external block drafters that track target hidden-state taps across calls.
+    virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_keep_replay(bool active) { (void) active; }
+    virtual void on_reset() {}
+    /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
+    virtual bool has_output_norm() const { return true; }
+    /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
+    virtual int draft_h_floats() const { return n_embd_; }
+    /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
+    virtual bool draft_h_from_residual() const { return false; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -562,6 +584,17 @@ protected:
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
     virtual void reset_call() {}
+    /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
+    virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
+    virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
+    virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
+    virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
+    virtual bool can_record(int n) const { (void) n; return true; }
+    virtual void on_before_capture() {}
+    virtual void on_end_capture() {}
+    virtual void on_graph_launch() {}
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -765,7 +798,7 @@ protected:
     void alloc();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
-    void draft_rows(const int32_t* tokens, int first, int n);
+    virtual void draft_rows(const int32_t* tokens, int first, int n);
     /// A window's guesses after `token` into h_block_ (block_n_ of them): the model's own layers over a block of
     /// block_mask() rows, or the family's drafter (own_blocks()).
     virtual void guess_block(int32_t token);
@@ -1145,8 +1178,10 @@ protected:
     /// experts' type, and ffn_down_exps.scale of its down product (load_moe())
     bool joined_scales_ = false;
     /// the cached experts' slots launches may take the kernels that keep more lanes busy (kernels::MmvqSlots::lanes):
-    /// the same bits.  Inkling 2 only, where they were measured.
+    /// the same bits.  Inkling 2 and Qwen4, where they were measured.
     bool lane_slots_ = false;
+    /// moe_card() fuses swiglu_clamp_rows with Q8_1 quantization directly into q8_ (bitwise native_quantize_q8_1).
+    bool swiglu_q8_ = false;
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
     /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.

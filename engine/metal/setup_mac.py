@@ -69,14 +69,19 @@ UD_SHARDS = {
 # Smaller architectures use strata-poly, not the fixed Qwen3.8 Metal window.
 # Keep their files, revisions, sizes and checksums in setup.py's single catalog.
 # The native port is opt-in through --family; the existing Qwen3.8 defaults stay unchanged.
-MAC_POLY_FAMILIES = tuple(f for f, d in S.FAMILIES.items() if d.get("engine") == "poly")
+def _shared_families() -> dict:
+    return {**S.FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}
+
+
+MAC_POLY_FAMILIES = tuple(f for f, d in _shared_families().items() if d.get("engine") == "poly")
 
 
 def smaller_model_catalog() -> dict:
     """The small strata-poly families available in the shared installer."""
     catalog = {}
+    shared = _shared_families()
     for family in MAC_POLY_FAMILIES:
-        fam = S.FAMILIES[family]
+        fam = shared[family]
         catalog[family] = {
             "title": fam["title"],
             "engine": "strata-poly",
@@ -105,7 +110,7 @@ for _family in ("qwen", "swift", "coder", "unsloth", "nvfp4"):
 def model_catalog() -> dict:
     """All installer choices, keyed by family and then quantization (never quant alone)."""
     result = {}
-    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES}.items():
+    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}.items():
         engine = "strata-q36" if family in S.OWN_PATH_FAMILIES else (
             "strata-poly" if fam.get("engine") == "poly" else "strata")
         models = fam["models"] if family in S.OWN_PATH_FAMILIES else S.family_models(family)
@@ -116,7 +121,7 @@ def model_catalog() -> dict:
 def model_shard_names(model: str, family: str | None = None) -> list[str]:
     """The chosen family's files in order (shard 1 first); ready packs use their manifest instead."""
     family = family or MAC_MODELS[model].get("family", "qwen")
-    fam = S.FAMILIES[family]
+    fam = _shared_families()[family]
     if family == "gyro":                                   # agentionai's one file (the n-gram table is inside it)
         return [S.model_file(fam, model, 1)]
     if fam.get("feed"):                                    # a model of the signed feed: its files as the feed names them
@@ -429,7 +434,7 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
 
 def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     """Shared GGUF catalog and server, with native strata-poly Metal kernels."""
-    fam = S.FAMILIES[a.family]
+    fam = _shared_families()[a.family]
     sizes = S.family_models(a.family)
     if a.model and a.model not in sizes:
         S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
@@ -517,10 +522,40 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     use_draft = draft_on and not (a.family == "inkling" and eff_parallel >= 2)
     base = d.get("hf", fam["hf"]).format(q=model)
     for file in files:
+        pin = fam["sha256"].get(file.name)
+        if (fam.get("arch") == "qwen4exp" and file.name.endswith("00002-of-00002.gguf")
+                and pin is not None and not a.gguf_dir and not file.is_file()):
+            # Share the identical 11.52 GB IQ4_NL or 21.76 GB Q8_0 PLE shard across Qwen4 tiers via hardlink
+            same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
+            other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                     if p.name in same_names and (S.done(p) or S.whole_shard(p))]
+            if other:
+                try:
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(other[0], file)
+                    S.mark(file)
+                    S.ok(f"{file.name} shared with {other[0].parent.name} (identical PLE shard)")
+                    S.verify_sha256(file, *pin)
+                    continue
+                except OSError:
+                    pass
         asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
-    if use_draft and d.get("draft_model"):
+    dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
+    if dflash2_on:
+        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        dflash2_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (fsize, fsha) in fam["dflash2_files"].items():
+            dst = dflash2_dir / fname
+            if not (dst.exists() and S.done(dst)):
+                if a.no_download_models:
+                    S.fail(f"model downloads disabled; missing DFlash2 drafter file: {dst}")
+                S.download(fam["dflash2_hf"] + fname, dst, f"DFlash2 drafter ({fname})")
+            S.verify_sha256(dst, fsize, fsha)
+        draft = dflash2_dir / "model.safetensors"
+        S.ok(f"DFlash2 drafter: {dflash2_dir}")
+    elif use_draft and d.get("draft_model"):
         draft_name = Path(d["draft_model"]).name
         draft = folder / draft_name
         if a.gguf_dir and not draft.is_file() and not getattr(a, "no_download_models", False):
@@ -552,7 +587,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_on and (d.get("draft") == "own" or fam.get("draft")):
+    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"):
         args.append("--no-draft")
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
@@ -565,9 +600,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"{flag} cannot be negative")
             args += [flag, str(value)]
     cfg = mac_config(exe, args, pack, f"{fam['name']}-{model.lower()}", tag, a.port or 8080)
+    if fam.get("arch"):
+        cfg["arch"] = fam["arch"]
     cfg["display_name"] = f"{fam['title']} {model}"
     if not draft_on:
         cfg["mtp"] = False
+    elif dflash2_on:
+        cfg["drafting"] = "dflash2"
     for key in ("host", "api_key"):
         if getattr(a, key):
             cfg[key] = getattr(a, key)
@@ -588,8 +627,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     P.apply_options(cfg["args"], a, previous)
     headers, why = P.read_headers([*files, *([draft] if draft and draft.suffix.lower() == ".gguf" else [])])
     if getattr(a, "poly_kv", None) == "q8_0" and (
-            not headers or headers[0].metadata.get("general.architecture") != "qwen35moe"):
-        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE GGUF header")
+            not headers or headers[0].metadata.get("general.architecture") not in ("qwen35moe", "qwen4exp")):
+        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE or Qwen4 GGUF header")
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
                           parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
@@ -715,7 +754,7 @@ def _feed_models(argv, interactive: bool) -> None:
 
 
 def main(argv=None) -> int:
-    given = argv if argv is not None else sys.argv[1:]
+    given = list(argv if argv is not None else sys.argv[1:])
     _feed_models(argv, not any(x in given for x in ("--yes", "--model", "--check", "--family")) and ("--setup" in given or not mac_configs()))   # (a plain start of an installed model reads nothing)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--list-models", action="store_true",
@@ -733,6 +772,8 @@ def main(argv=None) -> int:
     ap.add_argument("--host")
     ap.add_argument("--api-key")
     ap.add_argument("--draft-vocab", choices=list(S.DRAFT_VOCABS))
+    ap.add_argument("--drafter", choices=["mtp", "dflash2"], default=None,
+                    help="which drafter to use for Qwen4-35B-A3B (mtp = embedded MTP layer, dflash2 = external DFlash2 drafter)")
     ap.add_argument("--mtp", choices=["on", "off"])
     ap.add_argument("--no-browser", dest="browser", action="store_false", default=None)
     ap.add_argument("--data-dir")

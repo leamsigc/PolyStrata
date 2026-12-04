@@ -242,6 +242,11 @@ void scale_expert_rows(const float* gate_up, float* out, int n, int rows, const 
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
+#if !defined(STRATA_GPU_METAL)
+/// swiglu_clamp_rows fused with Q8_1 quantization directly into q8 (requires n % 32 == 0, bitwise native_quantize_q8_1).
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales = nullptr);
+#endif
 #if defined(STRATA_GPU_METAL)
 bool situ_half_rows(const float* gate_up, void* out_h, int n, int rows, float beta, float lb, void* stream,
                     const ExpertScales* scales = nullptr);
@@ -249,6 +254,9 @@ bool swiglu_clamp_half_rows(const float* gate_up, void* out_h, int n, int rows, 
                             const ExpertScales* scales = nullptr);
 bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* stream,
                      const ExpertScales* scales = nullptr);
+/// Fused unclamped SwiGLU + Q8_1 quantization over interleaved [rows, 2*n] gate|up rows (n a multiple of 32),
+/// writing contiguous Q8_1 blocks into `q` (identical to swiglu_clamp_rows(..., 0) + native_quantize_q8_1).
+void swiglu_rows_quantize_q8_1(const float* gate_up, void* q, int n, int rows, void* stream);
 #else
 inline bool situ_half_rows(const float*, void*, int, int, float, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool swiglu_clamp_half_rows(const float*, void*, int, int, float, void*, const ExpertScales* = nullptr) { return false; }
@@ -589,6 +597,14 @@ void shortconv_seqs(const float* bcx, const SeqStates& seqs, const float* w, flo
 void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                    float norm_eps, void* stream);
+/// Qwen4's GDN variant: identical to gdn_step() / gdn_step_seqs(), except the output gate is sigmoid(z) instead of
+/// silu(z).
+void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                      const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                      float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                           int n_head, int k_heads, int rows, float norm_eps, void* stream);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

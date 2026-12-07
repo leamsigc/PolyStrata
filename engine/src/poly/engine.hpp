@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "host_res_alloc.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -43,6 +44,7 @@ namespace strata::poly {
 
 class Shards;
 struct Likeliest;
+struct PoolClassPlan;
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
 /// The rows they hold are as they were, so a caller can end the answers that needed more and go on.
@@ -56,8 +58,9 @@ struct KvFull : std::runtime_error {
 /// quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same arithmetic,
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
-/// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+/// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
+/// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
 
 struct Options {
 #if defined(STRATA_GPU_METAL)
@@ -67,6 +70,9 @@ struct Options {
     std::string model;
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
+    std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"
+                                  ///< (worker_cpu_order()), or a list such as "2,4,6-9" (STRATA_POLY_PIN_WORKERS,
+                                  ///< --pin-workers; Linux)
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
@@ -89,6 +95,10 @@ struct Options {
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
                                   ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
+    bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
+                                  ///< wide while the read lasts, and a layer's experts go to one half while the next
+                                  ///< layer's are copied into the other, so the bus does not wait for the host to
+                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before)
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -122,6 +132,9 @@ struct Options {
     std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
     float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
+    bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
+                                  ///< disk through the Direct row reader (the Flash Next engine's own); by default the
+                                  ///< table is mapped on host, as before
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
@@ -133,6 +146,9 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
+                                  ///< terminal/data/draft_vocab.bin; qwen4exp); empty = off (byte-identical default)
+    bool draft_head_q4 = false;   ///< opt-in 4-bit (Q4_0) draft LM head copy (qwen4exp, CUDA/HIP; target head untouched)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -150,7 +166,11 @@ struct Options {
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
-    float loopcd_hidden = 0.f;    ///< Inkling 2: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
+    float loopcd_hidden = 0.f;    ///< Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
+    bool loopcd_set = false;      ///< true when --loopcd-hidden was explicitly supplied (lets 0 override adapter default)
+    std::string loop_adapter;     ///< Qwen4: opt-in Looped Qwen4 sidecar path (dir or .safetensors; empty = off)
+    int loop_passes = 0;          ///< Qwen4: override loop pass count T (--loop-passes / --loop-depth; 0 = adapter default)
+    std::string loopcd_ref;       ///< Qwen4: LoopCD-Hidden reference ("first" or "prev"; empty = adapter default)
     int prompt_int8 = -1;         ///< Inkling 2: its prompt products on the int8 tensor cores, as on Ampere, on Turing and
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
@@ -245,6 +265,55 @@ struct Stats {
 
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
+
+/// Compile-time and runtime ABI layout fingerprint shared across engine.cpp, main.cpp, and every Engine subclass TU.
+/// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
+/// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
+/// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
+constexpr uint32_t kPolyEngineAbiRev = 4;
+
+struct PolyOptionsAbiLayout {
+    size_t opt_size;
+    size_t kv_off;
+    size_t draft_off;
+    size_t draft_model_off;
+    size_t attn_requant_off;
+    size_t batch_off;
+};
+
+struct PolyEngineAbiLayout {
+    PolyOptionsAbiLayout opt;
+    size_t layer_size;
+    size_t stats_size;
+    size_t eng_size;
+    size_t eng_opt_off;
+    size_t eng_dg_off;
+    size_t eng_split_off;
+};
+
+class Engine;
+
+template <size_t OptSize, uint32_t Rev>
+void verify_poly_options_abi(const PolyOptionsAbiLayout& tu_layout, const char* tu_name);
+
+template <size_t OptSize, size_t LayerSize, size_t StatsSize, size_t EngSize, uint32_t Rev>
+void verify_poly_engine_abi(const Engine* self, const PolyEngineAbiLayout& tu_layout, const char* tu_name);
+
+inline PolyOptionsAbiLayout poly_options_abi_layout(const Options& o) noexcept {
+    const char* const base = reinterpret_cast<const char*>(&o);
+    return {
+        sizeof(Options),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.kv_format) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.draft) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.draft_model) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.attn_requant) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.batch) - base),
+    };
+}
+
+inline void check_options_abi(const Options& o, const char* tu_name) {
+    verify_poly_options_abi<sizeof(Options), kPolyEngineAbiRev>(poly_options_abi_layout(o), tu_name);
+}
 
 class Mmq;
 class ExpertCard;
@@ -355,11 +424,7 @@ public:
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
-    void end_read() {
-        if (stage_lent_ || stage_cut_ > 0) narrow_stage();
-        if (carry_lent_ || carry_cut_ > 0) carry_give();
-        if (prompt_lends_) lend_prompt();
-    }
+    void end_read();
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -518,8 +583,15 @@ public:
     int step_rows_alone() const;
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
     void copy_seq(int from, int to);
+    /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
+    PolyEngineAbiLayout core_abi_layout() const noexcept;
+    /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
+    /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
+    virtual bool card_cache_bias() const { return false; }
 
 protected:
+    /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
+    void check_tu_abi(const char* tu_name) const;
     // ---- what an architecture supplies ----
     /// The model's shape from its metadata: load_shape() for what every architecture has, then its own.
     virtual void load_geometry() = 0;
@@ -550,6 +622,9 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
+    /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
+    virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -595,6 +670,12 @@ protected:
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
+    /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+    virtual void on_loaded() {}
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    size_t host_ram_available() const;
+    /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
+    size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -632,6 +713,9 @@ protected:
     /// A token's experts outside VRAM may go to the host's threads through the doorbell (h_bell_): the architecture
     /// routes on the card (route_card()) and sums a token's experts in moe_card() when moe_sum_later() is false.
     virtual bool bells() const { return false; }
+    /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
+    /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
+    virtual size_t direct_file_bytes() const { return 0; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -889,6 +973,7 @@ protected:
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
     bool ring_plan(int* half);
+    void drop_ring_next();
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
     void build_mirror();
@@ -923,6 +1008,8 @@ protected:
     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
     void* hmalloc(size_t bytes, const char* what, bool live = false);
     void hfree(void* p);
+    void alloc_h_res(int need_rows, size_t r_bytes);
+    void free_h_res() noexcept;
     std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr) const;
     bool read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy = false) const;
     /// A write into VRAM, on st_.  Every one of them goes through these two or is an async call on a stream of
@@ -991,11 +1078,11 @@ protected:
     float* scratch_batch_ = nullptr;
     void use_scratch(bool batch);
     void fill_now();
-    void widen_stage();
+    void widen_stage(bool two_layers = false);
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
-    bool mind_card_vram();
+    bool mind_card_vram(bool allow_grow = true);
     size_t trim_card_kv(int64_t end);
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
@@ -1165,8 +1252,7 @@ protected:
     bool carry_lent_ = false;
     float* carry_take(size_t bytes, size_t most);
     void carry_give();
-    float* h_res_ = nullptr;  ///< h_res_rows_ tokens' rows, pinned: as many as the longest read so far that needed it
-    int h_res_rows_ = 0;
+    HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
     void* rs_ = nullptr;      ///< the stream of those copies
     void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
@@ -1222,6 +1308,7 @@ protected:
     bool luid_valid_ = false;
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
+    int64_t vram_last_mid_poll_ms_ = -1;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
@@ -1387,7 +1474,11 @@ protected:
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
+    bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     bool bell_on(int n) const;
+    bool bell_pending() const noexcept { return bell_pending_; }
+    /// Drain any pending doorbell rings on st_ before synchronizing the compute stream (#419).
+    void sync_st(const char* what);
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
     // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
@@ -1413,6 +1504,15 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
+    int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
+                                                  ///< half (Options::stage_next), or -1
+    std::vector<int32_t> ring_next_ahead_;        ///< stage_ring: those experts, in their order
+    unsigned ring_next_base_ = 0;                 ///< stage_ring: the half their first round goes to, by parity
+    int ring_next_rounds_ = 0;                    ///< stage_ring: their rounds (1 or 2)
+    bool ring_last_call_ = false;                 ///< stage_ring: this call is the layer's last in the read
+    size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
+    bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
+    bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
@@ -1610,6 +1710,31 @@ protected:
                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
     }
     bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+
+private:
+    void activate_cold_pool(size_t slots, size_t alloc_bytes,
+                            const std::vector<PoolClassPlan>* commit_classes = nullptr);
+    bool init_unbounded_cold_pool(bool lazy);
 };
+
+extern template void verify_poly_options_abi<sizeof(Options), kPolyEngineAbiRev>(const PolyOptionsAbiLayout&,
+                                                                                 const char*);
+extern template void verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine),
+                                            kPolyEngineAbiRev>(const Engine*, const PolyEngineAbiLayout&, const char*);
+
+inline void Engine::check_tu_abi(const char* tu_name) const {
+    const char* const base = reinterpret_cast<const char*>(this);
+    const PolyEngineAbiLayout layout{
+        poly_options_abi_layout(opt_),
+        sizeof(Layer),
+        sizeof(Stats),
+        sizeof(Engine),
+        static_cast<size_t>(reinterpret_cast<const char*>(&opt_) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&dg_) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&split_) - base),
+    };
+    verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine), kPolyEngineAbiRev>(
+        this, layout, tu_name);
+}
 
 }  // namespace strata::poly

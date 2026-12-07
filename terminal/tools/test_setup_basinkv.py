@@ -33,11 +33,13 @@ class TestBasinKvSetupAndServer(unittest.TestCase):
     def test_default_off_returns_empty(self):
         self.assertEqual(setup.poly_basinkv_args("qwen36", _ns(), is_mac=False), [])
         self.assertEqual(setup.poly_basinkv_args("qwen4", _ns(), is_mac=False), [])
+        self.assertEqual(setup.poly_basinkv_args("groot", _ns(), is_mac=False), [])
+        self.assertEqual(setup.poly_basinkv_args("inkling", _ns(), is_mac=False), [])
         self.assertEqual(server.poly_basinkv_args({}, ["--model", "x.gguf"]), [])
         self.assertEqual(server.poly_basinkv_args({"basinkv": False}, ["--model", "x.gguf"]), [])
 
     def test_opt_in_supported_families(self):
-        for fam in ("qwen36", "qwen4", "ornith", "ornith122", "tiel", "clover"):
+        for fam in ("qwen36", "qwen4", "groot", "ornith", "ornith122", "tiel", "clover", "inkling"):
             args = setup.poly_basinkv_args(
                 fam,
                 _ns(
@@ -69,6 +71,25 @@ class TestBasinKvSetupAndServer(unittest.TestCase):
         self.assertEqual(setup.poly_basinkv_args("glm", _ns(basinkv=True), is_mac=False), [])
         self.assertEqual(setup.poly_basinkv_args("qwen36", _ns(basinkv=True), is_mac=True), [])
         self.assertEqual(setup.poly_basinkv_args("qwen4", _ns(basinkv=True), is_mac=True), [])
+        self.assertEqual(setup.poly_basinkv_args("groot", _ns(basinkv=True), is_mac=True), [])
+        self.assertEqual(setup.poly_basinkv_args("inkling", _ns(basinkv=True), is_mac=True), [])
+
+    def test_uma_igpu_skips_basinkv(self):
+        for arch in ("gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1151:sramecc-:xnack-"):
+            gpu = {"arch": arch, "archs": [arch], "vendor": "amd"}
+            self.assertTrue(setup.is_uma_igpu(gpu))
+            self.assertEqual(setup.poly_basinkv_args("qwen4", _ns(basinkv=True), is_mac=False, gpu=gpu), [])
+            self.assertEqual(setup.poly_basinkv_args("qwen36", _ns(basinkv=True), is_mac=False, gpu=gpu), [])
+            self.assertEqual(setup.poly_basinkv_args("inkling", _ns(basinkv=True), is_mac=False, gpu=gpu), [])
+        # Generic UMA device flag (e.g. GB10 / Strix Halo) also skips BasinKV
+        uma_gpu = {"arch": "sm_121", "vendor": "nvidia", "uma": True}
+        self.assertTrue(setup.is_uma_igpu(uma_gpu))
+        self.assertEqual(setup.poly_basinkv_args("qwen4", _ns(basinkv=True), is_mac=False, gpu=uma_gpu), [])
+        # Discrete AMD dGPUs still allow opt-in --basinkv
+        for arch in ("gfx1100", "gfx1101", "gfx1201", "gfx1201:sramecc-:xnack-"):
+            dgpu = {"arch": arch, "archs": [arch], "vendor": "amd"}
+            self.assertFalse(setup.is_uma_igpu(dgpu))
+            self.assertEqual(setup.poly_basinkv_args("qwen4", _ns(basinkv=True), is_mac=False, gpu=dgpu), ["--basinkv"])
 
     def test_setup_validation_errors(self):
         with self.assertRaises(ValueError):

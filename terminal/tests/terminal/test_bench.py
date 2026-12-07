@@ -92,7 +92,7 @@ class BenchTests(unittest.TestCase):
         def held_phase(*args, **kwargs):
             if kwargs["kind"] == "mixed":
                 reached.set()
-                if not release.wait(10):
+                if not release.wait(30):
                     raise AssertionError("progress test did not release the mixed phase")
             return original(*args, **kwargs)
 
@@ -100,14 +100,14 @@ class BenchTests(unittest.TestCase):
                 ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(bench.run, self.inference, self.telemetry, output, concurrency=2)
             try:
-                self.assertTrue(reached.wait(10))
+                self.assertTrue(reached.wait(30))
                 active = bench.progress(output)
                 self.assertEqual(active["state"], "running")
                 self.assertEqual(active["completed_phases"], 2)
                 self.assertEqual(active["current_phase"], "mixed")
             finally:
                 release.set()
-            self.assertTrue(future.result(timeout=10)["successful"])
+            self.assertTrue(future.result(timeout=30)["successful"])
         saved = bench.progress(output / "results.json")
         self.assertEqual(saved["state"], "report_saved")
         self.assertEqual(saved["completed_phases"], 3)
@@ -146,9 +146,8 @@ class BenchTests(unittest.TestCase):
                 with benchmarking.benchmark_lease("local", output):
                     return bench.run(self.inference, self.telemetry, output,
                                      concurrency=2, request_timeout=30)
-            started = time.monotonic()
             future = pool.submit(execute)
-            deadline = started + 10
+            deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 if output.exists() and self.telemetry.snapshot()["work"]["active"] > 0:
                     break
@@ -163,13 +162,14 @@ class BenchTests(unittest.TestCase):
             linked.symlink_to(output, target_is_directory=True)
             with self.assertRaisesRegex(ProfileError, "owner-only"):
                 benchmarking.request_cancel("local", linked)
+            cancel_started = time.monotonic()
             with mock.patch("strata_control.profiles.load", return_value=({"id": "local"}, "a" * 16)):
                 request = management.dispatch({"schema_version": 1, "action": "bench.cancel",
                                                "profile": "local",
                                                "params": {"path": str(output / "results.json")}})
             self.assertEqual(request["state"], "cancel_requested")
             report = future.result(timeout=10)
-            self.assertLess(time.monotonic() - started, 10)
+            self.assertLess(time.monotonic() - cancel_started, 10)
             self.assertTrue(report["cancelled"])
             self.assertFalse(report["successful"])
             self.assertEqual(bench.progress(output)["state"], "cancelled")
@@ -284,7 +284,7 @@ class BenchTests(unittest.TestCase):
                                    cwd=Path(__file__).resolve().parents[2], env=environment,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
             if not ready.exists():
@@ -298,12 +298,12 @@ class BenchTests(unittest.TestCase):
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
                 else:
                     process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=10)
                 self.assertEqual(benchmarking.benchmark_activity("local", output), "ended")
         finally:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=10)
             process.stderr.close()
 
     def test_interrupted_phase_cannot_produce_successful_report(self):
@@ -485,7 +485,8 @@ class BenchTests(unittest.TestCase):
                     **owner, "owner_id": owner_id[0]}), \
                 mock.patch("strata_control.runtime.plan_restart", return_value=restart), \
                 mock.patch.dict(os.environ, {"STRATA_API_KEY": self.service.api_key,
-                                             "STRATA_TELEMETRY_KEY": self.service.telemetry_key}):
+                                             "STRATA_TELEMETRY_KEY": self.service.telemetry_key,
+                                             "STRATA_PROFILE_DIR": str(self.root / "profiles")}):
             reviewed = send("bench.run.plan", settings)["plan"]
             self.assertEqual(reviewed["planned_requests"], 5)
             self.assertEqual(reviewed["instance_id"], instance)

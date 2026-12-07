@@ -14,6 +14,7 @@
 // Most layers attend a window of the last tokens, a few all of them.
 #pragma once
 
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "inkling2_kernels.hpp"
 
@@ -32,6 +33,7 @@ public:
     int64_t whole(int64_t at, int64_t m) const override;
     bool can_fuse_draft() const override;
     int draft_block_cap() const override;
+    bool card_cache_bias() const override { return true; }
 
 protected:
     void load_geometry() override;
@@ -54,6 +56,12 @@ protected:
     int widest() const override;
     int streams() const override { return 1; }
     void reset_call() override;
+    void on_reset() override;
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    bool can_record(int n) const override;
+    void on_before_capture() override;
+    void on_end_capture() override;
+    void on_graph_launch() override;
     void clear_arch_graphs() override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -360,6 +368,14 @@ private:
     DeferScope defer_scope_ = DeferScope::kSamePass;
     bool defer_inject_fo_ = false;
     float* defer_target(int cur_il, int cur_pass) const;
+    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
+    bool basinkv_on() const noexcept { return opt_.basinkv; }
+    std::unique_ptr<BasinKvPool> basinkv_;
+    std::vector<int32_t> basin_layer_of_;   ///< slots_ index -> BasinKvPool layer index (-1 for SWA slots)
+    uint16_t* basin_stage_k_ = nullptr;     ///< fixed-size F16 NHD chunk stage for BasinKV long prefill
+    uint16_t* basin_stage_v_ = nullptr;
+    float* basin_ml_ = nullptr;             ///< [rows_ * n_head_ * 2] online-softmax (m, l) scratch
+    int32_t basin_stage_rows_ = 0;
 };
 
 }  // namespace strata::poly

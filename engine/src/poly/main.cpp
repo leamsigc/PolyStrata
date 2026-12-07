@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "sampler.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -100,111 +101,9 @@ constexpr uint64_t kSessionFreeMib = 4096;
 constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
                                                                    // what the file is bound to, the hash
 
-struct Sampling {
-    float temperature = 0.f;   // 0: the most likely token
-    float top_p = 1.f, min_p = 0.f;
-    int top_k = 20;            // 0: no limit
-    int penalty_last_n = 0;
-    float penalty_repeat = 1.f, penalty_freq = 0.f, penalty_present = 0.f;
-    unsigned long long seed = 0;
-};
-
-// llama.cpp's sampler chain in its default order: penalties, top-k, top-p, min-p, temperature, then the draw.
-class Sampler {
-public:
-    /// pick() is most_likely() of the logits as they are: no temperature and no penalty.
-    static bool greedy(const Sampling& s) { return s.temperature <= 0.f && !penalizes(s); }
-
-    int pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
-             std::mt19937_64& rng) {
-        if (penalizes(s)) {
-            pen_.assign(logits, logits + n_vocab);
-            penalize(s, history);
-            logits = pen_.data();
-        }
-        if (s.temperature <= 0.f) return strata::poly::most_likely(logits, n_vocab);
-
-        // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
-        // worst of the k so far, which is the heap's first; most of a vocabulary never does.
-        auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
-        const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
-        cand_.clear();
-        for (int i = 0; i < n_vocab; ++i) {
-            if (cand_.size() == k) {
-                if (!(logits[i] > cand_.front().logit)) continue;   // an equal with a higher id is no better
-                std::pop_heap(cand_.begin(), cand_.end(), by_logit);
-                cand_.back() = {logits[i], i};
-            } else {
-                cand_.push_back({logits[i], i});
-            }
-            std::push_heap(cand_.begin(), cand_.end(), by_logit);
-        }
-        std::sort_heap(cand_.begin(), cand_.end(), by_logit);
-
-        if (s.top_p < 1.f) {
-            softmax();
-            double cum = 0.0;
-            size_t keep = cand_.size();
-            for (size_t i = 0; i < cand_.size(); ++i) {
-                cum += p_[i];
-                if (cum >= s.top_p) {
-                    keep = i + 1;
-                    break;
-                }
-            }
-            cand_.resize(keep);
-        }
-        if (s.min_p > 0.f) {
-            const float floor = cand_[0].logit + std::log(s.min_p);
-            size_t keep = 1;
-            while (keep < cand_.size() && cand_[keep].logit >= floor) ++keep;
-            cand_.resize(keep);
-        }
-        for (Cand& c : cand_) c.logit /= s.temperature;
-        softmax();
-        return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
-    }
-
-private:
-    struct Cand {
-        float logit;
-        int id;
-    };
-
-    static bool penalizes(const Sampling& s) {
-        return s.penalty_last_n != 0 &&
-               (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
-    }
-
-    // on pen_, the logits' copy
-    void penalize(const Sampling& s, const std::vector<int32_t>& history) {
-        const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) {
-            const int32_t id = history[i];
-            if (id >= 0 && (size_t) id < pen_.size()) ++seen_[id];
-        }
-        for (const auto& [id, count] : seen_) {
-            float& l = pen_[(size_t) id];
-            l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
-            l -= (float) count * s.penalty_freq + s.penalty_present;
-        }
-    }
-
-    void softmax() {
-        p_.resize(cand_.size());
-        float mx = cand_[0].logit;
-        for (const Cand& c : cand_) mx = std::max(mx, c.logit);
-        double sum = 0.0;
-        for (size_t i = 0; i < cand_.size(); ++i) sum += p_[i] = std::exp((double) (cand_[i].logit - mx));
-        for (double& p : p_) p /= sum;
-    }
-
-    std::vector<Cand> cand_;
-    std::vector<float> pen_;
-    std::vector<double> p_;
-    std::unordered_map<int32_t, int> seen_;
-};
+using strata::poly::parse_logit_bias;
+using strata::poly::Sampler;
+using strata::poly::Sampling;
 
 bool parse_ids(const char* s, std::vector<int32_t>& out) {
     out.clear();
@@ -916,6 +815,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
+    s.logit_bias.clear();
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -946,6 +846,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "logit_bias") {
+            if (!parse_logit_bias(v, s.logit_bias)) return false;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -1333,7 +1235,7 @@ int serve(Session& ss) {
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
@@ -1374,13 +1276,8 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
-        // every slot greedy with no penalty: the card picks, Sampler::pick()'s most_likely() to the token
-        const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) {
-            const Sampling& s = slots[b].s;
-            return s.temperature <= 0.f &&
-                   (s.penalty_last_n == 0 ||
-                    (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
-        });
+        // every slot greedy with no penalty or logit_bias: the card picks, Sampler::pick()'s most_likely() to the token
+        const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
         try {
             if (guessing) {
                 guess.resize(seqs.size());
@@ -2280,6 +2177,9 @@ void usage() {
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
+                 "  --pin-workers MODE     Linux: keep each CPU thread on one CPU.  auto: one thread a performance\n"
+                 "                         core but the first, then the efficiency cores; or a list such as 2,4,6-9\n"
+                 "                         (default off: the system places them; also STRATA_POLY_PIN_WORKERS)\n"
                  "  --window N             the most tokens that go through the model at once while an answer is\n"
                  "                         written: the one that is known and guesses at the ones after it, which\n"
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
@@ -2292,14 +2192,19 @@ void usage() {
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --draft-vocab-file PATH  opt-in curated draft vocabulary file of raw int32 token ids (e.g.\n"
+                 "                         terminal/data/draft_vocab.bin, 106K EN+CJK; qwen4exp DFlash2/MTP;\n"
+                 "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
+                 "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
+                 "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp,\n"
-                 "                         CUDA/HIP; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
+                 "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
+                 "                         inkling2, CUDA/HIP; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
                  "                         offloads full history to pinned RAM with GPU block summary index\n"
                  "  --basinkv-resident N   BasinKV hot-slab tokens per layer, multiple of 256 >= 256 (default 2048)\n"
                  "  --basinkv-cap N        BasinKV max cold blocks admitted per KV head per step, 1..64 (default 8)\n"
@@ -2308,11 +2213,16 @@ void usage() {
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
+                 "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
+                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads, a ~100 MB\n"
+                 "                         row cache, SSD keep-alive) in place of a host map of its file; not on Metal\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+: native unrotated E2M1 + UE4M3 per\n"
+                 "                         16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
@@ -2343,9 +2253,13 @@ void usage() {
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
                  "                         each round copied while the one before it is multiplied (default 0; also\n"
                  "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
+                 "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
+                 "                         to two layers' experts, and the next layer's are copied while a layer is\n"
+                 "                         multiplied (default 0; also STRATA_POLY_STAGE_NEXT=1)\n"
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"
-                 "                         most a layer's experts) with VRAM the expert cache lends it until the\n"
-                 "                         answer starts (default 2048 with the 128 MiB --stage-mib default; 0 = never)\n"
+                 "                         most a layer's experts, two with --stage-next 1) with VRAM the expert cache\n"
+                 "                         lends it until the answer starts (default 2048 with the 128 MiB --stage-mib\n"
+                 "                         default; 0 = never)\n"
                  "  --cpu-share F          under that, the share of those experts the CPU computes meanwhile, the\n"
                  "                         ones the fewest tokens chose (default: as the times say; 0 = none)\n"
                  "  --prompt-cache N       checkpoints kept of a conversation, about 150 MB of RAM each (default 6;\n"
@@ -2401,8 +2315,12 @@ void usage() {
                  "                         or none says the default (the last --attn-requant counts)\n"
                  "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32;\n"
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
-                 "  --loopcd-hidden F      Inkling 2: optional LoopCD-Hidden extrapolation weight at loop exit (0 to 1,\n"
-                 "                         default 0 = off; STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
+                 "  --loopcd-hidden F      Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit\n"
+                 "                         (0 to 1, default 0 = off; Inkling 2: STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
+                 "  --loop-adapter PATH    Qwen4 (opt-in): Looped Qwen4 pure-recurrence sidecar (dir with\n"
+                 "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
+                 "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
+                 "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
                  "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
                  "                         cores as on RTX 30 and newer, not as halves and cuBLAS (the default on\n"
                  "                         Turing): faster prompts, and the answers move more, activations int8 a\n"
@@ -2514,6 +2432,7 @@ int main(int argc, char** argv) {
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
+        else if (a == "--pin-workers") o.pin_workers = val();
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
@@ -2545,6 +2464,7 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
+        else if (a == "--ple-direct") o.ple_direct = true;
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
@@ -2553,8 +2473,9 @@ int main(int argc, char** argv) {
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
+            else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -2588,7 +2509,11 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
             o.loopcd_hidden = x;
+            o.loopcd_set = true;
         }
+        else if (a == "--loop-adapter") o.loop_adapter = val();
+        else if (a == "--loop-passes" || a == "--loop-depth") o.loop_passes = std::atoi(val());
+        else if (a == "--loopcd-ref") o.loopcd_ref = val();
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
@@ -2601,10 +2526,13 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
+        else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
+        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
+        else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
@@ -2691,6 +2619,7 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<Engine> loaded;
     try {
+        check_options_abi(o, "main");
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;

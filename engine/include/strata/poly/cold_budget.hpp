@@ -19,9 +19,23 @@ inline size_t saturating_mul_sz(size_t a, size_t b) {
 
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
+// Minimum physical OS headroom preserved when background-warming Qwen4's mmap'd PLE table.
+inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
+
+// Returns true iff background-warming Qwen4's mmap'd PLE table fits comfortably alongside
+// pending (not-yet-resident) cold routed expert RAM demand and OS headroom.
+// Buffers already allocated synchronously before on_loaded() (e.g., cold_lut_buf_, pinned mirror,
+// or mlock'd pool) are already reflected in avail_phys_bytes and must not be double-counted in
+// pending_cold_expert_bytes.
+inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, size_t pending_cold_expert_bytes,
+                                  size_t headroom_bytes = kPleWarmHeadroomBytes) {
+    if (ple_bytes == 0 || avail_phys_bytes == 0) return false;
+    const size_t need = saturating_add_sz(saturating_add_sz(ple_bytes, pending_cold_expert_bytes), headroom_bytes);
+    return avail_phys_bytes > need;
+}
 
 struct PinnedRamBudget {
     size_t effective_avail_bytes = 0;
@@ -114,7 +128,7 @@ inline size_t mul_div_sz(size_t a, size_t b, size_t denom) {
     if (a == 0 || b == 0 || denom == 0) return 0;
     if (b == denom) return a;
     if (a == denom) return b;
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
     const unsigned __int128 num = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
     const unsigned __int128 q = num / denom;
     return q > std::numeric_limits<size_t>::max() ? std::numeric_limits<size_t>::max() : static_cast<size_t>(q);
@@ -284,6 +298,45 @@ inline BoundedPinnedPlan compute_bounded_pinned_plan(size_t pinned_budget_bytes,
         }
     }
     return plan;
+}
+
+inline void plan_unbounded_cold_pool(size_t ram_experts_mib, bool pool_uncached,
+                                     const std::vector<PoolClassSpec>& classes,
+                                     size_t turn_cap,
+                                     std::vector<PoolClassPlan>& out_classes,
+                                     size_t& out_slots, size_t& out_bytes) {
+    out_classes.assign(classes.size(), {});
+    out_slots = 0;
+    out_bytes = 0;
+
+    size_t total_outside_bytes = 0;
+    for (size_t c = 0; c < classes.size(); ++c) {
+        out_classes[c].slot_bytes = classes[c].slot_bytes;
+        total_outside_bytes =
+            saturating_add_sz(total_outside_bytes, saturating_mul_sz(classes[c].slot_bytes, classes[c].outside_count));
+    }
+    if (total_outside_bytes == 0) return;
+
+    // Under a cgroup's limit (pool_uncached) the whole budget, so that kept_ has none of it.
+    // Elsewhere a quarter, and kept_ the rest.
+    size_t want = saturating_mul_sz(ram_experts_mib, size_t(1) << 20);
+    if (!pool_uncached) want /= 4;
+
+    for (size_t c = 0; c < classes.size(); ++c) {
+        const size_t sb = classes[c].slot_bytes;
+        out_classes[c].slot_bytes = sb;
+        if (sb == 0) continue;
+        const size_t cls_bytes = saturating_mul_sz(sb, classes[c].outside_count);
+        const size_t share_bytes = detail::mul_div_sz(want, cls_bytes, total_outside_bytes);
+        const size_t n = std::max<size_t>(share_bytes / sb, 64);
+        const size_t turn = std::min(n, turn_cap);
+        out_classes[c].slots = n;
+        out_classes[c].prot_max = n - std::max(turn, n / 4);
+        out_classes[c].first_slot = out_slots;
+        out_classes[c].byte_offset = out_bytes;
+        out_slots = saturating_add_sz(out_slots, n);
+        out_bytes = saturating_add_sz(out_bytes, saturating_mul_sz(n, sb));
+    }
 }
 
 }  // namespace strata::poly

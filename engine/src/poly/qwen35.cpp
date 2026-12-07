@@ -71,6 +71,7 @@ void Qwen35::check_draft_block() {
 }
 
 void Qwen35::load_geometry() {
+    check_tu_abi("qwen35");
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
@@ -1224,7 +1225,7 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
 void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                         bool whole, float* out, float* ml_out, bool fd) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
-    const bool q8 = codes_read();
+    const bool q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
     if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
@@ -1835,8 +1836,30 @@ void Qwen35::route_block(int, float* scores, int n) {
             if (!keep[(size_t) e]) scores[(size_t) t * n_expert_ + e] = -INFINITY;
 }
 
-bool Qwen35::route_card(int, int n, int32_t* ids, float* w) {
+void Qwen35::slots_moved() {
+    if (!(opt_.cache_bias > 0.f)) return;
+    const size_t ne = (size_t) n_expert_;
+    std::vector<float> b(layers_.size() * ne, 0.f);
+    if (b.empty()) return;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e)
+            if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+    }
+    if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
+    h2d(cache_b_, b.data(), b.size() * sizeof(float));
+    sync_st("cache bias");
+}
+
+bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
     if (block_pass_ && coreset_ > 0.f) coreset_mask(rl_, n_expert_, n_used_, n, coreset_, st_);   // route_block()'s
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows && !block_pass_) {
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
+                   true, 0.f, ids, w, st_);
+        return true;
+    }
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
     return true;
 }

@@ -139,7 +139,7 @@ HF_REVISIONS = {
     "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                        # 2026-11-21
     "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": "f0da1097633dd7c2f5733e4077cff861be122245",            # 2026-11-28 (GSQ-RCO IQ3_S)
     "strata-engine/Inkling-2-Mini-DFlash2": "04ecd36faef74e696f0a7b6b3c119264442a6234",               # 2026-11-30 (DFlash2 mixed I8/SF4)
-    "LiquidAI/LFM2.5-24B-A2B-GGUF": "0912d33141f77e10705345a6732bfd83f0252fdc",                       # 2026-10-15
+    "LiquidAI/LFM2.5-24B-A2B-GGUF": "d790f111166905bfb36a81e12a403701ac23a1ca",                       # 2026-11-17
     "unsloth/flint-GGUF": "20468edfc38ab43d6914cc88b08cbecb05d0fc62",                                 # 2026-10-21
     "openbmb/MiniCPM-V-4.7-35B-A3B-gguf": "77f6d8cb08b2b115ce27d2e2ac1359e126921689",                   # 2026-10-12
     "Hob-forge/Kolibri-1-GGUF": "40eaa5cf6cfca3afaf8b8832bac962652edb0bde",                              # 2026-10-08
@@ -150,7 +150,7 @@ HF_REVISIONS = {
     "ornith-ai/Ornith-1.5-122B": "dfa07bab90e90746ffbfc0b0cba3126eb9265de2",                              # 2026-10-20
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
     "bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF": "0025df0d03fb385344394f4e5afd73ce47da0680",
-    "unsloth/Qwen4-35B-A3B-GGUF": "742bc191ff171a5678cc369d5d82436612426e23",
+    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                         # 2026-12-04
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
 }
 
@@ -6765,6 +6765,9 @@ def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool =
     if exe.exists() and {k: meta.get(k) for k in want} == want:
         ok(f"image generator already built ({backend})")
         return exe, lib_dirs
+    if backend == "hip" and WIN:
+        fail("compiling the image generator for HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     src = get_sd_cpp()
     if backend in QI.NATIVE_BACKENDS:                 # PolyStrata's DiT runner (inert unless the config asks for it)
         apply_native_runner(src)
@@ -6823,6 +6826,9 @@ def image_backend_choice(a, gpu: dict | None, hip: bool) -> tuple[str, str, floa
     QI = _qimage()
     vendor = "amd" if hip else ((gpu or {}).get("vendor") or "nvidia")
     backend = a.image_backend or QI.pick_backend({**gpu, "vendor": vendor} if gpu else None, WIN)
+    if backend == "hip" and WIN:
+        fail("image generation on HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     gb = float((gpu or {}).get("vram_gb") or 0.0) if backend != "cpu" else 0.0
     rec = QI.pick_quant(gb) if backend != "cpu" else "Q4_K_M"
     quant = a.image_quant or rec
@@ -7620,6 +7626,42 @@ def fresh_if_other_generator(bdir: Path, generator: str = "Ninja") -> bool:
     return True
 
 
+def fresh_if_stale_msvc_deps(bdir: Path) -> bool:
+    """On localized Windows (e.g. zh-CN CP936), a Ninja build configured under a non-UTF-8 console code page writes a
+    non-UTF-8 `msvc_deps_prefix` into CMakeFiles/rules.ninja and caches it in CMakeCache.txt.  Running cl.exe under
+    UTF-8 (chcp 65001) then fails to match `/showIncludes`, silently recording 0 header dependencies in `.ninja_deps`
+    and linking stale .obj files with mismatched Options/Engine struct layouts (#439, #448, #492).  Reset such a build
+    folder so CMake re-detects the UTF-8 prefix and recompiles with valid header tracking."""
+    if not WIN:
+        return False
+    bdir = Path(bdir)
+    rules = bdir / "CMakeFiles" / "rules.ninja"
+    if not rules.is_file():
+        return False
+    stale_reason = None
+    try:
+        raw = rules.read_bytes()
+    except OSError:
+        return False
+    for line in raw.splitlines():
+        if line.startswith(b"msvc_deps_prefix"):
+            try:
+                line.decode("utf-8")
+            except UnicodeDecodeError:
+                stale_reason = "non-UTF-8 msvc_deps_prefix in rules.ninja"
+            break
+    if stale_reason is None and not (bdir / ".ninja_deps").is_file():
+        if any((bdir / "CMakeFiles").rglob("*.obj")):
+            stale_reason = "compiled .obj files without .ninja_deps"
+    if stale_reason is None:
+        return False
+    say(f"  {bdir.name}/ has stale MSVC header dependency state ({stale_reason}); configuring afresh so headers are tracked")
+    for p in ("CMakeCache.txt", "build.ninja", ".ninja_deps", ".ninja_log"):
+        (bdir / p).unlink(missing_ok=True)
+    shutil.rmtree(bdir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_cache_entries(bdir: Path) -> dict:
     """The entries of a build folder's CMakeCache.txt as {name: value} (the type dropped); {} when it was never configured."""
     out = {}
@@ -7683,6 +7725,7 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     acquisition.require("a compile (cmake)")
     cmake, ninja = ensure_build_tools()
     fresh_if_other_generator(bdir)
+    fresh_if_stale_msvc_deps(bdir)
     defs = forward_slash_defs(defs)                    # #5694: CMake 3.26 stops on a back-slash path
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
@@ -7700,7 +7743,9 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
                  "needs no compiler: `strata update` fetches it")
         bat = ROOT / bat_name
         q = lambda c: " ".join(bat_arg(x) for x in c)  # noqa: E731
-        bat.write_bytes((f'@echo off\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
+        # chcp 65001 pins the console code page to UTF-8 so MSVC's localized /showIncludes prefix always matches
+        # Ninja's UTF-8 msvc_deps_prefix on non-English Windows (prevents silent 0-dep stale .obj links, #439/#448/#492).
+        bat.write_bytes((f'@echo off\r\nchcp 65001 >nul\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
                          f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n').encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
         run(["cmd", "/c", str(bat)])
@@ -8781,6 +8826,15 @@ def find_in(roots: list, rel: str):
         if (r / rel).exists():
             return r / rel
     return None
+
+
+def verify_shared_mmproj(path: Path, size: int, sha: str) -> None:
+    """Keep the shared reader's mark in marks/ without treating its whole folder as user-owned for later steps."""
+    own_files_in(path.parent)
+    try:
+        verify_sha256(path, size, sha, own=True)
+    finally:
+        _OWN_DIRS.pop()
 
 
 def mmproj_beside(gguf_dir, name: str, size: int | None = None):
@@ -10391,16 +10445,32 @@ STRATA_KV = ("int8", "q4_0", "k8v4")
 # the strata-poly families --kv-streaming on gives --kv-resident (their engine streams the attention caches from RAM)
 POLY_KV_STREAMING = ("ornith122", "ornith", "qwen36", "tiel")
 # the strata-poly families that support opt-in BasinKV sparse KV-cache offload & lookahead prefetch (CUDA/HIP)
-POLY_BASINKV = ("ornith122", "ornith", "qwen36", "tiel", "clover", "qwen4")
+POLY_BASINKV = ("ornith122", "ornith", "qwen36", "groot", "tiel", "clover", "qwen4", "inkling")
+# AMD UMA integrated GPUs (and UMA devices like GB10) share system DRAM with the CPU, so offloading KV blocks to host
+# RAM via BasinKV adds quantization and re-staging overhead without freeing discrete VRAM (see #489).
+POLY_UMA_IGPU_ARCHS = frozenset({"gfx1103", "gfx1150", "gfx1151", "gfx1152"})
 
 
-def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None) -> list[str]:
-    """Return opt-in strata-poly CLI flags for BasinKV when explicitly enabled on a supported family.
+def is_uma_igpu(gpu) -> bool:
+    """True when `gpu` is a unified-memory iGPU/APU (gfx1103/1150/1151/1152, 'igpu' family, or uma=True)."""
+    if not gpu or not isinstance(gpu, dict):
+        return False
+    if gpu.get("uma"):
+        return True
+    raw = gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else [])
+    cards = [str(x).lower() for x in raw if x]
+    if cards and all(any(gfx_arch_is(c, a) for a in POLY_UMA_IGPU_ARCHS) for c in cards):
+        return True
+    return poly_hip_family(gpu) == "igpu"
+
+
+def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None, gpu=None) -> list[str]:
+    """Return opt-in strata-poly CLI flags for BasinKV when explicitly enabled on a supported discrete GPU & family.
     Default path (a.basinkv is False / absent) always returns []."""
     if not getattr(a, "basinkv", False):
         return []
     mac = (sys.platform == "darwin") if is_mac is None else bool(is_mac)
-    if mac or family not in POLY_BASINKV:
+    if mac or is_uma_igpu(gpu) or family not in POLY_BASINKV:
         return []
     res = getattr(a, "basinkv_resident", None)
     if res is not None and (res < 256 or res % 256 != 0):
@@ -11284,9 +11354,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             names = ", ".join(f.name for f in sorted(cands))
             warn(f"found several files with 'mmproj' in {models_dir}: {names}\n"
                  f"renaming one to exactly {fam['mmproj']}, or deleting the others")
+    # a size from another repository can ship a draft model or an image encoder of the family's file names
+    sha = {**fam["sha256"], **d.get("sha256", {})}
+    shared_mmproj = None
+    if mmproj is not None and a.gguf_dir and not mmproj.exists():
+        shared_mmproj = mmproj_beside(models_dir, fam["mmproj"], sha[fam["mmproj"]][0])
+        mmproj = shared_mmproj or mmproj
     have_mmproj = mmproj is None or mmproj.exists() and (done(mmproj) or bool(a.gguf_dir) or whole_shard(mmproj))
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
-    draft_bytes = ({**fam["sha256"], **d.get("sha256", {})}.get(Path(d["draft_model"]).name, (0,))[0]
+    draft_bytes = (sha.get(Path(d["draft_model"]).name, (0,))[0]
                    if d.get("draft_model") else 0)
     want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
                - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
@@ -11335,14 +11411,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             rel = s.relative_to(models_dir).as_posix() if s.is_relative_to(models_dir) else s.name
             download(d.get("hf", fam["hf"]) + rel + d.get("remote_suffix", fam.get("remote_suffix", "")), s)
     check_shards(shards)
-    # a size from another repository can ship a draft model or an image encoder of the family's file names
-    sha = {**fam["sha256"], **d.get("sha256", {})}
 
     def _skip_or_verify(path, sha_key):
         """Verify a downloaded file's SHA-256; skip for user-supplied files (header-matched, no pinned hash)."""
         if _sg:                       # header-matched: trust it, the user pointed at this file
             return
-        verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
+        if path == shared_mmproj:
+            verify_shared_mmproj(path, *sha[sha_key])
+        else:
+            verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
 
     for s in shards:
         if _sg:
@@ -11428,9 +11505,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ok(f"this card holds part of {model}'s experts: high-accuracy mode, without the small-card settings "
            "(--inkling-small-card off; slower here; --inkling-small-card on puts them back)")
     try:
-        bkv_args = poly_basinkv_args(family, a)
+        bkv_args = poly_basinkv_args(family, a, gpu=gpu)
     except ValueError as e:
         fail(str(e))
+    if not bkv_args and getattr(a, "basinkv", False) and is_uma_igpu(gpu):
+        warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
     if bkv_args:
         if kv and kv != "fp16":
             warn(f"--basinkv uses its own FP16 hot slab + quantized host tier; omitting --kv {kv}")
@@ -12241,20 +12320,28 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             cands = list(folder.glob("*mmproj*"))     # user-supplied: accept any file with "mmproj" in the name
             if len(cands) == 1:
                 mmproj = cands[0]
+        if a.gguf_dir and not mmproj.is_file():
+            size = fam["sha256"][fam["mmproj"]][0]
+            mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
         if not _sg and not a.gguf_dir and not have(mmproj) and not mmproj.with_name(mmproj.name + ".part").exists():
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
+        shared = a.gguf_dir and mmproj.parent != folder
         if _sg and mmproj.is_file():
             ok(f"{mmproj.name} present")
         elif have(mmproj):
             ok(f"{mmproj.name} already downloaded")
-            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+            if not shared:
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         else:
             if a.gguf_dir:
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+        if shared:
+            verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+        else:
+            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
     step(6, "preparing the model for PolyStrata")
@@ -12750,6 +12837,52 @@ def qwen4_recommended_size(fam: dict, ram: float) -> str:
     return "UD-IQ2_XS" if "UD-IQ2_XS" in fam["models"] else next(iter(fam["models"]))
 
 
+def qwen4_mtp_sidecar(shards: list[Path]) -> tuple[bool, Path | None]:
+    """A Qwen4 GGUF of one's own (--custom-gguf): (whether the file carries the draft block itself, the MTP sidecar
+    beside it).  Unsloth's files carry the block (blk.40, nextn_predict_layers = 1).  A file converted with llama.cpp's
+    --no-mtp (ggml-org's recipe: OpenUncensored's single-file GGUFs) has 40 blocks and its MTP head in a file of its
+    own, mtp-<name>-<quant>.gguf, which strata-poly reads with --draft-model.  Of several sidecars: one named after
+    this model (mtp-<name>-...) before one of another model, then the one of the model's own quantization, else Q8_0,
+    else the smallest.  A sidecar is taken only if its header has the block after the model's last one."""
+    from quantscope import Source, read_gguf
+    main = shards[0]
+    meta, tensors = read_gguf(Source(name=main.name, size=main.stat().st_size, path=str(main)))
+    arch = meta.get("general.architecture") or "qwen4exp"
+    blocks = int(meta.get(f"{arch}.block_count") or 0)
+    nextn = int(meta.get(f"{arch}.nextn_predict_layers") or 0)
+    trunk = blocks - nextn
+    probe = f"blk.{trunk}.nextn.eh_proj.weight"
+    if nextn == 1:
+        if any(t["name"] == probe for t in tensors):
+            return True, None
+        for sh in reversed(shards[1:]):
+            try:
+                _, st = read_gguf(Source(name=sh.name, size=sh.stat().st_size, path=str(sh)))
+            except (OSError, ValueError):
+                continue
+            if any(t["name"] == probe for t in st):
+                return True, None
+    def named(f: Path) -> tuple[str, str]:             # (the name before the quantization, the quantization)
+        m_q = GGUF_QUANT.search(f.name)
+        return (f.name[:m_q.start()] if m_q else f.stem).lower(), (m_q.group(1).lower() if m_q else "")
+
+    base, quant = named(main)
+
+    def rank(f: Path) -> tuple[bool, bool, bool, int]:
+        b, q = named(f)
+        return b != "mtp-" + base, not (quant and q == quant), q != "q8_0", f.stat().st_size
+
+    cands = [f for f in main.parent.glob("*.gguf") if f.name.lower().startswith("mtp-")]
+    for f in sorted(cands, key=rank):
+        try:
+            m2, t2 = read_gguf(Source(name=f.name, size=f.stat().st_size, path=str(f)))
+        except (OSError, ValueError):
+            continue
+        if m2.get("general.architecture") == arch and any(t["name"] == probe for t in t2):
+            return False, f
+    return False, None
+
+
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
     """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) on strata-poly: uses the standard strata-poly engine
     (prebuilt release archive or local --build), pinned 2-shard Unsloth Dynamic GGUFs (read natively by strata-poly
@@ -12844,12 +12977,22 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
 
     drafter = getattr(a, "drafter", None)
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
+    mtp_sidecar = None
     if drafter == "dflash2" and draft_choice:
         ok("drafter: DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2)")
     elif not draft_choice:
         ok("drafting: off (--no-draft; kept in the run config until --mtp on)")
     else:
-        ok("drafter: embedded MTP layer (native strata-poly)")
+        embedded = True
+        if _sg:                                        # one's own file: it may keep its MTP head in a sidecar
+            embedded, mtp_sidecar = qwen4_mtp_sidecar(list(_sg))
+        if mtp_sidecar is not None:
+            ok(f"drafter: MTP sidecar {mtp_sidecar.name} (--draft-model)")
+        elif embedded:
+            ok("drafter: embedded MTP layer (native strata-poly)")
+        else:
+            warn(f"{Path(_sg[0]).name} has no draft block of its own and no mtp-*.gguf of this model is beside it: "
+                 "it runs without drafting (put the MTP file in the same folder and run setup again)")
 
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     shards = list(_sg) if _sg else [folder / fam["file"].format(q=model, i=i) for i in range(1, fam["shards"] + 1)]
@@ -12935,6 +13078,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
             cands = list(folder.glob("*mmproj*.gguf"))
             if len(cands) == 1:
                 mmproj = cands[0]
+        if a.gguf_dir and not mmproj.is_file():
+            size = fam["sha256"][fam["mmproj"]][0]
+            mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
         if not _sg and not a.gguf_dir and not (mmproj.exists() and done(mmproj)):
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: reused from another Qwen4 size (no download)")
@@ -12943,7 +13089,10 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or pass --vision no")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
         if not _sg and mmproj.name in fam["sha256"]:
-            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+            if a.gguf_dir and mmproj.parent != folder:
+                verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+            else:
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
     dflash2_dir = None
@@ -12969,14 +13118,18 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     args = ["--model", str(shards[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if dflash2_dir is not None:
         args += ["--draft-model", str(dflash2_dir / "model.safetensors")]
+    elif mtp_sidecar is not None:
+        args += ["--draft-model", str(mtp_sidecar)]
     elif not draft_choice:
         args.append("--no-draft")
     if conv:
         args += ["--conversation-cache-mib", str(conv)]
     try:
-        bkv_args = poly_basinkv_args(family, a)
+        bkv_args = poly_basinkv_args(family, a, gpu=gpu)
     except ValueError as e:
         fail(str(e))
+    if not bkv_args and getattr(a, "basinkv", False) and is_uma_igpu(gpu):
+        warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
     if bkv_args:
         if kv:
             warn(f"--basinkv uses its own FP16 hot slab + quantized host tier; omitting --kv {kv}")
@@ -13781,7 +13934,7 @@ def main() -> int:
                          "experts fit on the GPU); auto: when the RAM has room for it")
     ap.add_argument("--basinkv", action="store_true",
                     help="opt-in BasinKV sparse KV-cache offload & lookahead prefetch on strata-poly (qwen36, qwen4, "
-                         "ornith, ornith122, tiel, clover; CUDA/HIP only; default off)")
+                         "groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off)")
     ap.add_argument("--basinkv-resident", type=int, default=None, metavar="N",
                     help="BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; engine default 2048)")
     ap.add_argument("--basinkv-cap", type=int, default=None, metavar="N",

@@ -34,6 +34,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(sparse_logits_test src/poly/sparse_logits_test.cpp)
   target_include_directories(sparse_logits_test PRIVATE src/poly)
   add_test(NAME sparse_logits_test COMMAND sparse_logits_test)
+  add_executable(poly_host_res_alloc_test src/poly/host_res_alloc_test.cpp)
+  target_include_directories(poly_host_res_alloc_test PRIVATE src/poly)
+  add_test(NAME poly_host_res_alloc_test COMMAND poly_host_res_alloc_test)
+  if(NOT MSVC)
+    add_executable(poly_metal_compat_fp16_test src/poly/metal_compat_fp16_test.cpp)
+    target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
+    add_test(NAME poly_metal_compat_fp16_test COMMAND poly_metal_compat_fp16_test)
+  endif()
 
 endif()
 
@@ -487,6 +495,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
+  add_test(NAME poly_cpu_x4_test_iq4xs_v2 COMMAND poly_cpu_x4_test)   # the opt-in IQ4_XS four-row kernel
+  set_tests_properties(poly_cpu_x4_test_iq4xs_v2 PROPERTIES ENVIRONMENT "STRATA_QUANT_IQ4XS_X4_V2=1")
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
@@ -545,6 +555,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                     Threads::Threads)
     add_test(NAME poly_basinkv_test COMMAND poly_basinkv_test)
     set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
+    # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
+    add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                        src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                        src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                        src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
+                                        src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp
+                                        src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu
+                                        src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                        src/core/conversation_memory.cpp)
+    target_include_directories(poly_regression_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                            ${_strata_gpu_include_directories})
+    target_link_libraries(poly_regression_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                                                       ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                       ${_strata_poly_driver} Threads::Threads)
+    add_test(NAME poly_regression_test COMMAND poly_regression_test)
+    set_tests_properties(poly_regression_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # --kv int8/int8k's kernels (store_int8 / attend_int8) against ggml's own quantizer and against attend() over the
   # same numbers in fp16.  The reference is ggml-cpu's quantize_row_q8_0_ref, hence the ggml links; under HIP the

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -57,6 +59,7 @@ def _write_synthetic_gguf(
     experts: int = 256,
     pre: str = "qwen4",
     include_merges: bool = True,
+    extra_tensors: tuple[str, ...] = (),
 ) -> None:
     """Write a minimal valid GGUF v3 file with bounded metadata + small F32/Q8_0 tensors for inspect & preflight tests."""
     kvs: list[tuple[str, int, bytes]] = [
@@ -79,6 +82,7 @@ def _write_synthetic_gguf(
         ("output_norm.weight", [embd], 0, embd * 4),
         ("blk.0.ffn_gate_exps.weight", [32, 1, 1], 8, 34),
         (f"blk.{last_blk}.ffn_gate_exps.weight", [32, 1, 1], 8, 34),
+        *((name, [8], 0, 32) for name in extra_tensors),
     ]
     buf = bytearray()
     buf += b"GGUF" + struct.pack("<IQQ", 3, len(tensor_specs), len(kvs))
@@ -160,6 +164,68 @@ class Qwen4CatalogAndPins(unittest.TestCase):
         self.assertEqual(setup.qwen4_recommended_size(fam, 32.0), "UD-Q4_K_XL")
         self.assertEqual(setup.qwen4_recommended_size(fam, 64.0), "UD-Q4_K_XL")
 
+    def test_hf_revisions_integrity_and_docs_sync(self):
+        """Offline integrity guard for HF_REVISIONS (#471): valid repo/40-hex pins, no known-404 SHAs,
+        and docs/models/qwen4.md stays in sync with setup.HF_REVISIONS[QWEN4_REPO]."""
+        repo_re = re.compile(r"^[^/\s]+/[^/\s]+$")
+        dead_revs = {
+            "742bc191ff171a5678cc369d5d82436612426e23",  # unsloth/Qwen4-35B-A3B-GGUF (#471)
+            "0912d33141f77e10705345a6732bfd83f0252fdc",  # LiquidAI/LFM2.5-24B-A2B-GGUF (#471)
+        }
+        self.assertGreaterEqual(len(setup.HF_REVISIONS), 30)
+        for repo, rev in setup.HF_REVISIONS.items():
+            with self.subTest(repo=repo):
+                self.assertRegex(repo, repo_re)
+                self.assertRegex(rev, HEX40)
+                self.assertNotIn(rev, dead_revs)
+
+        self.assertEqual(
+            setup.HF_REVISIONS["unsloth/Qwen4-35B-A3B-GGUF"],
+            "85a51187d937d87d799be9a10fa30732ee31432c",
+        )
+        self.assertEqual(
+            setup.HF_REVISIONS["LiquidAI/LFM2.5-24B-A2B-GGUF"],
+            "d790f111166905bfb36a81e12a403701ac23a1ca",
+        )
+
+        # Every hf() URL across setup catalogs must point to a pinned repo in HF_REVISIONS (or an explicit REV_PINS commit)
+        url_re = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[0-9a-f]{40})/")
+        rev_pin_keys = set(setup.REV_PINS)
+        for catalog in (setup.FAMILIES, setup.OWN_PATH_FAMILIES, setup.HY4_FAMILIES, setup.QWEN4_FAMILIES):
+            for fam_name, fam in catalog.items():
+                urls = [fam[k] for k in ("hf", "mmproj_hf", "draft_hf", "template_hf", "mtp_hf", "dflash2_hf")
+                        if isinstance(fam.get(k), str)]
+                for m_cfg in (fam.get("models") or {}).values():
+                    if isinstance(m_cfg, dict):
+                        for k in ("hf", "mmproj_hf", "draft_hf"):
+                            if isinstance(m_cfg.get(k), str):
+                                urls.append(m_cfg[k])
+                for u in urls:
+                    m = url_re.match(u)
+                    self.assertIsNotNone(m, f"{fam_name}: unpinned URL {u}")
+                    repo, rev = m.group("repo"), m.group("rev")
+                    self.assertIn(repo, setup.HF_REVISIONS)
+                    if (repo, rev) not in rev_pin_keys:
+                        self.assertEqual(rev, setup.HF_REVISIONS[repo], f"{fam_name}: stale rev in {u}")
+
+        qwen4_doc = (ROOT.parent / "docs" / "models" / "qwen4.md").read_text(encoding="utf-8")
+        self.assertIn(setup.HF_REVISIONS[setup.QWEN4_REPO], qwen4_doc)
+        self.assertNotIn("742bc191ff171a5678cc369d5d82436612426e23", qwen4_doc)
+
+    @unittest.skipUnless(
+        os.environ.get("STRATA_LIVE_HF_CHECK") == "1",
+        "offline by default; set STRATA_LIVE_HF_CHECK=1 to verify all HF_REVISIONS against Hugging Face",
+    )
+    def test_hf_revisions_live_api(self):
+        for repo, rev in setup.HF_REVISIONS.items():
+            url = f"https://huggingface.co/api/models/{repo}/revision/{rev}"
+            req = urllib.request.Request(url, headers={"User-Agent": "polystrata-hf-pin-check"})
+            with self.subTest(repo=repo, rev=rev):
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(payload.get("sha"), rev)
+
 
 class Qwen4InspectCustomGgufAndPreflight(unittest.TestCase):
     def test_inspect_and_plan_import_identify_qwen4_on_strata_poly(self):
@@ -198,6 +264,20 @@ class Qwen4InspectCustomGgufAndPreflight(unittest.TestCase):
             self.assertEqual(plan["candidate_selection"]["model"], "UD-IQ2_XS")
             self.assertEqual(plan["candidate_selection"]["engine"], "strata-poly")
 
+    def test_qwen4_mtp_sidecar_scans_later_shards(self):
+        """Multi-shard custom GGUF where blk.40.nextn.eh_proj.weight resides in a later shard (#481)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            s1 = Path(tmp) / "Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf"
+            s2 = Path(tmp) / "Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf"
+            _write_synthetic_gguf(s1, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+            _write_synthetic_gguf(
+                s2, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4",
+                extra_tensors=("blk.40.nextn.eh_proj.weight",),
+            )
+            has_own, sidecar = setup.qwen4_mtp_sidecar([s1, s2])
+            self.assertTrue(has_own)
+            self.assertIsNone(sidecar)
+
 
 class InstallQwen4OnStrataPoly(unittest.TestCase):
     def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
@@ -213,7 +293,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
-    def _run_install(self, t: Path, a: argparse.Namespace, *, gpu=None, hip: bool = False):
+    def _run_install(self, t: Path, a: argparse.Namespace | None, *, gpu=None, hip: bool = False, verify=None):
         gpu = gpu or GPU_NV
         eng = t / setup.ENGINE_POLY_DIR
         eng.mkdir(parents=True, exist_ok=True)
@@ -251,11 +331,68 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
                 mock.patch.object(setup, "engine_lib_dirs", lambda e: []), \
                 mock.patch.object(setup, "download", fake_download), \
                 mock.patch.object(setup, "check_shards", lambda shards: None), \
-                mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
+                mock.patch.object(setup, "verify_sha256", verify or (lambda *a, **k: None)), \
                 mock.patch.object(setup, "run", fake_run), \
                 mock.patch.object(setup, "write_run_script", lambda tag, cfg, port, *_: t / f"run-{tag}.bat"):
-            rc, out = quiet(setup.install_qwen4, a, "qwen4", gpu, hip, 13, [], 64.0, t / "data", [], 8080, None)
+            if a is None:
+                rc, out = quiet(setup.main)
+            else:
+                rc, out = quiet(setup.install_qwen4, a, "qwen4", gpu, hip, 13, [], 64.0, t / "data", [], 8080, None)
         return rc, out, eng, ran_cmds, downloaded
+
+    def test_custom_gguf_finds_shared_projector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            folder = t / "UD-IQ2_XS"
+            folder.mkdir()
+            model = folder / "Qwen4-35B-A3B-UD-IQ2_XS.gguf"
+            _write_synthetic_gguf(model, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+            projector = t / "mmproj-BF16.gguf"
+            projector.write_bytes(b"stub")
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            gpu = dict(GPU_NV, arch="89")
+            argv = ["setup.py", "--custom-gguf", str(folder), "--vision", "gpu", "--mtp", "off", "--yes", "--no-start"]
+            # Exercise CLI detection and dispatch with no explicit family, size or GGUF directory.
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.dict(fam["sha256"], {projector.name: (4, "unused")}), \
+                    mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
+                                        installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
+                                        gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
+                                        cpu_info=lambda: ("Test CPU", True, False), ram_gb=lambda: 64.0,
+                                        page_file_gb=lambda: None, pcie_link=lambda i: None):
+                rc, out, _, _, downloads = self._run_install(t, None)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["vision"]["model"], str(model))
+            self.assertEqual(cfg["vision"]["mmproj"], str(projector))
+            self.assertEqual(downloads, [])
+
+    def test_gguf_dir_finds_vision_projector_in_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            folder = t / "UD-IQ2_XS"
+            folder.mkdir()
+            for i in range(1, fam["shards"] + 1):
+                (folder / fam["file"].format(q=folder.name, i=i)).touch()
+            projector = t / fam["mmproj"]
+            projector.write_bytes(b"stub")
+            a = self._base_args(t, model=folder.name, gguf_dir=str(folder), mtp="off")
+            real_verify = setup.verify_sha256
+
+            def verify(path, *args, **kwargs):
+                if path == projector:
+                    real_verify(path, *args, **kwargs)
+
+            digest = hashlib.sha256(b"stub").hexdigest()
+            with mock.patch.dict(fam["sha256"], {projector.name: (4, digest)}), mock.patch.object(setup, "ROOT", t):
+                rc, _, _, _, downloads = self._run_install(t, a, verify=verify)
+                self.assertFalse(projector.with_name(projector.name + ".done").exists())
+                self.assertEqual(setup._kept_mark(projector).read_text(), "sha256 " + digest)
+            self.assertEqual(rc, 0)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["vision"]["mmproj"], str(projector))
+            self.assertFalse(any(dst.name == projector.name for _, dst in downloads))
 
     def test_install_qwen4_uses_strata_poly_tokenizer_and_no_iq_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,7 +438,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             # Pre-seed UD-IQ2_XS shard 2 (same 11.52 GB IQ4_NL PLE hash as UD-Q4_K_XL)
-            other_dir = t / "models" / "qwen4-ud-iq2_xs"
+            other_dir = t / "models" / "qwen4-UD-IQ2_XS"
             other_dir.mkdir(parents=True)
             other_ple = other_dir / "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf"
             other_ple.write_bytes(b"ple-table-data")
@@ -317,8 +454,99 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             # Only shard 1 was downloaded; shard 2 was hardlinked from UD-IQ2_XS
             dl_names = [p.name for _url, p in dl]
             self.assertEqual(dl_names, ["Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"])
-            s2 = t / "models" / "qwen4-ud-q4_k_xl" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            s2 = t / "models" / "qwen4-UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            self.assertIn(s2.parent.name, {p.name for p in (t / "models").iterdir()})
             self.assertEqual(s2.read_bytes(), b"ple-table-data")
+
+    def _single_file_model(self, folder: Path, *sidecars: str, probe: bool = True) -> Path:
+        """A single-file GGUF without the draft block (llama.cpp --no-mtp: 40 blocks, no nextn key) and MTP sidecars."""
+        main = folder / "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+        _write_synthetic_gguf(main, blocks=40, nextn=0)
+        for name in sidecars:
+            _write_synthetic_gguf(folder / name, blocks=41, nextn=1,
+                                  extra_tensors=("blk.40.nextn.eh_proj.weight",) if probe else ())
+        return main
+
+    def test_mtp_sidecar_is_found_for_a_file_without_the_draft_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Unsloth's layout: the block is in the file (blk.40, nextn_predict_layers = 1): no sidecar is looked for
+            own = t / "own" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+            _write_synthetic_gguf(own, blocks=41, nextn=1, extra_tensors=("blk.40.nextn.eh_proj.weight",))
+            _write_synthetic_gguf(own.with_name("mtp-Qwen4-35B-A3B-Q8_0.gguf"), blocks=41, nextn=1,
+                                  extra_tensors=("blk.40.nextn.eh_proj.weight",))
+            self.assertEqual(setup.qwen4_mtp_sidecar([own]), (True, None))
+
+            # the model's own quantization before Q8_0, Q8_0 before any other
+            both = self._single_file_model(t / "both", "mtp-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+                                           "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+                                           "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+            self.assertEqual(setup.qwen4_mtp_sidecar([both]),
+                             (False, both.with_name("mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")))
+            q8 = self._single_file_model(t / "q8", "mtp-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+                                         "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf")
+            self.assertEqual(setup.qwen4_mtp_sidecar([q8]),
+                             (False, q8.with_name("mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf")))
+
+            # a sidecar named after this model before another model's, whatever its quantization; another model's
+            # is taken when it is the only one
+            mixed = self._single_file_model(t / "mixed", "mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+                                            "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf")
+            self.assertEqual(setup.qwen4_mtp_sidecar([mixed]),
+                             (False, mixed.with_name("mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf")))
+            other = self._single_file_model(t / "other", "mtp-Qwen4-35B-A3B-Q8_0.gguf")
+            self.assertEqual(setup.qwen4_mtp_sidecar([other]),
+                             (False, other.with_name("mtp-Qwen4-35B-A3B-Q8_0.gguf")))
+
+            # no sidecar, or one without the block after the model's last: nothing to pass
+            self.assertEqual(setup.qwen4_mtp_sidecar([self._single_file_model(t / "none")]), (False, None))
+            bad = self._single_file_model(t / "bad", "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", probe=False)
+            self.assertEqual(setup.qwen4_mtp_sidecar([bad]), (False, None))
+
+    def test_custom_single_file_gguf_passes_its_mtp_sidecar_as_draft_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            main = self._single_file_model(t / "mine", "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+            sidecar = main.with_name("mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            size = dict(fam["models"]["UD-Q4_K_XL"], about="your own file")
+            with mock.patch.dict(fam["models"], {"Q4_K_M": size}):
+                a = self._base_args(t, model="Q4_K_M", vision="no", _custom_gguf_shards=[main])
+                rc, out, _eng, _cmds, dl = self._run_install(t, a)
+                self.assertEqual(rc, 0)
+                self.assertEqual(dl, [])                   # one's own files: nothing is downloaded
+                self.assertIn("MTP sidecar mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", out)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-uncensored-q4_k_m.json").read_text(encoding="utf-8"))
+                args = cfg["args"]
+                self.assertEqual(args[args.index("--model") + 1], str(main))
+                self.assertEqual(args[args.index("--draft-model") + 1], str(sidecar))
+                self.assertNotIn("--no-draft", args)
+                self.assertNotIn("drafting", cfg)          # the model's own MTP, not DFlash2
+                # the server keeps a .gguf draft block for strata-poly, with drafting unset and with "mtp" asked by name
+                for asked in (cfg, {**cfg, "drafting": "mtp"}):
+                    resolved = S.engine_args(asked, announce=False)
+                    self.assertEqual(resolved[resolved.index("--draft-model") + 1], str(sidecar))
+
+                # --mtp off: no sidecar is passed
+                a = self._base_args(t, model="Q4_K_M", vision="no", mtp="off", _custom_gguf_shards=[main])
+                rc, _out, _eng, _cmds, _dl = self._run_install(t, a)
+                self.assertEqual(rc, 0)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-uncensored-q4_k_m.json").read_text(encoding="utf-8"))
+                self.assertNotIn("--draft-model", cfg["args"])
+                self.assertIn("--no-draft", cfg["args"])
+
+        # without a sidecar the model is installed, with a warning, and runs without drafting (a folder of its own:
+        # the config above keeps "mtp": false until --mtp on)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            alone = self._single_file_model(t / "alone")
+            with mock.patch.dict(fam["models"], {"Q4_K_M": size}):
+                a = self._base_args(t, model="Q4_K_M", vision="no", _custom_gguf_shards=[alone])
+                rc, out, _eng, _cmds, _dl = self._run_install(t, a)
+                self.assertEqual(rc, 0)
+                self.assertIn("no draft block of its own", out)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-uncensored-q4_k_m.json").read_text(encoding="utf-8"))
+                self.assertNotIn("--draft-model", cfg["args"])
 
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
         with tempfile.TemporaryDirectory() as tmp:

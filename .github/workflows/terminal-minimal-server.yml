@@ -12,6 +12,7 @@ on:
       - terminal/serve/**
       - terminal/tests/terminal/test_runtime.py
       - terminal/tools/minimal_server_smoke.py
+      - terminal/tools/run_unittest_parallel.py
       - terminal/tools/strata_tokenizer.py
   pull_request:
     paths:
@@ -23,6 +24,7 @@ on:
       - terminal/serve/**
       - terminal/tests/terminal/test_runtime.py
       - terminal/tools/minimal_server_smoke.py
+      - terminal/tools/run_unittest_parallel.py
       - terminal/tools/strata_tokenizer.py
   workflow_dispatch:
 
@@ -67,4 +69,13 @@ jobs:
       - name: Run full server suite without terminal packages
         shell: bash
         run: |
-          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest discover -s terminal/serve -p 'test_*.py'
+          "$RUNNER_TEMP/strata-runtime-venv/bin/python" terminal/tools/run_unittest_parallel.py \
+            --start-dir terminal/serve \
+            --top-level-dir terminal \
+            --pattern 'test_*.py' \
+            --jobs 4 \
+            --retry-flakes 1 \
+            --require-venv \
+            --forbid-module pytest \
+            --forbid-module rich \
+            --forbid-module textual

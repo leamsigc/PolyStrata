@@ -1,0 +1,121 @@
+== job start 07:30:14
+== production <production-service> stopped 07:30:14
+######## qwen36-ud-q4_k_m official (poly.13), model_name qwen3.6-35b-a3b-ud-q4_k_m 07:30:14
+== qwen36-ud-q4_k_m load 1 A-default-run1 start 07:30:14
+A-default-run1 exit 0 07:30:57
+== qwen36-ud-q4_k_m load 2 A-default-run2 start 07:30:58
+A-default-run2 exit 0 07:31:30
+== qwen36-ud-q4_k_m load 3 A-default-run3 start 07:31:31
+A-default-run3 exit 0 07:32:03
+== qwen36-ud-q4_k_m load 4 A-24000-run1 start 07:32:04
+A-24000-run1 exit 0 07:33:00
+== qwen36-ud-q4_k_m load 5 A-24000-run2 start 07:33:01
+A-24000-run2 exit 0 07:33:57
+== qwen36-ud-q4_k_m load 6 A-24000-run3 start 07:33:57
+A-24000-run3 exit 0 07:34:53
+== qwen36-ud-q4_k_m load 7 B-official start 07:34:54
+B-official exit 0 07:37:54
+== qwen36-ud-q4_k_m-compare load 1 P12-pair1 start 07:37:55
+P12-pair1 exit 0 07:40:47
+== qwen36-ud-q4_k_m-compare load 2 P13-pair1 start 07:40:48
+P13-pair1 exit 0 07:43:40
+Traceback (most recent call last):
+  File "<stdin>", line 7, in <module>
+  File "<stdin>", line 3, in rows
+FileNotFoundError: [Errno 2] No such file or directory: '<job-dir>/results/qwen36-ud-q4_k_m-compare/B/P12-pair1/results.json'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys;sys.exit(0 if float('')>5 else 1)
+                             ~~~~~^^^^
+ValueError: could not convert string to float: ''
+######## qwen36-ud-q4_k_m done 07:43:40
+######## groot-q4_k_m official (poly.13), model_name groot-19b-a3b-261023-q4_k_m 07:43:40
+== groot-q4_k_m load 1 A-default-run1 start 07:43:40
+A-default-run1 exit 0 07:44:31
+== groot-q4_k_m load 2 A-default-run2 start 07:44:32
+A-default-run2 exit 0 07:45:02
+== groot-q4_k_m load 3 A-default-run3 start 07:45:02
+A-default-run3 exit 0 07:45:32
+== groot-q4_k_m load 4 A-24000-run1 start 07:45:33
+A-24000-run1 exit 0 07:46:25
+== groot-q4_k_m load 5 A-24000-run2 start 07:46:26
+A-24000-run2 exit 0 07:47:18
+== groot-q4_k_m load 6 A-24000-run3 start 07:47:19
+A-24000-run3 exit 0 07:48:12
+== groot-q4_k_m load 7 B-official start 07:48:12
+B-official exit 0 07:50:54
+== groot-q4_k_m-compare load 1 P12-pair1 start 07:50:55
+P12-pair1 exit 0 07:53:40
+== groot-q4_k_m-compare load 2 P13-pair1 start 07:53:40
+P13-pair1 exit 0 07:56:24
+Traceback (most recent call last):
+  File "<stdin>", line 7, in <module>
+  File "<stdin>", line 3, in rows
+FileNotFoundError: [Errno 2] No such file or directory: '<job-dir>/results/groot-q4_k_m-compare/B/P12-pair1/results.json'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys;sys.exit(0 if float('')>5 else 1)
+                             ~~~~~^^^^
+ValueError: could not convert string to float: ''
+######## groot-q4_k_m done 07:56:25
+######## inkling-ud-q4_k_xl official (poly.13), model_name inkling-2-mini-ud-q4_k_xl 07:56:25
+== inkling-ud-q4_k_xl load 1 A-default-run1 start 07:56:25
+A-default-run1 exit 0 07:57:37
+== inkling-ud-q4_k_xl load 2 A-default-run2 start 07:57:38
+A-default-run2 exit 0 07:58:35
+== inkling-ud-q4_k_xl load 3 A-default-run3 start 07:58:36
+A-default-run3 exit 0 07:59:33
+== inkling-ud-q4_k_xl load 4 A-24000-run1 start 07:59:34
+A-24000-run1 exit 0 08:01:09
+== inkling-ud-q4_k_xl load 5 A-24000-run2 start 08:01:09
+A-24000-run2 exit 0 08:02:44
+== inkling-ud-q4_k_xl load 6 A-24000-run3 start 08:02:44
+A-24000-run3 exit 0 08:04:19
+== inkling-ud-q4_k_xl load 7 B-official start 08:04:19
+B-official exit 0 08:09:43
+== inkling-ud-q4_k_xl-compare load 1 P12-pair1 start 08:09:44
+P12-pair1 exit 0 08:15:06
+== inkling-ud-q4_k_xl-compare load 2 P13-pair1 start 08:15:07
+P13-pair1 exit 0 08:20:24
+Traceback (most recent call last):
+  File "<stdin>", line 7, in <module>
+  File "<stdin>", line 3, in rows
+FileNotFoundError: [Errno 2] No such file or directory: '<job-dir>/results/inkling-ud-q4_k_xl-compare/B/P12-pair1/results.json'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys;sys.exit(0 if float('')>5 else 1)
+                             ~~~~~^^^^
+ValueError: could not convert string to float: ''
+######## inkling-ud-q4_k_xl done 08:20:25
+######## qwen4-ud-q4_k_xl official (poly.13), model_name qwen4-35b-a3b-ud-q4_k_xl 08:20:25
+== qwen4-ud-q4_k_xl load 1 A-default-run1 start 08:20:25
+A-default-run1 exit 0 08:21:39
+== qwen4-ud-q4_k_xl load 2 A-default-run2 start 08:21:40
+A-default-run2 exit 0 08:22:17
+== qwen4-ud-q4_k_xl load 3 A-default-run3 start 08:22:18
+A-default-run3 exit 0 08:22:54
+== qwen4-ud-q4_k_xl load 4 A-24000-run1 start 08:22:55
+A-24000-run1 exit 0 08:23:43
+== qwen4-ud-q4_k_xl load 5 A-24000-run2 start 08:23:44
+A-24000-run2 exit 0 08:24:31
+== qwen4-ud-q4_k_xl load 6 A-24000-run3 start 08:24:32
+A-24000-run3 exit 0 08:25:19
+== qwen4-ud-q4_k_xl load 7 B-official start 08:25:20
+B-official exit 0 08:28:33
+== qwen4-ud-q4_k_xl-compare load 1 P12-pair1 start 08:28:34
+P12-pair1 exit 0 08:32:15
+== qwen4-ud-q4_k_xl-compare load 2 P13-pair1 start 08:32:16
+P13-pair1 exit 0 08:35:58
+Traceback (most recent call last):
+  File "<stdin>", line 7, in <module>
+  File "<stdin>", line 3, in rows
+FileNotFoundError: [Errno 2] No such file or directory: '<job-dir>/results/qwen4-ud-q4_k_xl-compare/B/P12-pair1/results.json'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys;sys.exit(0 if float('')>5 else 1)
+                             ~~~~~^^^^
+ValueError: could not convert string to float: ''
+== qwen4-ud-q4_k_xl-compare load 3 P13-oldfile start 08:36:00
+P13-oldfile exit 0 08:39:28
+######## qwen4-ud-q4_k_xl done 08:39:29
+== all done (production NOT restored; Bench mode) 08:39:29

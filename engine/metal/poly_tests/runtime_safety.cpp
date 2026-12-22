@@ -1,10 +1,45 @@
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
 #include <cassert>
+#include <chrono>
+#include <string>
 #include <thread>
 #include <atomic>
-int main(int argc,char**) {
+int main(int argc,char** argv) {
     if(argc>1) {
+        const std::string mode(argv[1]);
+        if(mode=="failure_copy") {
+            g::Stream s;ck(g::stream_create(&s));Buffer x(128);
+            unsigned char host_buf[128]{};
+            ck(g::memset_async(x.ptr,0,128,s));g::metal::testing::fail_next_completion();
+            const g::Error sub=g::metal::submit(s);
+            if(sub!=g::kSuccess&&sub!=g::kErrorLaunchFailure)return 1;
+            if(g::memcpy_async(host_buf,x.ptr,128,g::kDeviceToHost,s)!=g::kErrorLaunchFailure)return 2;
+            if(g::get_last_error()!=g::kErrorLaunchFailure)return 3;
+            g::stream_destroy(s);std::puts("failed completion fails host copy: OK");return 0;
+        }
+        if(mode=="failure_stream_query") {
+            g::Stream s;ck(g::stream_create(&s));Buffer x(128);
+            ck(g::memset_async(x.ptr,0,128,s));g::metal::testing::fail_next_completion();
+            g::Error q=g::kNotReady;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while((q=g::stream_query(s))==g::kNotReady&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::yield();
+            if(q!=g::kErrorLaunchFailure)return 1;
+            if(g::get_last_error()!=g::kErrorLaunchFailure)return 2;
+            g::stream_destroy(s);std::puts("failed completion fails stream_query: OK");return 0;
+        }
+        if(mode=="failure_event_query") {
+            g::Stream s;ck(g::stream_create(&s));Buffer x(128);g::Event event;ck(g::event_create(&event));
+            ck(g::memset_async(x.ptr,0,128,s));g::metal::testing::fail_next_completion();ck(g::event_record(event,s));
+            g::Error q=g::kNotReady;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while((q=g::event_query(event))==g::kNotReady&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::yield();
+            if(q!=g::kErrorLaunchFailure)return 1;
+            if(g::get_last_error()!=g::kErrorLaunchFailure)return 2;
+            g::event_destroy(event);g::stream_destroy(s);std::puts("failed completion fails event_query: OK");return 0;
+        }
         g::Stream s;ck(g::stream_create(&s));Buffer x(128);g::Event event;ck(g::event_create(&event));
         ck(g::memset_async(x.ptr,0,128,s));g::metal::testing::fail_next_completion();ck(g::event_record(event,s));
         if(g::event_synchronize(event)!=g::kErrorLaunchFailure)return 1;

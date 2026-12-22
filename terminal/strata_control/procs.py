@@ -31,6 +31,7 @@ from pathlib import Path
 
 from strata_control import paths
 from strata_control import atomic as _atomic_mod
+from strata_control.childenv import windows_no_window_kwargs
 
 WINDOWS = os.name == "nt"
 SCHEMA = 1
@@ -323,7 +324,7 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
             _signal_verified(record, signal.SIGKILL)
     else:
         if is_same(pid, record["token"], record["cmd"]):
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)      # one PID, verified just above
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, **windows_no_window_kwargs())      # one PID, verified just above
     started = time.monotonic()
     deadline = started + settle
     told = 0

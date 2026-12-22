@@ -252,12 +252,15 @@ static PyObject* py_feed_tokens_plain_sse(PyObject* self, PyObject* args) {
     int has_stops = stop_chars.len > 0;
     if (has_stops) {
         const uint8_t* sc = (const uint8_t*) stop_chars.buf;
+        int high_marked = 0;
         for (Py_ssize_t k = 0; k < stop_chars.len; ++k) {
             stop_map[sc[k]] = 1;
-            if (sc[k] >= 0x80) {
-                /* Non-ASCII stop char: mark all high bytes as potential trigger */
+            if (!high_marked && sc[k] >= 0x80) {
+                /* Non-ASCII stop char: mark all high bytes as potential trigger,
+                 * but keep scanning so any subsequent ASCII stop bytes are also marked.
+                 */
                 for (int b = 0x80; b < 256; ++b) stop_map[b] = 1;
-                break;
+                high_marked = 1;
             }
         }
     }

@@ -161,6 +161,60 @@ class AppleSensorsTest(unittest.TestCase):
         self.assertTrue(all(k not in r for k in ("temp", "power")))
         self.assertIn("powermetrics", metal.note)
 
+    def test_metal_mem_alloc_additive_and_reuses_cached_block(self):
+        from types import SimpleNamespace
+        from serve.test_server import IOREG_FIXTURE, WORKING_SET
+
+        calls = 0
+
+        def counted_run():
+            nonlocal calls
+            calls += 1
+            return IOREG_FIXTURE
+
+        metal = telemetry._Metal(0, run=counted_run)
+        self.assertEqual(calls, 1)                                       # __init__ read once
+        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+            reading = metal.read()
+        # _Metal.read() contract is unchanged: exact dict with mem_used == In use system memory
+        self.assertEqual(reading, {"util": 76, "mem_used": 13384105984, "mem_total": WORKING_SET})
+        self.assertEqual(calls, 2)
+        # mem_alloc() parses Alloc system memory from the cached block without an extra ioreg call
+        self.assertEqual(metal.mem_alloc(), 22991831040)
+        self.assertEqual(calls, 2)
+
+        # Standalone mem_alloc() (before read()) and missing/empty fixtures
+        self.assertEqual(telemetry._Metal(0, run=lambda: IOREG_FIXTURE).mem_alloc(), 22991831040)
+        self.assertIsNone(telemetry._Metal(1, run=lambda: IOREG_FIXTURE).mem_alloc())
+        self.assertIsNone(telemetry._Metal(0, run=lambda: "").mem_alloc())
+
+        # Telemetry.sample() attaches gpu_mem_alloc for single-GPU _Metal with zero extra ioreg calls
+        t = telemetry.Telemetry.__new__(telemetry.Telemetry)
+        t.gpu = metal
+        t.gpus = [(0, metal)]
+        t.ps = None
+        t.fallback = SimpleNamespace(cpu=lambda: 10.0, ram=lambda: (8 << 30, 16 << 30))
+        t.cgroup = None
+        t.quota = False
+        t.extra = None
+        t._disk_prev = None
+        calls_before = calls
+        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+            s = t.sample()
+        self.assertEqual(calls, calls_before + 1)                        # exactly one _run() for both read() & mem_alloc()
+        self.assertEqual(s["gpu_mem_used"], 13384105984)
+        self.assertEqual(s["gpu_mem_alloc"], 22991831040)
+
+        # Non-Metal GPU (and Mock objects without int mem_alloc) do NOT emit gpu_mem_alloc
+        for fake_gpu in (
+            SimpleNamespace(ok=lambda: True, read=lambda: {"util": 50, "mem_used": 4 << 30, "mem_total": 8 << 30}),
+            mock.Mock(ok=lambda: True, read=lambda: {"util": 50, "mem_used": 4 << 30, "mem_total": 8 << 30}),
+        ):
+            t.gpu = fake_gpu
+            t.gpus = [(0, fake_gpu)]
+            s2 = t.sample()
+            self.assertNotIn("gpu_mem_alloc", s2)
+
 
 if __name__ == "__main__":
     unittest.main()

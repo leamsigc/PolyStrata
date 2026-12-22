@@ -24,6 +24,13 @@ void set_optimize(bool enabled);
 bool optimize();
 /// Submit pending commands without a host wait; graph capture records the boundary.
 Error submit(Stream s);
+/// MTLSharedEvent doorbell primitives for partial-VRAM decode (graph-recordable signal/wait).
+uint64_t bell_begin_pass(Stream s, uint64_t n_slots);
+Error bell_record_signal(Stream s, uint64_t rel_offset);
+Error bell_record_wait(Stream s, uint64_t rel_offset);
+bool bell_wait_host(Stream s, uint64_t want, uint64_t timeout_ms);
+void bell_signal_host(Stream s, uint64_t val);
+void bell_unwind_host(Stream s, uint64_t target_val);
 /// Dispatches between parallel_begin() and parallel_end() have no data dependencies on each other and may run
 /// concurrently without intervening memory barriers (recorded by graph capture).
 Error parallel_begin(Stream s);
@@ -61,14 +68,23 @@ struct Resources {
     const Access* modes = nullptr;      // optional per-pointer access mode (defaults to RW)
     const size_t* sizes = nullptr;      // optional per-pointer byte span (0 => [offset, alloc->bytes))
     bool indirect_readonly = true;      // pointer-table targets are read-only by default (weight tables)
+    const void* indirect_table2 = nullptr;  // optional second pointer-table dependency (e.g. split gate/up)
 };
 Error register_indirect(const void* table, const void* const* pointers, size_t count);
 
 
 /// Compile MSL source at run time (the Command Line Tools have no offline `metal` compiler) and return the pipeline
-/// of `function`.  Cached by (source name, function name); nullptr and `err` on failure.
-MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err);
+/// of `function`.  Cached by (source name, fast_math, function name); nullptr and `err` on failure.
+/// `fast_math=false` (default) forces `MTL::MathModeSafe`; `fast_math=true` compiles a separate `MTL::MathModeFast`
+/// library and must only be used by parity-verified linear GEMV/GEMM kernels.
+MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err,
+                                    bool fast_math = false);
 uint32_t max_threads(MTL::ComputePipelineState* p);
+
+/// Live and peak device/host buffer bytes tracked by the Metal runtime (for zero-overhead repack assertions).
+size_t current_allocated_bytes();
+size_t peak_allocated_bytes();
+void reset_peak_allocated_bytes();
 
 struct Grid {
     uint32_t x = 1, y = 1, z = 1;
@@ -109,7 +125,15 @@ struct ProfHint {
     uint64_t flops = 0;
 };
 
+struct ProfCounts {
+    uint64_t dispatches = 0;
+    uint64_t barriers = 0;
+    uint64_t parallel_begins = 0;
+    uint64_t parallel_skipped_barriers = 0;
+};
+
 int prof_level();
+ProfCounts prof_counts();
 void prof_push_hint(ProfHint h);
 void prof_reset();
 void prof_report(FILE* out = nullptr);

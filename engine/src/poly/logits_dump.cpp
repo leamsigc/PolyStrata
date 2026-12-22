@@ -40,20 +40,28 @@ const char* const kUsage =
     "  --tail-skip N            skip cold experts ranked >= N (requires --chunk-size < 32)\n"
     "  --skip-weight F          skip cold experts below router weight share F (requires --chunk-size < 32)\n"
     "  --route-top N            drop routed experts from rank N onward (requires --chunk-size < 32)\n"
+    "  --tail-renorm            renormalize remaining experts' weights after pruning (STRATA_TAIL_RENORM=1)\n"
+    "  --no-tail-renorm         disable tail renormalization (default)\n"
+    "  --cold-lut-cache MODE    auto (beside GGUF), off (heap), or a cache file path\n"
     "  --cold-lut               repack RAM-resident cold experts to T-MAC LUT\n"
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
     "  --attn-requant FMT       Inkling 2 attention requant: q4_0|q5_0|q5_k|q6_k|iq4_nl|off\n"
+    "  --dense-requant SPEC     Qwen4 dense requant: q4_k|q4_0|q5_0|q5_k|iq4_nl[+head]|off\n"
     "  --loop-bf16              Inkling 2 loop controllers in BF16\n"
     "  --no-loop-bf16           Inkling 2 loop controllers in F32\n"
     "  --loopcd-hidden F        Inkling 2 LoopCD-Hidden extrapolation weight in [0, 1]\n"
     "  --prompt-int8            enable Turing int8 prompt GEMM\n"
     "  --no-prompt-int8         disable int8 prompt GEMM\n"
     "  --cache-bias F           add F to VRAM-cached expert router scores\n"
+    "  --cache-bias-from-rank K keep Top-K slots unbiased; apply bias on tail slots k >= K\n"
+    "  --consensus-bias F       two-pass batch-consensus bias on C_forced cold experts (requires K >= 1)\n"
     "  --vram-reserve-mib N     VRAM reserve left free after expert cache fill\n"
     "  --gpu-experts N          cap resident GPU experts via STRATA_GPU_EXPERTS=N\n"
     "  --freeze-experts         freeze expert cache split for entire run\n"
     "  --ram-experts-mib N      RAM budget in MiB for cold experts (-1 = all)\n"
+    "  --pool-uncached          bypass OS file cache for bounded cold-expert pool (STRATA_POOL_UNCACHED=1)\n"
+    "  --no-pool-uncached       disable uncached cold-expert pool (default)\n"
     "  --lock-experts           lock cold experts in RAM\n"
     "  --no-gpu-experts         keep all routed experts on CPU\n"
     "  --expert-gpu ID          secondary CUDA device for overflow routed experts\n"
@@ -267,7 +275,10 @@ int main(int argc, char** argv) {
             else if (a == "--tail-skip") o.tail_skip = number(a, val(), 0);
             else if (a == "--skip-weight") o.skip_weight = real_num(a, val(), 0.f, 1.f);
             else if (a == "--route-top") o.route_top = number(a, val(), 0);
+            else if (a == "--tail-renorm") o.tail_renorm = true;
+            else if (a == "--no-tail-renorm") o.tail_renorm = false;
             else if (a == "--cold-lut") o.cold_lut = true;
+            else if (a == "--cold-lut-cache") o.cold_lut_cache = val();
             else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
             else if (a == "--defer-rank") {
                 const std::string v = val();
@@ -278,12 +289,19 @@ int main(int argc, char** argv) {
                 for (char& c : low) c = (char) std::tolower((unsigned char) c);
                 o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
             }
+            else if (a == "--dense-requant") {
+                std::string low = val();
+                for (char& c : low) c = (char) std::tolower((unsigned char) c);
+                o.dense_requant = (low == "off" || low == "none") ? std::string() : low;
+            }
             else if (a == "--loop-bf16") o.loop_bf16 = true;
             else if (a == "--no-loop-bf16") o.loop_bf16 = false;
             else if (a == "--loopcd-hidden") o.loopcd_hidden = real_num(a, val(), 0.f, 1.f);
             else if (a == "--prompt-int8") o.prompt_int8 = 1;
             else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
             else if (a == "--cache-bias") o.cache_bias = real_num(a, val(), 0.f, 1e6f);
+            else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = number(a, val(), 0);
+            else if (a == "--consensus-bias") o.consensus_bias = real_num(a, val(), 0.f, 1e6f);
             else if (a == "--threads") o.threads = number(a, val(), 0);
             else if (a == "--no-graphs") o.graphs = false;
             else if (a == "--no-gpu-experts") o.gpu_experts = false;
@@ -294,6 +312,8 @@ int main(int argc, char** argv) {
                 set_env_var("STRATA_FREEZE_EXPERTS", "1", true);
             }
             else if (a == "--ram-experts-mib") o.ram_experts_mib = number64(a, val(), -2);
+            else if (a == "--pool-uncached") o.pool_uncached = true;
+            else if (a == "--no-pool-uncached") o.pool_uncached = false;
             else if (a == "--lock-experts") o.lock_experts = true;
             else if (a == "--expert-gpu") o.expert_gpu = number(a, val(), -1);
             else if (a == "--layer-split") o.layer_split = val();
@@ -365,11 +385,6 @@ int main(int argc, char** argv) {
                      "unpadded_vocab=%d, n_vocab=%d\n",
                      (long long) e->vram_free_mib(), cached, total, all_cached ? "true" : "false", e->cached_gib(),
                      nv_unpadded, nv_full);
-        if (e->cold_lut_active()) {
-            std::fprintf(stderr, "cold T-MAC LUT (%s): %d experts repacked in %.2f s (%.2f GiB -> %.2f GiB)\n",
-                         e->cold_lut_q2() ? "q2" : "native", e->cold_lut_experts(), e->cold_lut_repack_s(),
-                         e->cold_lut_orig_gib(), e->cold_lut_gib());
-        }
         if (all_cached && (o.tail_skip > 0 || o.skip_weight > 0.f || o.cold_lut || o.cold_q2_lut || o.defer_rank >= 0)) {
             std::fprintf(stderr,
                          "[WARNING] all_cached=true (%d/%d experts in VRAM): cold-expert/offload flags have 0 cold "

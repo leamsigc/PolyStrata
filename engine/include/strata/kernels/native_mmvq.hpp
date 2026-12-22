@@ -179,7 +179,7 @@ bool native_mmvq_slots_wide();
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with
 // nothing launched: there is no kernel for the format (native_mmvq_ids_supported() says so beforehand).
-constexpr std::size_t kMmvqIdsGroupBytes = 1024;
+constexpr std::size_t kMmvqIdsGroupBytes = 4096;
 struct MmvqIds {
     const void* const* table;
     const int32_t* ids;
@@ -190,7 +190,7 @@ struct MmvqIds {
     float* y;
     std::size_t y_stride;
     bool lanes = false;        ///< as MmvqSlots::lanes
-    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 256 Metal opt-in, <= 64 default/CUDA)
     bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
 };
 bool native_mmvq_ids_supported(int ggml_type);

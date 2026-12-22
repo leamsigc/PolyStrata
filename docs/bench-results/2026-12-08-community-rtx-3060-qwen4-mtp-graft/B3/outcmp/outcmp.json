@@ -1,0 +1,326 @@
+[
+ {
+  "prompt": "Explain in three sentences why the sky is blue.",
+  "content": "Sunlight reaching Earth's atmosphere contains all colors of the visible spectrum, but shorter wavelengths like blue and violet are scattered much more strongly than longer wavelengths like red and yellow when they collide with nitrogen and oxygen molecules—a phenomenon called Rayleigh scattering. Although violet light is scattered even more than blue, our eyes are far more sensitive to blue wavelengths and our atmosphere absorbs some of the violet, so we perceive the sky as blue. This scattered blue light is distributed across the entire sky, which is why it appears as a uniform blue dome rather than a blue spot near the sun.",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 34,
+   "completion_tokens": 115,
+   "total_tokens": 149,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 34,
+   "prompt_ms": 2865.1,
+   "prompt_per_token_ms": 84.268,
+   "prompt_per_second": 11.9,
+   "predicted_n": 115,
+   "predicted_ms": 5481.9,
+   "predicted_per_token_ms": 47.669,
+   "predicted_per_second": 21.0,
+   "draft_n": 88,
+   "draft_n_accepted": 55
+  },
+  "wall_s": 8.414
+ },
+ {
+  "prompt": "Write a Python function that returns the n-th Fibonacci number iteratively, with a docstring.",
+  "content": "# Iterative Fibonacci Function in Python\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Return the n-th Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence starts with 0 and 1, and each subsequent number\n    is the sum of the two preceding ones: 0, 1, 1, 2, 3, 5, 8, 13, ...\n\n    Args:\n        n (int): The position in the Fibonacci sequence (must be non-negative).\n                 Index 0 returns 0, index 1 returns 1, index 2 returns 1, etc.\n\n    Returns:\n        int: The n-th Fibonacci number.\n\n    Raises:\n        ValueError: If n is a negative integer.\n\n    Examples:\n        >>> fibonacci(0)\n        0\n        >>> fibonacci(1)\n        1\n        >>> fibonacci(10)\n        55\n    \"\"\"\n    if n < 0:\n        raise ValueError(\"n must be a non-negative integer.\")\n    if n == 0:\n        return 0\n    if n == 1:\n        return 1\n\n    prev, curr =",
+  "finish": "length",
+  "usage": {
+   "prompt_tokens": 42,
+   "completion_tokens": 256,
+   "total_tokens": 298,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 42,
+   "prompt_ms": 5708.8,
+   "prompt_per_token_ms": 135.924,
+   "prompt_per_second": 7.4,
+   "predicted_n": 256,
+   "predicted_ms": 12718.9,
+   "predicted_per_token_ms": 49.683,
+   "predicted_per_second": 20.1,
+   "draft_n": 189,
+   "draft_n_accepted": 161
+  },
+  "wall_s": 18.694
+ },
+ {
+  "prompt": "List the first ten prime numbers, separated by commas.",
+  "content": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 34,
+   "completion_tokens": 35,
+   "total_tokens": 69,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 34,
+   "prompt_ms": 5226.5,
+   "prompt_per_token_ms": 153.721,
+   "prompt_per_second": 6.5,
+   "predicted_n": 35,
+   "predicted_ms": 1096.3,
+   "predicted_per_token_ms": 31.323,
+   "predicted_per_second": 31.9,
+   "draft_n": 24,
+   "draft_n_accepted": 24
+  },
+  "wall_s": 6.665
+ },
+ {
+  "prompt": "Translate into French: 'The library opens at nine and closes at five on weekdays.'",
+  "content": "La bibliothèque ouvre à neuf heures et ferme à dix-sept heures les jours de semaine.",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 40,
+   "completion_tokens": 19,
+   "total_tokens": 59,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 40,
+   "prompt_ms": 1726.3,
+   "prompt_per_token_ms": 43.157,
+   "prompt_per_second": 23.2,
+   "predicted_n": 19,
+   "predicted_ms": 1091.7,
+   "predicted_per_token_ms": 57.458,
+   "predicted_per_second": 17.4,
+   "draft_n": 16,
+   "draft_n_accepted": 10
+  },
+  "wall_s": 2.907
+ },
+ {
+  "prompt": "A train leaves at 14:35 and arrives at 17:10. How long is the trip? Show the steps.",
+  "content": "## Finding the Trip Duration\n\n**Step 1: Break the trip into two parts using the next full hour.**\n\nFrom **14:35** to **15:00** → **25 minutes**\n\n**Step 2: Count the full hours in between.**\n\nFrom **15:00** to **17:00** → **2 hours**\n\n**Step 3: Count the remaining minutes.**\n\nFrom **17:00** to **17:10** → **10 minutes**\n\n**Step 4: Add everything together.**\n\n2 hours + 25 minutes + 10 minutes = **2 hours and 35 minutes**",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 53,
+   "completion_tokens": 149,
+   "total_tokens": 202,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 53,
+   "prompt_ms": 1809.4,
+   "prompt_per_token_ms": 34.14,
+   "prompt_per_second": 29.3,
+   "predicted_n": 149,
+   "predicted_ms": 4181.6,
+   "predicted_per_token_ms": 28.064,
+   "predicted_per_second": 35.6,
+   "draft_n": 84,
+   "draft_n_accepted": 72
+  },
+  "wall_s": 6.069
+ },
+ {
+  "prompt": "Write a haiku about a quiet server room at night.",
+  "content": "Blue LEDs blink slow—\nfans hum through the empty dark,\ndata dreams alone.",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 35,
+   "completion_tokens": 19,
+   "total_tokens": 54,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 35,
+   "prompt_ms": 2283.8,
+   "prompt_per_token_ms": 65.251,
+   "prompt_per_second": 15.3,
+   "predicted_n": 19,
+   "predicted_ms": 1804.8,
+   "predicted_per_token_ms": 94.989,
+   "predicted_per_second": 10.5,
+   "draft_n": 11,
+   "draft_n_accepted": 7
+  },
+  "wall_s": 4.258
+ },
+ {
+  "prompt": "Summarize the plot of Romeo and Juliet in two sentences.",
+  "content": "Two young lovers from feuding noble families in Verona—Romeo Montague and Juliet Capulet—secretly marry and discover their families' bitter hatred only after their union. A series of tragic misunderstandings and untimely deaths leads both to take their own lives, ultimately shaming their households into peace.",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 36,
+   "completion_tokens": 64,
+   "total_tokens": 100,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 36,
+   "prompt_ms": 1459.0,
+   "prompt_per_token_ms": 40.528,
+   "prompt_per_second": 24.7,
+   "predicted_n": 64,
+   "predicted_ms": 2922.6,
+   "predicted_per_token_ms": 45.666,
+   "predicted_per_second": 21.9,
+   "draft_n": 40,
+   "draft_n_accepted": 27
+  },
+  "wall_s": 4.472
+ },
+ {
+  "prompt": "Give a JSON object with keys name, age and city for a fictional person.",
+  "content": "```json\n{\n  \"name\": \"Elara Voss\",\n  \"age\": 34,\n  \"city\": \"Lumina\"\n}\n```",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 39,
+   "completion_tokens": 39,
+   "total_tokens": 78,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 39,
+   "prompt_ms": 2231.8,
+   "prompt_per_token_ms": 57.226,
+   "prompt_per_second": 17.5,
+   "predicted_n": 39,
+   "predicted_ms": 2332.6,
+   "predicted_per_token_ms": 59.81,
+   "predicted_per_second": 16.7,
+   "draft_n": 26,
+   "draft_n_accepted": 25
+  },
+  "wall_s": 4.717
+ },
+ {
+  "prompt": "What is 17 * 23? Answer with the number and one line of working.",
+  "content": "**391**\n\n17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = 391",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 43,
+   "completion_tokens": 42,
+   "total_tokens": 85,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 43,
+   "prompt_ms": 1480.9,
+   "prompt_per_token_ms": 34.44,
+   "prompt_per_second": 29.0,
+   "predicted_n": 42,
+   "predicted_ms": 1492.0,
+   "predicted_per_token_ms": 35.524,
+   "predicted_per_second": 28.2,
+   "draft_n": 31,
+   "draft_n_accepted": 29
+  },
+  "wall_s": 3.031
+ },
+ {
+  "prompt": "Write a short SQL query that counts orders per customer from a table orders(customer_id, id).",
+  "content": "```sql\nSELECT customer_id, COUNT(id) AS order_count\nFROM orders\nGROUP BY customer_id;\n```\n\nThis query:\n\n- **Groups** rows by `customer_id`\n- **Counts** the number of `id` values (orders) per group\n- **Returns** each customer along with their total order count",
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 42,
+   "completion_tokens": 70,
+   "total_tokens": 112,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 42,
+   "prompt_ms": 2042.0,
+   "prompt_per_token_ms": 48.619,
+   "prompt_per_second": 20.6,
+   "predicted_n": 70,
+   "predicted_ms": 3345.4,
+   "predicted_per_token_ms": 47.791,
+   "predicted_per_second": 20.9,
+   "draft_n": 43,
+   "draft_n_accepted": 40
+  },
+  "wall_s": 5.434
+ },
+ {
+  "prompt": "Describe the difference between a process and a thread in plain English.",
+  "content": "# Processes vs. Threads\n\n## Process\n\nA **process** is like an independent, self-contained workspace — think of it as a separate office building. Each process has its own:\n\n- **Memory space** (its own resources and files)\n- **State** (it doesn't share anything with other processes by default)\n- **Identity** (its own process ID)\n\nWhen you open two separate instances of a program (like two Chrome windows), you're running two processes. If one crashes, the other is generally unaffected.\n\n---\n\n## Thread\n\nA **thread** is like a worker *inside* that office building. Think of it as a single task or pathway within a process. Threads within the same process:\n\n- **Share the same memory space** and resources\n- Can communicate with each other more easily\n- Are lighter weight to create and manage\n\nIf one thread crashes badly, it can potentially bring down the entire process (building).\n\n---\n\n## A Simple Analogy\n\n| Concept | Analogy |\n|---------|---------|\n| **Process** | A restaurant (kitchen, supplies, address) |\n| **Thread** | A chef working in that kitchen |\n\n- Multiple chefs (threads) in",
+  "finish": "length",
+  "usage": {
+   "prompt_tokens": 36,
+   "completion_tokens": 256,
+   "total_tokens": 292,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 36,
+   "prompt_ms": 2089.0,
+   "prompt_per_token_ms": 58.028,
+   "prompt_per_second": 17.2,
+   "predicted_n": 256,
+   "predicted_ms": 7986.4,
+   "predicted_per_token_ms": 31.197,
+   "predicted_per_second": 32.1,
+   "draft_n": 179,
+   "draft_n_accepted": 125
+  },
+  "wall_s": 10.186
+ },
+ {
+  "prompt": "Continue the sequence and explain the rule: 2, 6, 12, 20, 30, ...",
+  "content": "# Sequence: 2, 6, 12, 20, 30, ...\n\n## Finding the Rule\n\nLet me examine the differences between consecutive terms:\n\n| Terms | 2 | 6 | 12 | 20 | 30 |\n|-------|---|---|----|----|-----|\n| 1st differences | | 4 | 6 | 8 | 10 |\n| 2nd differences | | | 2 | 2 | 2 |\n\nThe **second differences are constant (2)**, which tells me this is a **quadratic sequence**.\n\n## The Rule\n\nEach term follows the formula:\n\n$$a_n = n(n + 1)$$\n\nLet's verify:\n- n=1: 1 × 2 = **2** ✓\n- n=2: 2 × 3 = **6** ✓\n- n=3: 3 × 4 = **12** ✓\n- n=4: 4 × 5 = **20** ✓\n- n=5: 5 × 6 = **30** ✓\n\n## Next Terms\n\n- n=6: 6",
+  "finish": "length",
+  "usage": {
+   "prompt_tokens": 50,
+   "completion_tokens": 256,
+   "total_tokens": 306,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 50,
+   "prompt_ms": 5201.4,
+   "prompt_per_token_ms": 104.028,
+   "prompt_per_second": 9.6,
+   "predicted_n": 256,
+   "predicted_ms": 8025.2,
+   "predicted_per_token_ms": 31.348,
+   "predicted_per_second": 31.9,
+   "draft_n": 192,
+   "draft_n_accepted": 171
+  },
+  "wall_s": 13.473
+ }
+]

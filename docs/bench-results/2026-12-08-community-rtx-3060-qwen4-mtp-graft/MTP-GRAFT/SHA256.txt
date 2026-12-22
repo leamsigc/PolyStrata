@@ -1,0 +1,23 @@
+MTP graft: file identities (sha256)
+
+Original model (unsloth/Qwen4-35B-A3B-GGUF @ 85a51187d937d87d799be9a10fa30732ee31432c, the copy used for #522), never modified:
+  Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  24719106144 bytes  c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+  Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf  11520258240 bytes  419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+  The original shard 1's sha256 was re-hashed after the graft: unchanged.
+
+Grafted shard 1 (a NEW file: a full, independent copy of the original, then patched in place by graft_mtp.py):
+  Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  24719106144 bytes  df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+  = the sha256 of that file on unsloth main (graft_mtp.py's own check: old = 85a51187's LFS sha256, new = main's).
+  Shard 2 is not touched by the graft (B uses the original shard 2).
+
+Script and instructions (unsloth/Qwen4-35B-A3B-GGUF main @ 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c, 2026-12-07T21:12:51Z):
+  MTP/graft_mtp.py   45a75542493208f076e4ae9a09b829aaafe7920ccdc3b3f111b4c98de6326cb4
+  MTP/README.md      08364b27fc1dac1c86f610d5753fafda162d7abb5190405dd8aa055476d74083
+  Run unedited as `python graft_mtp.py <copy of shard 1>` in a venv with huggingface_hub 2.6.0 (Python 3.12.10).
+  Output: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: MTP updated (0.59 GB written), sha256 df7f699d...21e6", exit 0.
+
+Independent check that only MTP tensors changed (run/graft-verify.py, run/graft-boundary.py):
+  Same header, layout (911 tensors) and size. Bytes differ only in 23421977696..24015863904, which is the blk.40 (MTP) region.
+  The first changed byte is the first byte of blk.40.attn_k.weight. 27 of the 30 blk.40 tensors changed; attn_k_norm, attn_q_norm and
+  indexer.k_norm are byte-identical. graft-verify.py works in 4 KiB steps, so it also names blk.9.hc_ffn_up.weight, the tensor right before
+  the region in the same 4 KiB block. graft-boundary.py shows those bytes are identical, so no non-MTP tensor changed.

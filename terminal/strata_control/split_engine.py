@@ -34,6 +34,8 @@ import dataclasses
 import pathlib
 import re
 
+from strata_control.childenv import windows_no_window_kwargs
+
 # What has been run with the host exchange, per make: {make: {architecture: card counts}}.  NVIDIA: 2x RTX A6000 (boston, sm_86), 2x RTX PRO 6000 (srv118, sm_120).
 # AMD: 4x Radeon AI PRO R9700 (r9700, gfx1201; phaseA-tests/sfnx/RESULTS-HIP.md): 4 cards with UD-Q4_K_XL, 3 cards with the IQ3_S set, 2 cards with the IQ3_S set at 8K context and 2 slots only
 # (the memory rule below refuses that by its estimate; the counts here say the engine has run on them).
@@ -372,7 +374,7 @@ def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
 
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,memory.free", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20).stdout
+                             capture_output=True, text=True, timeout=20, **windows_no_window_kwargs()).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     cards = []

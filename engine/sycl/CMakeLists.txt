@@ -31,6 +31,14 @@ endif()
 # file (CMake 3.27+, Ninja and Makefile generators), those objects become link inputs that never exist again, so every executable relinks on every build.
 # Off, a link depends only on the libraries named here: a library the linker finds on its own (a oneAPI runtime upgrade) needs a clean build.
 set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
+# EXPERIMENTAL: strata-poly, PolyStrata's engine for the GGUF models, for Qwen3.6-35B-A3B on Intel GPUs (docs/INTEL.md),
+# as engine/metal builds it with STRATA_METAL_POLY. It builds instead of this project's Flash-Next engine, before the
+# flags below (cmake/strata_poly_sycl.cmake says why).
+option(STRATA_SYCL_POLY "EXPERIMENTAL: build strata-poly (Qwen3.6-35B-A3B) instead of the Flash-Next engine - docs/INTEL.md" OFF)
+if(STRATA_SYCL_POLY)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_poly_sycl.cmake)
+  return()
+endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 option(STRATA_SYCL_WORKLOAD_TRACE "Build diagnostic CPU annotations and optional routing audit" OFF)
 if(STRATA_SYCL_WORKLOAD_TRACE)

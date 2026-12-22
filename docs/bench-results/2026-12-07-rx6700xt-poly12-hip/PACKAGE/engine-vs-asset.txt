@@ -1,0 +1,4 @@
+# installed engine-poly/ vs the verified tarball, file by file: 2026-12-07T20:53:16Z
+tarball files: 462  installed files: 462
+IDENTICAL
+Method: the tarball unpacked to a temp folder; sha256 of every file compared with the installed engine-poly/ (diff of the two sorted lists: empty).

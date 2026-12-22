@@ -13,6 +13,7 @@ import json
 import os
 import platform
 from strata_control import sysinfo
+from strata_control.childenv import windows_no_window_kwargs
 import re
 import socket
 import subprocess
@@ -139,7 +140,8 @@ def redact_object(value, clean):
 # ------------------------------------------------------------------------------------------------------------ commands
 def run_cmd(cmd: list[str], timeout: float = 15) -> str:
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace",
+                              **windows_no_window_kwargs())
         return done.stdout if done.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""

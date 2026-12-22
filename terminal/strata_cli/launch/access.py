@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from strata_cli.launch.settings import LaunchSettings
+from strata_control.childenv import CREATE_NEW_PROCESS_GROUP, windows_no_window_kwargs
 
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 WINDOWS = os.name == "nt"
@@ -156,7 +157,7 @@ def cloudflared_version(path: str) -> str | None:
         return _cf_seen[key]
     try:
         r = subprocess.run([path, "--version"], capture_output=True, text=True, errors="replace", timeout=10,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if WINDOWS else 0)
+                           **windows_no_window_kwargs())
         text = (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.SubprocessError):
         _cf_seen[key] = None
@@ -197,7 +198,7 @@ def cloudflared_procs(exclude: tuple[int, ...] = ()) -> list[tuple[int, str]]:
         if WINDOWS:
             text = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                                    "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
-                                  capture_output=True, text=True, errors="replace", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+                                  capture_output=True, text=True, errors="replace", timeout=15, **windows_no_window_kwargs()).stdout
             for line in text.splitlines():
                 m = re.match(r"(\d+)\t(.*)$", line)
                 if m:
@@ -237,7 +238,8 @@ def find_tailscale() -> str | None:
 
 def _run(argv: list[str], timeout: float = 8.0) -> str:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           **windows_no_window_kwargs())
         return r.stdout or ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -456,9 +458,9 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
     log = _state_dir() / f"{Path(name).name}.tunnel.log"
     argv = [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
     with open(log, "wb") as out:
-        kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
-              else {"start_new_session": True})
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kw)
+        kw = {} if WINDOWS else {"start_new_session": True}
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                **kw, **windows_no_window_kwargs(CREATE_NEW_PROCESS_GROUP))
     from strata_control import procs
     token = procs.start_token(proc.pid)
     url = None

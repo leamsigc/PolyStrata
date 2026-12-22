@@ -66,9 +66,14 @@ def canary_script(step=0.004):
                         CANARY_PATCH + "while True:\n    try:\n        line = lines.get(timeout=STEP if active else None)", 1)
     assert CANARY_PATCH in text
     # VRAM and SAVE / RESTORE answer on the control lines, in the engine's own words
+    vram_override = '    if line.startswith("VRAM"):\n        print("VRAM vram_free_mib=100 expert_slots=1", flush=True)\n        continue\n'
+    vram_marker = '    if line == "VRAM" or line.startswith("VRAM "):'
+    has_vram = vram_marker in text
+    if has_vram:
+        text = text.replace(vram_marker, vram_override + vram_marker, 1)
     old = '    if line:\n        print("ERR unknown " + line[:20], flush=True)\n        continue\n'
     assert old in text
-    text = text.replace(old, '    if line.startswith("VRAM"):\n        print("VRAM vram_free_mib=100 expert_slots=1", flush=True)\n        continue\n'
+    text = text.replace(old, ("" if has_vram else vram_override) +
                         '    if line.startswith(("SAVE ", "RESTORE ")):\n'
                         '        print("SAVED 1 1 1.0" if line.startswith("SAVE") else "RESTORED 1 1 1.0", flush=True)\n'
                         '        continue\n' + old, 1)

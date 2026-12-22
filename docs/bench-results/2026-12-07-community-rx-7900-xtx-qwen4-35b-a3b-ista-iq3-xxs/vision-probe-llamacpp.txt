@@ -1,0 +1,7 @@
+Vision probe, llama.cpp 1.1.1-dev b13041 (HIP, gfx1100), Qwen4-35B-A3B ISTA IQ3_XXS + mmproj BF16.
+Image: 720x240 PNG, white background, black text "QWEN4 VISION 4711" and "ISTA GSQ-RCO Testbild".
+Request: OpenAI /v1/chat/completions, one image_url data part, max_tokens 120.
+
+Result: correct. Reported content: "Zahl: **4711**\nText: **QWEN4 VISION 4711** (darunter: *ISTA GSQ-RCO Testbild"
+Usage: prompt 215 tokens (202 image/prompt tokens after a 13-token cache hit), completion 120 (length),
+decode 109.8 tok/s, draft acceptance 67/153.

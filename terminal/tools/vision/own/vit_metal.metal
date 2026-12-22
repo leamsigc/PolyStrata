@@ -451,6 +451,152 @@ kernel void vk_gemm(device const TI* X0 [[buffer(0)]], device const TI* W0 [[buf
         st_e<TO>(Y, ulong(gr) * a.ldy + go, smem[idx]);
     }
 }
+
+// Specialized FP16->FP32 simdgroup_matrix GEMM for Metal 3 (Apple M1-M4):
+// stages half operands in bank-conflict-free TGSM (<= 16 KiB) and executes simdgroup_half8x8 -> simdgroup_float8x8.
+// Same contract as vk_gemm: Y[z][r][o] = sum_k X[z][r][k] * W[z](o, k), float32 accumulation.
+// Grid (ceil(out / 64), ceil(rows / 64), batch), 128 threads (4 simdgroups of 32 x 32).
+template <typename TO, bool WN>
+kernel void vk_gemm_h16(device const half* X0 [[buffer(0)]], device const half* W0 [[buffer(1)]], device TO* Y0 [[buffer(2)]],
+                        constant GemmArgs& a [[buffer(15)]], uint3 tgp [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint kAS = 40u;  // 32 + 8 half (80 B/row, 16-byte aligned, bank-conflict-free)
+    constexpr uint kBS = 72u;  // 64 + 8 half (144 B/row, 16-byte aligned, bank-conflict-free)
+    threadgroup float smem[4096];   // 16 KiB: As + Bs (<= 10,240 B) during K-loop, reused as [64][64] float epilogue
+    threadgroup half* As = reinterpret_cast<threadgroup half*>(smem);
+    threadgroup half* Bs = As + 64u * kAS;
+
+    device const half* X = X0 + a.sx * tgp.z;
+    device const half* W = W0 + a.sw * tgp.z;
+    device TO* Y = Y0 + a.sy * tgp.z;
+    const uint o0 = tgp.x * 64u, r0 = tgp.y * 64u;
+    const uint sr = (uint(sg) >> 1) * 32u, so = (uint(sg) & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i)
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const bool x_vec8 = ((a.ldx & 7u) == 0u) && ((ulong(X) & 15ul) == 0ul);
+    const bool w_vec8 = ((a.ldw & 7u) == 0u) && ((ulong(W) & 15ul) == 0ul);
+    const bool x_vec = ((a.ldx & 3u) == 0u) && ((ulong(X) & 7ul) == 0ul);
+    const bool w_vec = ((a.ldw & 3u) == 0u) && ((ulong(W) & 7ul) == 0ul);
+    const bool full_r = (r0 + 64u <= a.rows);
+    const bool full_o = (o0 + 64u <= a.out);
+
+    for (uint k0 = 0; k0 < a.in; k0 += 32u) {
+        const bool full_k = (k0 + 32u <= a.in);
+        if (x_vec8 && full_r && full_k) {
+#pragma clang loop unroll(full)
+            for (uint it = 0u; it < 2u; ++it) {
+                const uint idx8 = it * 128u + uint(tid);
+                const uint r = idx8 >> 2u, k8 = idx8 & 3u;
+                *reinterpret_cast<threadgroup uint4*>(As + r * kAS + (k8 << 3u)) =
+                    *reinterpret_cast<device const uint4*>(X + ulong(r0 + r) * a.ldx + k0 + (k8 << 3u));
+            }
+        } else if (x_vec && full_r && full_k) {
+#pragma clang loop unroll(full)
+            for (uint it = 0u; it < 4u; ++it) {
+                const uint idx4 = it * 128u + uint(tid);
+                const uint r = idx4 >> 3u, k4 = idx4 & 7u;
+                *reinterpret_cast<threadgroup half4*>(As + r * kAS + (k4 << 2u)) =
+                    *reinterpret_cast<device const half4*>(X + ulong(r0 + r) * a.ldx + k0 + (k4 << 2u));
+            }
+        } else {
+            for (uint idx = tid; idx < 2048u; idx += 128u) {
+                const uint r = idx >> 5u, kk = idx & 31u;
+                const uint gr = r0 + r, gk = k0 + kk;
+                As[r * kAS + kk] = (gr < a.rows && gk < a.in) ? X[ulong(gr) * a.ldx + gk] : half(0.0h);
+            }
+        }
+        if (!WN) {
+            if (w_vec8 && full_o && full_k) {
+#pragma clang loop unroll(full)
+                for (uint it = 0u; it < 2u; ++it) {
+                    const uint idx8 = it * 128u + uint(tid);
+                    const uint o = idx8 >> 2u, k8 = idx8 & 3u;
+                    *reinterpret_cast<threadgroup uint4*>(Bs + o * kAS + (k8 << 3u)) =
+                        *reinterpret_cast<device const uint4*>(W + ulong(o0 + o) * a.ldw + k0 + (k8 << 3u));
+                }
+            } else if (w_vec && full_o && full_k) {
+#pragma clang loop unroll(full)
+                for (uint it = 0u; it < 4u; ++it) {
+                    const uint idx4 = it * 128u + uint(tid);
+                    const uint o = idx4 >> 3u, k4 = idx4 & 7u;
+                    *reinterpret_cast<threadgroup half4*>(Bs + o * kAS + (k4 << 2u)) =
+                        *reinterpret_cast<device const half4*>(W + ulong(o0 + o) * a.ldw + k0 + (k4 << 2u));
+                }
+            } else {
+                for (uint idx = tid; idx < 2048u; idx += 128u) {
+                    const uint o = idx >> 5u, kk = idx & 31u;
+                    const uint go = o0 + o, gk = k0 + kk;
+                    Bs[o * kAS + kk] = (go < a.out && gk < a.in) ? W[ulong(go) * a.ldw + gk] : half(0.0h);
+                }
+            }
+        } else {
+            if (w_vec8 && full_o && full_k) {
+#pragma clang loop unroll(full)
+                for (uint it = 0u; it < 2u; ++it) {
+                    const uint idx8 = it * 128u + uint(tid);
+                    const uint kk = idx8 >> 3u, o8 = idx8 & 7u;
+                    *reinterpret_cast<threadgroup uint4*>(Bs + kk * kBS + (o8 << 3u)) =
+                        *reinterpret_cast<device const uint4*>(W + ulong(k0 + kk) * a.ldw + o0 + (o8 << 3u));
+                }
+            } else if (w_vec && full_o && full_k) {
+#pragma clang loop unroll(full)
+                for (uint it = 0u; it < 4u; ++it) {
+                    const uint idx4 = it * 128u + uint(tid);
+                    const uint kk = idx4 >> 4u, o4 = idx4 & 15u;
+                    *reinterpret_cast<threadgroup half4*>(Bs + kk * kBS + (o4 << 2u)) =
+                        *reinterpret_cast<device const half4*>(W + ulong(k0 + kk) * a.ldw + o0 + (o4 << 2u));
+                }
+            } else {
+                for (uint idx = tid; idx < 2048u; idx += 128u) {
+                    const uint kk = idx >> 6u, o = idx & 63u;
+                    const uint go = o0 + o, gk = k0 + kk;
+                    Bs[kk * kBS + o] = (go < a.out && gk < a.in) ? W[ulong(gk) * a.ldw + go] : half(0.0h);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (uint k8 = 0; k8 < 4u; ++k8) {
+            simdgroup_half8x8 fa[4], fb[4];
+#pragma clang loop unroll(full)
+            for (uint i = 0; i < 4u; ++i)
+                simdgroup_load(fa[i], As + (sr + i * 8u) * kAS + k8 * 8u, kAS, ulong2(0, 0), false);
+            if (!WN) {
+#pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j)
+                    simdgroup_load(fb[j], Bs + (so + j * 8u) * kAS + k8 * 8u, kAS, ulong2(0, 0), true);
+            } else {
+#pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j)
+                    simdgroup_load(fb[j], Bs + (k8 * 8u) * kBS + so + j * 8u, kBS, ulong2(0, 0), false);
+            }
+#pragma clang loop unroll(full)
+            for (uint i = 0; i < 4u; ++i)
+#pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i)
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j)
+            simdgroup_store(acc[i][j], smem + (sr + i * 8u) * 64u + so + j * 8u, 64, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 4096u; idx += 128u) {
+        const uint r = idx >> 6u, o = idx & 63u;
+        const uint gr = r0 + r, go = o0 + o;
+        if (gr >= a.rows || go >= a.out) continue;
+        st_e<TO>(Y, ulong(gr) * a.ldy + go, smem[idx]);
+    }
+}
 // The float32 patch product (7 GFLOP for a 1,024-token picture): one output a thread, a plain sequential FMA chain over k.  Not the tiled kernel above:
 // the first run of vk_gemm costs the process about 136 MB of GPU-owned memory on an M5 Max (RESULTS-OWN-3V.md D5), which a Mac with the tensor-op
 // products then never needs to pay.  Grid (ceil(out / 64), rows), 64 threads.
@@ -597,13 +743,301 @@ kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half*
     }
 }
 
+template <uint kKvStride>
+inline void vit_load_tile32(device const half* src, threadgroup half* dst, int r0, int nr,
+                            int D, int col, int HD, int hd_pad, uint warp, uint lane, uint tid) {
+    if (((D & 3) == 0) && ((HD & 3) == 0) && ((ulong(src) & 7ul) == 0ul)) {
+        const int hd4 = hd_pad >> 2;
+        if (nr == 32 && hd_pad == HD) {
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 32; c += 4) {
+                const uint cr = uint(c) + warp;
+                if (int(lane) < hd4) {
+                    reinterpret_cast<threadgroup half4*>(dst + cr * kKvStride)[lane] =
+                        reinterpret_cast<device const half4*>(src + ulong(r0 + int(cr)) * ulong(D) + ulong(col))[lane];
+                }
+            }
+            return;
+        }
+        for (int c = int(warp); c < 32; c += 4) {
+            threadgroup half4* drow = reinterpret_cast<threadgroup half4*>(dst + uint(c) * kKvStride);
+            if (c < nr) {
+                device const half4* srow = reinterpret_cast<device const half4*>(src + ulong(r0 + c) * ulong(D) + ulong(col));
+                if (int(lane) < hd4) {
+                    const int d = int(lane) << 2;
+                    drow[lane] = (d < HD) ? srow[lane] : half4(0.0h);
+                }
+            } else if (int(lane) < hd4) {
+                drow[lane] = half4(0.0h);
+            }
+        }
+    } else {
+        const int total = 32 * hd_pad;
+        for (int idx = int(tid); idx < total; idx += 128) {
+            const int c = idx / hd_pad;
+            const int d = idx - c * hd_pad;
+            dst[uint(c) * kKvStride + uint(d)] = (c < nr && d < HD) ? src[ulong(r0 + c) * ulong(D) + ulong(col + d)] : half(0.0h);
+        }
+    }
+}
+
+// Pure Metal 3 simdgroup_half8x8 -> simdgroup_float8x8 bidirectional FlashAttention (HD <= HDP, arbitrary N).
+// Grid (ceil(N / 32), H, 1), 128 threads (4 simdgroups x 8 query rows = 32 query rows/TG), KC = 32 keys/chunk.
+// HDP = 80: TGSM = 10,112 B (<= 16 KiB, 10 Q_reg + 10 O_acc -> high occupancy for HD=64/72/80).
+// HDP = 128: TGSM = 13,184 B (<= 16 KiB, general HD <= 128).
+template <int HDP>
+kernel void vk_flash_attn_mma_t(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
+                                device const half* V [[buffer(2)]], device float* out [[buffer(3)]],
+                                constant ViTFlashArgs& a [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int kM = 32;
+    constexpr int kTiles = HDP / 8;
+    constexpr int kKvStride = HDP + 8;       // +8 half -> 16-byte aligned, bank-conflict-free
+    constexpr int kPhStride = 40;            // 32 + 8 half -> 16-byte aligned, bank-conflict-free
+    constexpr int kPassTiles = (HDP <= 80) ? 5 : 8;  // fits in skv_raw: 4 * kPassTiles * 64 floats <= 32 * kKvStride * 2 B
+
+    threadgroup uint4 skv_raw[(32 * kKvStride) / 8];  // Q init, K/V tile [32][HDP+8], and o_tmp
+    threadgroup uint4 sp_raw[(kM * 32 * 4) / 16];     // 4,096 B -> per-warp disjoint sp_f[8][32] / sp_h[8][40]
+    threadgroup float s_m[kM];                        //   128 B
+    threadgroup float s_l[kM];                        //   128 B
+    threadgroup float s_alpha[kM];                    //   128 B
+
+    threadgroup half* skv = reinterpret_cast<threadgroup half*>(skv_raw);
+    threadgroup float* sp_f = reinterpret_cast<threadgroup float*>(sp_raw);
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int h = int(tg.y);
+    const int q0 = int(tg.x) * kM;
+    const int col = h * a.HD;
+    const int nq = min(kM, max(0, a.N - q0));
+    const int hd_pad = (a.HD + 7) & ~7;
+
+    if (tid < uint(kM)) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 1.0f;
+    }
+
+    // Stage 32 Q rows once via skv, then keep each warp's 8 Q rows resident in simdgroup_half8x8 registers.
+    vit_load_tile32<uint(kKvStride)>(Q, skv, q0, nq, a.D, col, a.HD, hd_pad, warp, lane, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 Q_reg[kTiles];
+    simdgroup_float8x8 O_acc[kTiles];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < kTiles; ++k) {
+        if (k * 8 < a.HD) {
+            simdgroup_load(Q_reg[k], skv + warp * 8u * uint(kKvStride) + uint(k * 8), kKvStride, ulong2(0, 0), false);
+        }
+        O_acc[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float* sp_f_w = sp_f + warp * 256u;
+    threadgroup half* sp_h_w = reinterpret_cast<threadgroup half*>(sp_f_w);
+    threadgroup float* o_tmp = reinterpret_cast<threadgroup float*>(skv_raw) + warp * uint(kPassTiles * 64);
+
+    for (int c0 = 0; c0 < a.N; c0 += 32) {
+        const int nc = min(32, a.N - c0);
+
+        // Load 32 K rows into skv[32][kKvStride].
+        vit_load_tile32<uint(kKvStride)>(K, skv, c0, nc, a.D, col, a.HD, hd_pad, warp, lane, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 1: Q_reg (8 x HD) * K^T (HD x 32) -> sp_f_w (8 x 32), warp-independent.
+        simdgroup_float8x8 S_acc[4];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            S_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+#pragma clang loop unroll(full)
+        for (int k = 0; k < kTiles; ++k) {
+            if (k * 8 < a.HD) {
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_half8x8 mk;
+                    simdgroup_load(mk, skv + uint(j) * 8u * uint(kKvStride) + uint(k * 8), kKvStride, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(S_acc[j], Q_reg[k], mk, S_acc[j]);
+                }
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            simdgroup_store(S_acc[j], sp_f_w + uint(j) * 8u, 32, ulong2(0, 0), false);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 2: FP32 online softmax (warp-local over 8 rows x 32 keys), then stage P in-place into sp_h_w.
+        half w_reg[8];
+        for (int r = 0; r < 8; ++r) {
+            const int m = int(warp * 8u) + r;
+            float w = 0.0f;
+            float alpha = 1.0f;
+            if (m < nq) {
+                const bool valid = int(lane) < nc;
+                const float s_val = valid ? sp_f_w[uint(r) * 32u + lane] : -INFINITY;
+                const float m_chunk = simd_max(s_val);
+                if (m_chunk != -INFINITY) {
+                    const float m_old = s_m[m];
+                    const float m_new = max(m_old, m_chunk);
+                    alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+                    w = valid ? exp(s_val - m_new) : 0.0f;
+                    const float l_chunk = simd_sum(w);
+                    if (lane == 0u) {
+                        s_m[m] = m_new;
+                        s_l[m] = fma(s_l[m], alpha, l_chunk);
+                    }
+                }
+            }
+            w_reg[r] = half(w);
+            if (lane == 0u) s_alpha[m] = alpha;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+            sp_h_w[uint(r) * uint(kPhStride) + lane] = w_reg[r];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 3a: Rescale O_acc via warp-private o_tmp (kPassTiles tiles/pass, aliases skv).
+        if (c0 > 0) {
+            bool need_rescale = false;
+            for (int r = 0; r < 8; ++r) {
+                const int m = int(warp * 8u) + r;
+                if (m < nq && s_alpha[m] != 1.0f) need_rescale = true;
+            }
+            if (need_rescale) {
+                const uint r0 = lane >> 3u;
+                const uint r1 = (lane + 32u) >> 3u;
+                const float a0 = s_alpha[warp * 8u + r0];
+                const float a1 = s_alpha[warp * 8u + r1];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < kPassTiles; ++j) {
+                    if (j * 8 < a.HD) simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (uint j = 0u; j < uint(kPassTiles); ++j) {
+                    if (int(j) * 8 < a.HD) {
+                        o_tmp[j * 64u + lane] *= a0;
+                        o_tmp[j * 64u + lane + 32u] *= a1;
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < kPassTiles; ++j) {
+                    if (j * 8 < a.HD) simdgroup_load(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                }
+                if (kPassTiles * 8 < a.HD) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                    for (int j = 0; j < kTiles - kPassTiles; ++j) {
+                        if ((kPassTiles + j) * 8 < a.HD) simdgroup_store(O_acc[kPassTiles + j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < uint(kTiles - kPassTiles); ++j) {
+                        if ((kPassTiles + int(j)) * 8 < a.HD) {
+                            o_tmp[j * 64u + lane] *= a0;
+                            o_tmp[j * 64u + lane + 32u] *= a1;
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                    for (int j = 0; j < kTiles - kPassTiles; ++j) {
+                        if ((kPassTiles + j) * 8 < a.HD) simdgroup_load(O_acc[kPassTiles + j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Phase 3b: Load 32 V rows into skv[32][kKvStride] and run P (8 x 32) * V (32 x HD).
+        vit_load_tile32<uint(kKvStride)>(V, skv, c0, nc, a.D, col, a.HD, hd_pad, warp, lane, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+        for (int k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_half8x8 mp;
+            simdgroup_load(mp, sp_h_w + k0, kPhStride, ulong2(0, 0), false);
+            threadgroup half* sv = skv + uint(k0) * uint(kKvStride);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < kTiles; ++j) {
+                if (j * 8 < a.HD) {
+                    simdgroup_half8x8 mv;
+                    simdgroup_load(mv, sv + uint(j * 8), kKvStride, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(O_acc[j], mp, mv, O_acc[j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 4: Final normalization O_acc / s_l -> out (kPassTiles tiles/pass via warp-private o_tmp).
+    const uint r0 = lane >> 3u;
+    const uint c0_l = lane & 7u;
+    const uint r1 = (lane + 32u) >> 3u;
+    const int m0 = int(warp * 8u + r0);
+    const int m1 = int(warp * 8u + r1);
+    const float inv_l0 = (m0 < nq && s_l[m0] > 0.0f) ? (1.0f / s_l[m0]) : 0.0f;
+    const float inv_l1 = (m1 < nq && s_l[m1] > 0.0f) ? (1.0f / s_l[m1]) : 0.0f;
+    device float* o_row0 = out + ulong(q0 + m0) * ulong(a.D) + ulong(col);
+    device float* o_row1 = out + ulong(q0 + m1) * ulong(a.D) + ulong(col);
+
+#pragma clang loop unroll(full)
+    for (int j = 0; j < kPassTiles; ++j) {
+        if (j * 8 < a.HD) simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (m0 < nq) {
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < uint(kPassTiles); ++j) {
+            const int d = int(j * 8u + c0_l);
+            if (d < a.HD) o_row0[d] = o_tmp[j * 64u + lane] * inv_l0;
+        }
+    }
+    if (m1 < nq) {
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < uint(kPassTiles); ++j) {
+            const int d = int(j * 8u + c0_l);
+            if (d < a.HD) o_row1[d] = o_tmp[j * 64u + lane + 32u] * inv_l1;
+        }
+    }
+    if (kPassTiles * 8 < a.HD) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int j = 0; j < kTiles - kPassTiles; ++j) {
+            if ((kPassTiles + j) * 8 < a.HD) simdgroup_store(O_acc[kPassTiles + j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (m0 < nq) {
+#pragma clang loop unroll(full)
+            for (uint j = 0u; j < uint(kTiles - kPassTiles); ++j) {
+                const int d = kPassTiles * 8 + int(j * 8u + c0_l);
+                if (d < a.HD) o_row0[d] = o_tmp[j * 64u + lane] * inv_l0;
+            }
+        }
+        if (m1 < nq) {
+#pragma clang loop unroll(full)
+            for (uint j = 0u; j < uint(kTiles - kPassTiles); ++j) {
+                const int d = kPassTiles * 8 + int(j * 8u + c0_l);
+                if (d < a.HD) o_row1[d] = o_tmp[j * 64u + lane + 32u] * inv_l1;
+            }
+        }
+    }
+}
+
+template [[host_name("vk_flash_attn_mma_80")]] kernel decltype(vk_flash_attn_mma_t<80>) vk_flash_attn_mma_t<80>;
+template [[host_name("vk_flash_attn_mma")]] kernel decltype(vk_flash_attn_mma_t<128>) vk_flash_attn_mma_t<128>;
+
 // weight products: 16-bit (or float32) X and W, float32 Y
 template [[host_name("vk_gemm_f32")]] kernel decltype(vk_gemm<float, float, false>) vk_gemm<float, float, false>;
-template [[host_name("vk_gemm_f16")]] kernel decltype(vk_gemm<half, float, false>) vk_gemm<half, float, false>;
+template [[host_name("vk_gemm_f16")]] kernel decltype(vk_gemm_h16<float, false>) vk_gemm_h16<float, false>;
 template [[host_name("vk_gemm_bf16")]] kernel decltype(vk_gemm<ushort, float, false>) vk_gemm<ushort, float, false>;
 // attention: S = Q K^T (F16 in, F16 out) and context = P V (F16 in, V o-contiguous, float32 out)
-template [[host_name("vk_gemm_s")]] kernel decltype(vk_gemm<half, half, false>) vk_gemm<half, half, false>;
-template [[host_name("vk_gemm_pv")]] kernel decltype(vk_gemm<half, float, true>) vk_gemm<half, float, true>;
+template [[host_name("vk_gemm_s")]] kernel decltype(vk_gemm_h16<half, false>) vk_gemm_h16<half, false>;
+template [[host_name("vk_gemm_pv")]] kernel decltype(vk_gemm_h16<float, true>) vk_gemm_h16<float, true>;
 
 // ---- Gemma 4's tower (vit_gpu.cu's k_gemma_* kernels, one for one; VitCpu::encode_gemma4 has the maths step by step) ----
 struct RmsArgs { int D, kind, has_w; float eps; };

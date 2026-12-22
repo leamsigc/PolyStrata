@@ -1,0 +1,6 @@
+chat_decode: p12 65.6 p13 68.2 +4.0%
+agent_decode: p12 70.1 p13 71.0 +1.3%
+clients_total: p12 45.8 p13 46.0 +0.4%
+prompt_4K: p12 923.7 p13 930.7 +0.8%
+prompt_16K: p12 1232.7 p13 1298.2 +5.3%
+WORST 5.3

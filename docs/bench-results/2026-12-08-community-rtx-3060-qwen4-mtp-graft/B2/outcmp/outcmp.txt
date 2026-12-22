@@ -1,0 +1,12 @@
+ 1 finish=stop tokens=104 decode=22.9 draft=50/69 wall=7.545
+ 2 finish=length tokens=256 decode=19.7 draft=149/166 wall=18.821
+ 3 finish=stop tokens=35 decode=29.8 draft=25/27 wall=7.053
+ 4 finish=stop tokens=19 decode=13.6 draft=10/20 wall=3.665
+ 5 finish=stop tokens=147 decode=34.2 draft=90/110 wall=6.349
+ 6 finish=stop tokens=18 decode=10.1 draft=6/11 wall=4.433
+ 7 finish=stop tokens=52 decode=19.5 draft=22/42 wall=4.304
+ 8 finish=stop tokens=38 decode=15.8 draft=26/30 wall=4.758
+ 9 finish=stop tokens=51 decode=30.9 draft=33/35 wall=3.055
+10 finish=stop tokens=70 decode=20.0 draft=43/61 wall=5.558
+11 finish=length tokens=256 decode=31.3 draft=130/184 wall=10.587
+12 finish=length tokens=256 decode=29.4 draft=158/174 wall=14.32

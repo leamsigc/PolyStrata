@@ -1,0 +1,49 @@
+Engine log excerpt (sanitized: <home> for the user's home, <build> for the poly.12 test tree).
+Source: <home>/models/qwen4-35b-a3b-ista/strata-poly12.log, first session (conversation cache at its default) and the
+second session used for the measured suite (--conversation-cache-mib 0).
+
+[strata] 2026-12-07 08:54:21 engine started: <build>/engine/build-hip/strata-poly --serve --model <home>/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 65536 --expert-profile <home>/models/qwen4-35b-a3b-ista/pack/expert-profile.txt --conversation-cache-mib auto --threads 12
+strata-poly: GPU device 0 of 1: the *_VISIBLE_DEVICES variable is set, so all 1 visible device(s) are kept
+strata-poly: Qwen4 STRATA_GDN_MMA: unchanged (unsupported shape, architecture or shared memory)
+strata-poly: loaded in 4.6 s; 10496 of 10496 routed experts in VRAM (11.8 GiB), 12 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: ready for requests (context 65536); an engine that waits for one uses no CPU
+strata serve: prompt 38 tokens = 0 reused + 38 read in 142 ms (267.7 tok/s), 48 generated in 231 ms (207.6 tok/s), drafts accepted 30 of 34
+strata serve: prompt 82 tokens = 0 reused + 82 read in 96 ms (857.6 tok/s), 177 generated in 1026 ms (172.5 tok/s), drafts accepted 89 of 128
+strata serve: prompt 4470 tokens = 0 reused + 4470 read in 1336 ms (3346.2 tok/s), 256 generated in 1720 ms (148.9 tok/s), drafts accepted 115 of 187
+[strata] 2026-12-07 08:55:02 native ERR save idx_pool: invalid argument
+strata serve: prompt 4470 tokens = 0 reused + 4470 read in 1331 ms (3357.9 tok/s), 256 generated in 1604 ms (159.6 tok/s), drafts accepted 131 of 197
+[strata] 2026-12-07 08:55:06 native ERR save idx_pool: invalid argument
+strata serve: prompt 17629 tokens = 0 reused + 17629 read in 5327 ms (3309.1 tok/s), 256 generated in 1690 ms (151.5 tok/s), drafts accepted 122 of 184
+[strata] 2026-12-07 08:55:14 native ERR save idx_pool: invalid argument
+strata-poly: 0 of 26689 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 7160 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)
+
+[...] second session, the measured configuration:
+
+[strata] 2026-12-07 08:55:39 engine started: <build>/engine/build-hip/strata-poly --serve --model <home>/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 65536 --expert-profile <home>/models/qwen4-35b-a3b-ista/pack/expert-profile.txt --conversation-cache-mib 0 --threads 12
+strata-poly: loaded in 4.6 s; 10496 of 10496 routed experts in VRAM (11.8 GiB), 12 CPU threads
+strata-poly: ready for requests (context 65536); an engine that waits for one uses no CPU
+strata serve: prompt 82 tokens = 0 reused + 82 read in 158 ms (519.5 tok/s), 256 generated in 1543 ms (165.9 tok/s), drafts accepted 126 of 194
+strata serve: prompt 4470 tokens = 0 reused + 4470 read in 1335 ms (3347.9 tok/s), 256 generated in 1805 ms (141.8 tok/s), drafts accepted 112 of 205
+strata serve: prompt 4470 tokens = 0 reused + 4470 read in 1335 ms (3347.1 tok/s), 256 generated in 1638 ms (156.3 tok/s), drafts accepted 121 of 173
+strata serve: prompt 4470 tokens = 0 reused + 4470 read in 1337 ms (3344.5 tok/s), 256 generated in 1756 ms (145.8 tok/s), drafts accepted 113 of 195
+strata serve: prompt 17629 tokens = 0 reused + 17629 read in 5347 ms (3297.0 tok/s), 256 generated in 1601 ms (159.9 tok/s), drafts accepted 132 of 195
+strata serve: prompt 17629 tokens = 0 reused + 17629 read in 5345 ms (3298.4 tok/s), 256 generated in 1637 ms (156.4 tok/s), drafts accepted 126 of 182
+strata serve: prompt 17629 tokens = 0 reused + 17629 read in 5346 ms (3297.7 tok/s), 256 generated in 1721 ms (148.7 tok/s), drafts accepted 119 of 189
+strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 0.4 s, on the CPU, 12 threads
+strata serve: prompt 223 tokens = 0 reused + 223 read in 139 ms (1602.2 tok/s), 120 generated in 716 ms (167.5 tok/s), drafts accepted 60 of 91
+
+[...] the measured suite itself (strata_bench.py --long), same binary and config, conversation cache off:
+
+strata serve: prompt 57 tokens = 0 reused + 57 read in 89 ms (637.1 tok/s), 100 generated in 607 ms (164.8 tok/s), drafts accepted 48 of 74
+strata serve: prompt 4020 tokens = 0 reused + 4020 read in 1150 ms (3494.6 tok/s), 24 generated in 143 ms (167.5 tok/s), drafts accepted 12 of 16
+strata serve: prompt 16058 tokens = 0 reused + 16058 read in 4726 ms (3398.0 tok/s), 24 generated in 167 ms (143.4 tok/s), drafts accepted 10 of 19
+strata serve: prompt 32049 tokens = 0 reused + 32049 read in 9810 ms (3267.1 tok/s), 24 generated in 174 ms (138.1 tok/s), drafts accepted 11 of 19
+strata serve: prompt 14943 tokens = 11995 reused + 2948 read in 1054 ms (2795.7 tok/s), 64 generated in 401 ms (159.4 tok/s), drafts accepted 35 of 58
+
+Note: with the conversation cache on (both the default "auto" and a fixed 8192 MiB), every answer was followed by
+"native ERR save idx_pool: invalid argument" and every second request then returned 0 tokens. The same happened with
+the production v0.2.20-poly.11 binary (<home>/models/bin/strata-poly), so it is not a poly.12 regression. With
+--conversation-cache-mib 0 the suite is clean (0 failures); the agent test still reuses its own prompt checkpoints
+(69.1% cache hit).

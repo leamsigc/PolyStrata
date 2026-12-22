@@ -1,0 +1,91 @@
+comparison,config,against,prompt,part,result,first_differing_char,similarity_ratio,tokens_config,tokens_against
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),1-coding,reasoning,differs,353,0.637,761,851
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),1-coding,answer,differs,0,0.653,493,614
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),1-coding,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),2-concept,reasoning,differs,47,0.354,959,681
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),2-concept,answer,differs,2,0.323,227,267
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),2-concept,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),3-logic,reasoning,differs,141,0.966,94,93
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),3-logic,answer,differs,63,0.633,312,319
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),3-logic,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),4-summary,reasoning,identical,,1.0,9,9
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),4-summary,answer,differs,53,0.888,91,87
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),4-summary,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),5-toolcall,reasoning,identical,,1.0,11,11
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),5-toolcall,answer,identical,,1.0,0,0
+poly.12 vs poly.11 (same day),P12-qwen4-q4kxl,P11-qwen4-q4kxl (today),5-toolcall,tool_calls,identical,,,1,1
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,reasoning,differs,163,0.713,851,694
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,answer,differs,93,0.605,614,520
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,reasoning,differs,47,0.179,681,118
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,answer,differs,2,0.415,267,269
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,reasoning,differs,283,0.976,93,94
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,answer,differs,69,0.763,319,309
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,reasoning,identical,,1.0,9,9
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,answer,differs,53,0.817,87,96
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,reasoning,identical,,1.0,11,11
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,answer,identical,,1.0,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen4-q4kxl (today),"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,tool_calls,identical,,,1,1
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,reasoning,differs,163,0.649,761,694
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,answer,differs,0,0.733,493,520
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",1-coding,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,reasoning,differs,73,0.136,959,118
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,answer,differs,2,0.47,227,269
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",2-concept,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,reasoning,differs,141,0.99,94,94
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,answer,differs,63,0.61,312,309
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",3-logic,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,reasoning,identical,,1.0,9,9
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,answer,differs,240,0.905,91,96
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",4-summary,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,reasoning,identical,,1.0,11,11
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,answer,identical,,1.0,0,0
+poly.12 vs poly.11 (#505),P12-qwen4-q4kxl,"P11-qwen4-q4kxl (#505, 2026-12-06)",5-toolcall,tool_calls,identical,,,1,1
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),1-coding,reasoning,differs,734,0.483,4142,2471
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),1-coding,answer,differs,178,0.789,419,418
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),1-coding,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),2-concept,reasoning,differs,0,0.231,1032,731
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),2-concept,answer,differs,0,0.399,175,192
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),2-concept,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),3-logic,reasoning,differs,507,0.344,2122,1063
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),3-logic,answer,differs,112,0.497,183,226
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),3-logic,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),4-summary,reasoning,differs,461,0.45,1029,656
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),4-summary,answer,differs,54,0.77,55,52
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),4-summary,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),5-toolcall,reasoning,differs,210,0.215,1072,149
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),5-toolcall,answer,identical,,1.0,0,0
+poly.12 vs poly.11 (same day),P12-qwen36-q4km,P11-qwen36-q4km (today),5-toolcall,tool_calls,identical,,,1,1
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,reasoning,differs,105,0.493,2471,2704
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,answer,differs,192,0.842,418,397
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,reasoning,differs,341,0.301,731,2902
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,answer,differs,62,0.379,192,194
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,reasoning,differs,42,0.347,1063,1622
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,answer,differs,112,0.697,226,201
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,reasoning,differs,126,0.501,656,1058
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,answer,differs,92,0.728,52,58
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,tool_calls,identical,,,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,reasoning,differs,108,0.265,149,638
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,answer,identical,,1.0,0,0
+poly.11 vs poly.11 (run-to-run drift reference),P11-qwen36-q4km (today),"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,tool_calls,identical,,,1,1
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,reasoning,differs,105,0.382,4142,2704
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,answer,differs,178,0.816,419,397
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",1-coding,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,reasoning,differs,0,0.166,1032,2902
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,answer,differs,0,0.369,175,194
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",2-concept,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,reasoning,differs,42,0.547,2122,1622
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,answer,differs,161,0.503,183,201
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",3-logic,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,reasoning,differs,126,0.597,1029,1058
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,answer,differs,54,0.672,55,58
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",4-summary,tool_calls,identical,,,0,0
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,reasoning,differs,108,0.457,1072,638
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,answer,identical,,1.0,0,0
+poly.12 vs poly.11 (#505),P12-qwen36-q4km,"P11-qwen36-q4km (#505, 2026-12-06)",5-toolcall,tool_calls,identical,,,1,1

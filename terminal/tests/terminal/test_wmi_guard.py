@@ -149,6 +149,16 @@ def _guard_problem_of_text(text: str):
 class BlockWmi(unittest.TestCase):
     """sysinfo.block_wmi(), with sys.platform faked (the real Windows run is below)."""
 
+    def setUp(self):
+        self._had_syscmd_ver = hasattr(platform, "_syscmd_ver")
+        self._saved_syscmd_ver = getattr(platform, "_syscmd_ver", None)
+
+    def tearDown(self):
+        if self._had_syscmd_ver:
+            platform._syscmd_ver = self._saved_syscmd_ver
+        elif hasattr(platform, "_syscmd_ver"):
+            delattr(platform, "_syscmd_ver")
+
     def test_not_windows_does_nothing(self):
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(sys.modules):
             sys.modules.pop("_wmi", None)

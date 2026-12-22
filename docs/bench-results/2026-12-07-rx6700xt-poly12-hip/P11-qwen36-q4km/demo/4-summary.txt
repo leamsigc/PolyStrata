@@ -1,0 +1,60 @@
+PROMPT (summary of a pasted paragraph):
+Summarize the following paragraph in exactly two sentences.
+
+"Before electric lights, lighthouse keepers lived hard and often lonely lives. Every evening they climbed dozens of steps to light the lamp, which burned whale oil, later lard, and eventually kerosene. Through the night they trimmed the wicks, polished the soot from the great glass lenses, and wound the clockwork that turned the beam, so that ships could judge their distance from the rocks. In storms they might not sleep at all, and in remote stations supplies arrived only when the weather allowed a boat to land. When automation arrived in the twentieth century, most keepers were withdrawn, and the towers that once needed a family to run them now switch themselves on at dusk."
+
+--- REASONING (None tokens per server, 3017 chars) ---
+Here's a thinking process:
+
+1.  **Analyze User Input:**
+   - **Input Text:** A paragraph about lighthouse keepers' historical lives, their daily tasks, the hardships they faced, and the eventual automation of lighthouses.
+   - **Task:** Summarize the paragraph.
+   - **Constraint:** Exactly two sentences.
+
+2.  **Identify Key Points in the Paragraph:**
+   - Lighthouse keepers historically endured difficult, isolated lives.
+   - Their duties included lighting lamps, maintaining equipment, and ensuring the beam functioned for ship navigation.
+   - They faced harsh conditions, especially during storms and in remote locations.
+   - Automation in the 20th century replaced human keepers, making lighthouses self-operating.
+
+3.  **Draft - Sentence 1 (Focus on past life/duties/hardships):**
+   Historically, lighthouse keepers endured isolated and demanding lives, spending their nights maintaining lamps, cleaning lenses, and operating clockwork mechanisms to guide ships safely.
+
+4.  **Draft - Sentence 2 (Focus on automation/modern change):**
+   The advent of twentieth-century automation ultimately eliminated the need for human keepers, allowing modern lighthouses to operate independently without constant human supervision.
+
+5.  **Check Constraints:**
+   - Summarizes the paragraph? Yes, covers the historical hardship/duties and the transition to automation.
+   - Exactly two sentences? Yes.
+   - Accurate to source? Yes.
+
+6.  **Refine (Self-Correction/Verification):**
+   Let's count sentences: 2. 
+   Check content: Covers the hard/lonely life, duties, storms/isolation, and automation replacing them. Matches the original well.
+   Word choice: Clear, concise, professional.
+   Constraint check: "exactly two sentences" - strictly met.
+
+   Draft looks solid. I'll output it.✅
+   Final check of the draft:
+   "Historically, lighthouse keepers endured isolated and demanding lives, spending their nights maintaining lamps, cleaning lenses, and operating clockwork mechanisms to guide ships safely. The advent of twentieth-century automation ultimately eliminated the need for human keepers, allowing modern lighthouses to operate independently without constant human supervision."
+   Matches all criteria. Proceeds. 
+   Output matches response.✅
+   Note: I'll make sure punctuation doesn't accidentally create a third sentence. All good.✅
+   Output generation. 
+   [Output matches the refined draft]✅
+   *Self-Correction/Verification during thought*: 
+   Could be slightly tighter, but it's fine. Let's ensure it strictly captures the essence without extra fluff. 
+   "Historically, lighthouse keepers endured isolated and grueling lives, spending their nights maintaining lamps, cleaning lenses, and operating mechanisms to guide ships safely. The introduction of twentieth-century automation eventually replaced these human workers, allowing modern lighthouses to function independently." 
+   This is exactly two sentences. Covers all key points. Meets constraint. Ready. 
+   Output matches. 
+   [Proceeds]
+
+
+--- ANSWER (320 chars) ---
+Historically, lighthouse keepers endured isolated and grueling lives, spending their nights maintaining lamps, cleaning lenses, and operating mechanisms to guide ships safely. The introduction of twentieth-century automation eventually replaced these human workers, allowing modern lighthouses to function independently.
+
+--- TOOL CALLS ---
+[]
+
+--- STATS ---
+prompt_tokens 162  completion_tokens 711  first_token 0.82 s  total 7.83 s  decode 101.35 tok/s  finish stop  error 

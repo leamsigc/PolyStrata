@@ -1,0 +1,8 @@
+run-groot-q4_k_m.sh
+run-inkling-ud-q4_k_xl.sh
+run-qwen36-ud-q4_k_m.sh
+run-qwen4-ud-q4_k_xl.sh
+strata-groot-q4_k_m.json
+strata-inkling-ud-q4_k_xl.json
+strata-qwen36-ud-q4_k_m.json
+strata-qwen4-ud-q4_k_xl.json

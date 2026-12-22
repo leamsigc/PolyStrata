@@ -18,6 +18,7 @@ from typing import Iterator, Protocol
 from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
+from strata_control.childenv import windows_no_window_kwargs
 
 from serve.server_parts.base import ENGINE_SILENCE_S
 
@@ -212,6 +213,24 @@ def commit_failure_hint(text: str) -> str:
     return ". memory: " + COMMIT_FAIL_HINT.format(left=warned["left_gib"], planned=warned["planned_gib"], floor=warned["floor_gib"])
 
 
+def cli_option_failure_hint(text: str) -> str:
+    """#560: surface an invalid or unknown CLI flag from this start's full log, even if an engine printed a long
+    --help usage block after the error line and pushed it out of start_log_tail()."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if ("unknown option" in low
+                or "unrecognized option" in low
+                or "unrecognized argument" in low
+                or (low.startswith(("strata-poly:", "strata:"))
+                    and ("needs a value" in low or "unknown format" in low))):
+            return (f'. option: {line}. Check the "args" list in your model config '
+                    "(run the engine with --help to list supported flags)")
+    return ""
+
+
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
@@ -225,7 +244,7 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        return commit_failure_hint(text) or cli_option_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
@@ -428,6 +447,58 @@ def btrace(*a):
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
                   "ERR verify: the GPU stopped waiting")
+
+# Unrecoverable sticky GPU error phrases from older/unpatched engines (e.g. strata-poly before #4350 parity):
+# the process prints a plain `ERR ...` and stays alive with a poisoned GPU context.
+FATAL_GPU_ERR_SUBSTRINGS = (
+    "command buffer failed",
+    "sycl kernel or command failed",
+    "illegal memory access",
+    "illegal address",
+    "unspecified launch failure",
+    "launch failure",
+    "hardware exception",
+    "illegal instruction",
+    "misaligned address",
+    "uncorrectable ecc",
+    "launch timed out",
+    "device-side assert",
+    "device lost",
+    "context is destroyed",
+)
+
+# Host file I/O, SHM, and request-validation prefixes that must never be misclassified as fatal GPU faults
+# even when a file path or argument contains words like "device lost".
+NON_GPU_ERR_PREFIXES = (
+    "cannot open ",
+    "cannot write ",
+    "cannot read ",
+    "cannot create ",
+    "cannot rename ",
+    "cannot stat ",
+    "cannot remove ",
+    "bad shm ",
+    "the file cannot ",
+    "the prompt ",
+    "prompt ",
+    "expected: ",
+    "bad request",
+    "unsupported model:",
+)
+
+
+def is_fatal_gpu_error_line(line: str) -> bool:
+    """True for plain `ERR ...` lines reporting a sticky fatal GPU context fault (canonical `ERR fatal GPU error:`
+    lines return False so they stay on the `#4350` `_raise_if_fatal_gpu` path)."""
+    if not line.startswith("ERR "):
+        return False
+    text = line[4:].strip()
+    if text.startswith("fatal GPU error"):
+        return False
+    low = text.lower()
+    if low.startswith(NON_GPU_ERR_PREFIXES):
+        return False
+    return any(tok in low for tok in FATAL_GPU_ERR_SUBSTRINGS)
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
@@ -980,7 +1051,8 @@ def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
         env = dict(os.environ)
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         env.pop("CUDA_VISIBLE_DEVICES", None)
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30, env=env)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30, env=env,
+                           **windows_no_window_kwargs())
         got = {}
         for line in r.stdout.splitlines():
             i, sm, khz = (int(x) for x in line.split())
@@ -1154,7 +1226,7 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
             return None
         if cards is None:
             r = subprocess.run(["nvidia-smi", "--query-gpu=index,compute_cap", "--format=csv,noheader"], capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                               errors="replace", timeout=10)
+                               errors="replace", timeout=10, **windows_no_window_kwargs())
             cards = {int(i): int(round(float(c) * 10)) for i, c in (ln.split(",") for ln in (r.stdout or "").strip().splitlines())}
         used = gpu_list(cfg) or sorted(cards)
         miss = sorted({cards[i] for i in used if i in cards and cards[i] not in archs and not (built.get("ptx") and cards[i] > max(archs))})

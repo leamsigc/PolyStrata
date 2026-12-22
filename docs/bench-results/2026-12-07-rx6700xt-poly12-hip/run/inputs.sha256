@@ -1,0 +1,5 @@
+23ab08e8bd9443c3390d748bed11ec6fb184bec776aa22f93a6cd5efc8a0cfd1  profiles/qwen36-ud-q4_k_m.txt
+9d60182d7cc6d0fae463f817ff970715ba7db09f63f4d8333c44963a09115cd9  profiles/qwen4-ud-q4_k_xl.txt
+c932833de109f189f3b44487c98cf2e0df28fddbc421e6fc0ac9e4c667586aef  demo/prompts.json
+62d0700f9c5f249e5f7d721a8205bba838fd3725603bcc9b509c4e3f114d94b3  demo.py
+a78f4fe1f9f3c547a6c1a1089b51d1eb9fb984836f553b323459ee1854804d7c  <mirror-dir>/mirror.py

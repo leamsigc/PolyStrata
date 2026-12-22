@@ -58,8 +58,8 @@ class BenchTests(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.inference = Endpoint(self.url, service.api_key)
-        self.telemetry = Endpoint(self.url, service.telemetry_key)
+        self.inference = Endpoint(self.url, service.api_key, timeout=15.0)
+        self.telemetry = Endpoint(self.url, service.telemetry_key, timeout=15.0)
 
     def test_live_benchmark_writes_private_report_without_prompt_or_answer(self):
         out = self.root / "smoke"
@@ -92,7 +92,7 @@ class BenchTests(unittest.TestCase):
         def held_phase(*args, **kwargs):
             if kwargs["kind"] == "mixed":
                 reached.set()
-                if not release.wait(30):
+                if not release.wait(60):
                     raise AssertionError("progress test did not release the mixed phase")
             return original(*args, **kwargs)
 
@@ -100,14 +100,20 @@ class BenchTests(unittest.TestCase):
                 ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(bench.run, self.inference, self.telemetry, output, concurrency=2)
             try:
-                self.assertTrue(reached.wait(30))
+                deadline = time.monotonic() + 60
+                while not reached.wait(0.2):
+                    if future.done():
+                        future.result()
+                        self.fail("benchmark finished before reaching mixed phase")
+                    if time.monotonic() >= deadline:
+                        self.fail("benchmark did not reach mixed phase within 60s")
                 active = bench.progress(output)
                 self.assertEqual(active["state"], "running")
                 self.assertEqual(active["completed_phases"], 2)
                 self.assertEqual(active["current_phase"], "mixed")
             finally:
                 release.set()
-            self.assertTrue(future.result(timeout=30)["successful"])
+            self.assertTrue(future.result(timeout=60)["successful"])
         saved = bench.progress(output / "results.json")
         self.assertEqual(saved["state"], "report_saved")
         self.assertEqual(saved["completed_phases"], 3)

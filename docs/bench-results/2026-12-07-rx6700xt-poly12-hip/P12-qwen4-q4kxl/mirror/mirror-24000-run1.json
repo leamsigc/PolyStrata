@@ -1,0 +1,81 @@
+{
+ "url_kind": "llama-server",
+ "max_tokens": 256,
+ "mode": "bench",
+ "runs": [
+  {
+   "prompt": "short",
+   "ttft_s": 0.592,
+   "total_s": 3.842,
+   "vram_peak_gib_card": 11.82,
+   "usage": {
+    "prompt_tokens": 33,
+    "completion_tokens": 213,
+    "total_tokens": 246,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "answer_head": "Sunlight looks white but is actually a mixture of all colors, each with a different wavelength. As it passes through the atmosphere, it collides with tiny gas m",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 33,
+   "cached_tokens": 0,
+   "prefill_tok_s": 57.0,
+   "output_tokens": 213,
+   "decode_tok_s": 65.5,
+   "drafts_offered": 137,
+   "drafts_accepted": 105,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 33,
+    "prompt_ms": 579.3,
+    "prompt_per_token_ms": 17.555,
+    "prompt_per_second": 57.0,
+    "predicted_n": 213,
+    "predicted_ms": 3249.7,
+    "predicted_per_token_ms": 15.257,
+    "predicted_per_second": 65.5,
+    "draft_n": 137,
+    "draft_n_accepted": 105
+   },
+   "draft_acceptance": 0.766
+  },
+  {
+   "prompt": "long-24000",
+   "ttft_s": 21.099,
+   "total_s": 25.017,
+   "vram_peak_gib_card": 11.82,
+   "usage": {
+    "prompt_tokens": 31821,
+    "completion_tokens": 256,
+    "total_tokens": 32077,
+    "prompt_tokens_details": {
+     "cached_tokens": 8192
+    }
+   },
+   "answer_head": "PolyStrata is a free, open-source tool that runs large AI models \u2014 fourteen of them, from 9 GB to 181 GB \u2014 entirely on your own PC instead of a server, by split",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 23629,
+   "cached_tokens": 8192,
+   "prefill_tok_s": 1122.2,
+   "output_tokens": 256,
+   "decode_tok_s": 65.3,
+   "drafts_offered": 165,
+   "drafts_accepted": 131,
+   "timings": {
+    "cache_n": 8192,
+    "prompt_n": 23629,
+    "prompt_ms": 21056.8,
+    "prompt_per_token_ms": 0.891,
+    "prompt_per_second": 1122.2,
+    "predicted_n": 256,
+    "predicted_ms": 3918.5,
+    "predicted_per_token_ms": 15.307,
+    "predicted_per_second": 65.3,
+    "draft_n": 165,
+    "draft_n_accepted": 131
+   },
+   "draft_acceptance": 0.794
+  }
+ ]
+}

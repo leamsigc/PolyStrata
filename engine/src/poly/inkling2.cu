@@ -1555,10 +1555,16 @@ __global__ void ink_defer_add_kernel(const float* __restrict__ def, float* __res
     float w_c[8], d_t[8];
     for (int j = 0; j < taps; ++j) w_c[j] = prev_w[size_t(c) * taps + j];
     for (int t = 0; t < rows; ++t) d_t[t] = def[size_t(t) * channels + c];
-    for (int t = 0; t < rows; ++t) {
-        float acc = 0.0f;
-        for (int k = 0; k < taps && k <= t; ++k) acc += d_t[t - k] * w_c[taps - 1 - k];
-        dst[size_t(t) * channels + c] += (d_t[t] + acc) * norm;
+    if (rows == 1) {
+        // Match the solo bell and independent rows before updating the
+        // previous pass's state and any snapshots below.
+        dst[c] += d_t[0] * (1.0f + w_c[taps - 1]) * norm;
+    } else {
+        for (int t = 0; t < rows; ++t) {
+            float acc = 0.0f;
+            for (int k = 0; k < taps && k <= t; ++k) acc += d_t[t - k] * w_c[taps - 1 - k];
+            dst[size_t(t) * channels + c] += (d_t[t] + acc) * norm;
+        }
     }
     const int keep = taps - 1;
     if (prev_state) {
@@ -1643,6 +1649,50 @@ __global__ void bell_add_ink_defer_kernel(const ExpertBell* bell, uint32_t* __re
                             const int u = rows - keep + k;
                             if (u >= 0) prev_state[size_t(k) * channels + c] += d_t[u];
                         }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        seq[2] = seq[3];
+        seq[3] = 0;
+        seq[1] = 0;
+    }
+}
+
+__global__ void bell_add_ink_defer_rows_kernel(const ExpertBell* bell, uint32_t* __restrict__ seq, const float* hy_imm,
+                                               float* __restrict__ fo, const float* hy_def0, const float* hy_def1,
+                                               float* __restrict__ def_dst, const float* __restrict__ prev_w,
+                                               InkStateRows prev_states, int channels, int taps, int rows, float norm) {
+    const uint32_t s_imm = seq[1];
+    const uint32_t s_def = seq[2];
+    if (threadIdx.x == 0) {
+        if (s_def != 0) bell_wait_ge(&bell->ack_def, bell, s_def);
+        if (s_imm != 0) bell_wait_ge(&bell->ack, bell, s_imm);
+    }
+    __syncthreads();
+    if (s_def != 0 || s_imm != 0) {
+        __threadfence_system();
+        const int total = rows * channels;
+        if (s_imm != 0) {
+            for (int i = threadIdx.x; i < total; i += blockDim.x) fo[i] += *(volatile const float*) (hy_imm + i);
+        }
+        if (s_def != 0 && def_dst != nullptr) {
+            const float* const hd = (s_def & 1u) ? hy_def1 : hy_def0;
+            if (!prev_w) {
+                for (int i = threadIdx.x; i < total; i += blockDim.x)
+                    def_dst[i] += *(volatile const float*) (hd + i);
+            } else {
+                for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+                    // Match ink_defer_add_rows_kernel and the single-row bell.
+                    const float wc = 1.0f + prev_w[size_t(c) * taps + (taps - 1)];
+                    for (int t = 0; t < rows; ++t) {
+                        const size_t idx = size_t(t) * channels + c;
+                        const float d = *(volatile const float*) (hd + idx);
+                        def_dst[idx] += d * wc * norm;
+                        if (prev_states.p[t]) prev_states.p[t][size_t(taps - 2) * channels + c] += d;
                     }
                 }
             }
@@ -4494,6 +4544,17 @@ void bell_add_ink_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_i
     launched("bell_add_ink_defer");
 }
 
+void bell_add_ink_defer_rows(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
+                             const float* hy_def0, const float* hy_def1, float* def_dst, const float* prev_w,
+                             const InkStateRows& prev_states, int channels, int taps, int rows, void* stream) {
+    if (rows < 1 || rows > kInkRows || taps < 2 || taps > 8)
+        throw std::invalid_argument("bell_add_ink_defer_rows: 2 to 8 taps, 1 to kInkRows rows");
+    const float norm = 1.0f / std::sqrt((float) (taps + 1));
+    bell_add_ink_defer_rows_kernel<<<1, 512, 0, cs(stream)>>>(
+        bell, seq, hy_imm, fo, hy_def0, hy_def1, def_dst, prev_w, prev_states, channels, taps, rows, norm);
+    launched("bell_add_ink_defer_rows");
+}
+
 // The warps of a block of the value kernel: as many as have their sums in a block's shared memory.
 static int value_warps(int n_head, int n_kv, int dim) {
     return (int) std::min<size_t>(32, kValueShared / ((size_t) (n_head / n_kv) * dim * sizeof(float)));
@@ -4798,7 +4859,11 @@ int flash_resident(int g, int tokens) {
     const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     if (e != cudaSuccess) throw std::runtime_error(std::string("ink_attend_batch: shared memory: ") + cudaGetErrorString(e));
     int n = 0;
+#if defined(__HIP__)
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, fn, tokens / 16 * g * 32, smem) != cudaSuccess) n = 0;
+#else
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, fn, tokens / 16 * g * 32, smem) != cudaSuccess) n = 0;
+#endif
     if (c) c->store(1 + n, std::memory_order_relaxed);
     return n;
 }

@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from strata_control import atomic
+from strata_control.childenv import windows_no_window_kwargs
 
 SCHEMA_VERSION = 1
 
@@ -163,11 +164,12 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
         return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",
                               timeout=timeout, env=env)
     with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", env=env) as process:
+                          text=True, errors="replace", env=env, **windows_no_window_kwargs()) as process:
         try:
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True,
+                           **windows_no_window_kwargs())
             process.communicate()
             raise
         return subprocess.CompletedProcess(command, process.returncode, out, err)

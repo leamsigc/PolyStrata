@@ -1,0 +1,3 @@
+FAILURES (engine/tool results and stop rules) and script/harness events, kept separate.
+
+- none: all 8 loads (4 configs + 4 Qwen4 repeat loads) loaded, every tool exited 0, no OOM/HIP/crash lines, no guard triggered.

@@ -1,0 +1,70 @@
+## universal-8192
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 24.4 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 8192 tokens 307.4 tok/s, generated 384 tokens 28.72 tok/s (length); experts from VRAM 89.1%, CPU experts 0.4 ms/token, router wait 3.4 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 248 of 248 guessed tokens right
+
+## universal-32768
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 21.5 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 32768 tokens 325.8 tok/s, generated 192 tokens 14.34 tok/s (length); experts from VRAM 79.1%, CPU experts 0.3 ms/token, router wait 3.0 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 121 of 121 guessed tokens right
+
+## repeat32k-a
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 19.5 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 32768 tokens 323.1 tok/s, generated 192 tokens 19.35 tok/s (length); experts from VRAM 79.3%, CPU experts 0.2 ms/token, router wait 2.9 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 120 of 121 guessed tokens right
+
+## pledirect32k-a
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 19.5 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 32768 tokens 330.6 tok/s, generated 192 tokens 20.47 tok/s (length); experts from VRAM 79.2%, CPU experts 0.1 ms/token, router wait 2.9 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 115 of 116 guessed tokens right
+strata-poly: qwen4: PLE table: 527376 rows asked, 503376 from the row cache, 16637 SSD reads of 69214208 bytes, collect waited 232.1 ms
+
+## repeat32k-b
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 44.8 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 32768 tokens 326.0 tok/s, generated 192 tokens 14.25 tok/s (length); experts from VRAM 79.3%, CPU experts 0.3 ms/token, router wait 3.0 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 127 of 127 guessed tokens right
+
+## pledirect32k-b
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 18.6 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 32768 tokens 325.0 tok/s, generated 192 tokens 20.45 tok/s (length); experts from VRAM 79.2%, CPU experts 0.2 ms/token, router wait 3.0 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 124 of 124 guessed tokens right
+strata-poly: qwen4: PLE table: 527360 rows asked, 503352 from the row cache, 16645 SSD reads of 69246976 bytes, collect waited 242.0 ms
+
+## pledirect8k
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 18.7 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 8192 tokens 336.2 tok/s, generated 384 tokens 25.58 tok/s (length); experts from VRAM 88.8%, CPU experts 0.7 ms/token, router wait 3.3 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 253 of 253 guessed tokens right
+strata-poly: qwen4: PLE table: 137216 rows asked, 119112 from the row cache, 11557 SSD reads of 48119808 bytes, collect waited 150.8 ms
+
+## reserve3072-ram1024-128k
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 22.2 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 131072 tokens 253.5 tok/s, generated 128 tokens 14.48 tok/s (length); experts from VRAM 74.0%, CPU experts 0.0 ms/token, router wait 3.8 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 69 of 71 guessed tokens right
+
+## reserve3072-ram1024-pledirect-128k
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 19.0 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 131072 tokens 258.9 tok/s, generated 128 tokens 15.26 tok/s (length); experts from VRAM 74.2%, CPU experts 0.0 ms/token, router wait 3.7 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 71 of 72 guessed tokens right
+strata-poly: qwen4: PLE table: 2099216 rows asked, 2073240 from the row cache, 18020 SSD reads of 74973184 bytes, collect waited 284.3 ms
+
+## near256k-reserve3072-ram1024-128k
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 22.3 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 261888 tokens 193.9 tok/s, generated 128 tokens 9.64 tok/s (length); experts from VRAM 68.2%, CPU experts 0.0 ms/token, router wait 5.0 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 73 of 74 guessed tokens right
+
+## universal-pledirect-261888
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: loaded in 19.4 s; 7293 of 10496 routed experts in VRAM (11.4 GiB), 6 CPU threads
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+prompt 261888 tokens 191.5 tok/s, generated 128 tokens 12.73 tok/s (length); experts from VRAM 68.2%, CPU experts 0.0 ms/token, router wait 5.1 ms/token, 0 experts swapped into VRAM, 0 experts uploaded ahead for 0 uses, 0 left out, 73 of 74 guessed tokens right
+strata-poly: qwen4: PLE table: 4192256 rows asked, 4166280 from the row cache, 18020 SSD reads of 74973184 bytes, collect waited 283.9 ms

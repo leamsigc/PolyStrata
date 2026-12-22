@@ -1,0 +1,4 @@
+installed engine-poly/ vs the verified release tarball: IDENTICAL (460 files)
+strata-poly --help exit: 2 (0 or 2 accepted)
+ldd missing libraries: 0
+strata-poly sha256: 951abd329c51796c42dee2b9cfa7527ce306b773680f5171bd04970d45620da3

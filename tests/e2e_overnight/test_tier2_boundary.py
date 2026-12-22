@@ -899,7 +899,8 @@ def test_t2_f13_pin_load_missing_file_raises_session_refused(e2e_server_factory,
 
 @pytest.mark.feature("F13")
 def test_t2_f13_invalid_strata_pin_resident_rejected():
-    assert parse_strata_pin({"strata_pin": {"name": "ok", "resident": "disk"}})["resident"] == "spill"
+    assert parse_strata_pin({"strata_pin": {"name": "ok", "resident": "disk"}})["resident"] == "disk"
+    assert parse_strata_pin({"strata_pin": {"name": "ok", "resident": "spill"}})["resident"] == "disk"
     with pytest.raises(ValueError, match="resident"):
         parse_strata_pin({"strata_pin": {"name": "ok", "resident": "nvme"}})
 

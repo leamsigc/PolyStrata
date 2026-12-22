@@ -65,6 +65,26 @@ function setTheme(t, save) {
 const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 $("theme-btn").onclick = flipTheme;
 $("dark-toggle").onclick = flipTheme;
+
+$("cvec-btn").onclick = async () => {
+  const on = !(health.cvec && health.cvec.enabled);
+  try {
+    const r = await fetch("api/cvec", {method: "POST", headers: headers(true), body: JSON.stringify({on})});
+    const b = await r.json().catch(() => ({}));
+    if (r.ok) {
+      health.cvec = b;
+      $("cvec-btn").textContent = on ? "cvec: on" : "cvec: off";
+      $("cvec-btn").title = on ? "Control vector on — click to turn off for all requests"
+                               : "Control vector off — click to turn on";
+      toast("success", on ? "Control vector on" : "Control vector off", "Applies to all requests until changed.");
+    } else {
+      toast("error", "Control vector toggle failed", (b.error && b.error.message) || `HTTP ${r.status}`);
+    }
+  } catch (e) {
+    toast("error", "Control vector toggle failed", "The server did not answer.");
+  }
+};
+
 setTheme(document.documentElement.dataset.theme || "light", false);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
   let saved = null;
@@ -75,14 +95,26 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 let tab = "monitor";
 const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
 function showTab(name) {
-  tab = ["images", "monitor", "experts", "requests", "about"].includes(name) ? name : "monitor";
+  const wantTtrace = name === "ttrace";
+  tab = wantTtrace ? "monitor" : (["images", "monitor", "experts", "requests", "about"].includes(name) ? name : "monitor");
   if (tab === "experts" && $("tab-btn-experts").hidden) tab = "monitor";       // only when the model saves its expert profile (#5723)
-  for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  const activeNav = wantTtrace ? "ttrace" : tab;
+  for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === activeNav));
   for (const v of ["images", "monitor", "experts", "requests", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
-  if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "monitor" ? location.pathname : `#${tab}`);
-  if (tab === "monitor") loadMcp();
+  const targetHash = wantTtrace ? "#ttrace" : (tab === "monitor" ? "" : `#${tab}`);
+  if (location.hash !== targetHash) history.replaceState(null, "", targetHash || location.pathname);
+  if (tab === "monitor") {
+    loadMcp();
+    if (wantTtrace) {
+      setTtraceOpen(true, {scroll: true});
+    } else if (ttraceOpen) {
+      scheduleTtrace(true);
+    }
+  } else {
+    stopTtraceTimer();
+  }
   if (tab === "about") loadConfig();
   if (tab === "requests") showRequests();
   if (lastMetrics) render(lastMetrics);
@@ -120,6 +152,15 @@ let health = {model: "strata", images: false, max_context: 0};
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    const cvBtn = $("cvec-btn");
+    if (cvBtn) {
+      const cv = health.cvec || {};
+      cvBtn.hidden = !cv.loaded;                       // no vector loaded: no switch at all
+      cvBtn.textContent = cv.enabled ? "cvec: on" : "cvec: off";
+      cvBtn.title = cv.enabled ? "Control vector on — click to turn off for all requests"
+                               : "Control vector off — click to turn on";
+    }
+
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (tab === "requests") showRequests();
@@ -416,7 +457,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.bottleneck);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -462,6 +503,18 @@ function renderTotals(t) {
   const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
+}
+function renderReqAvg(t) {
+  if (!t || !(t.requests > 0) || !(t.decode_ms > 0) || !(t.output_tokens > 0)) return null;
+  const decode = t.output_tokens / (t.decode_ms / 1000);
+  if (!Number.isFinite(decode) || decode <= 0) return null;
+  const read = Math.max(0, (t.prompt_tokens || 0) - (t.reused || 0));
+  const prefill = t.prompt_ms > 0 && read > 0 ? read / (t.prompt_ms / 1000) : null;
+  return {
+    text: `Avg ${fmt(decode, 1)} tok/s`,
+    title: `Token-weighted average decode speed across ${fmt(t.requests)} requests (${fmt(t.output_tokens)} tokens in ${fmt(t.decode_ms / 1000, 1)} s)` +
+           (prefill != null && Number.isFinite(prefill) ? ` · Prefill avg ${fmt(prefill)} tok/s` : ""),
+  };
 }
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
@@ -598,7 +651,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottleneck) {
   // model state
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow;
@@ -672,9 +725,29 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
   spark("sp-gpu", h.gpu_util, 100);
-  setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
-            multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+  const hasVramAlloc = !multi && (hw.gpu_mem_alloc != null || (eng.vram_used_mib || 0) > 0);
+  let vramSub, vramTip = "";
+  if (multi) {
+    vramSub = per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`));
+  } else if (hasVramAlloc) {
+    const parts = [];
+    if ((eng.vram_used_mib || 0) > 0) parts.push(`Engine ${gb(eng.vram_used_mib * 1048576)} GB`);
+    if (hw.gpu_mem_alloc != null) parts.push(`Alloc ${gb(hw.gpu_mem_alloc)} GB`);
+    if (eng.expert_slots) parts.push(`${fmt(eng.expert_slots)} experts`);
+    vramSub = parts.join(" · ");
+    vramTip = hw.gpu_mem_alloc != null
+      ? "Main figure is resident GPU memory (In use). Engine and Alloc show Metal allocated buffers; when Alloc is much higher than In use, macOS may have compressed or paged out GPU buffers under memory pressure."
+      : "Main figure is GPU memory in use. Engine shows buffers allocated by the inference engine.";
+  } else {
+    vramSub = eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : "");
+  }
+  const vramLabel = $("ml-vram"), vramValue = $("mv-vram");
+  if (vramLabel) vramLabel.title = vramTip;
+  if (vramValue) {
+    setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
+              vramSub, vramTip);
+    vramValue.title = vramTip;
+  }
   spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
@@ -762,6 +835,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
+  renderSwap(hw);
+  renderBottleneck(bottleneck);
 
   // recent requests
   const body = $("req-body");
@@ -795,6 +870,51 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+  const avgEl = $("req-avg");
+  if (avgEl) {
+    const avg = renderReqAvg(totals);
+    avgEl.hidden = !avg;
+    avgEl.textContent = avg ? avg.text : "";
+    avgEl.title = avg ? avg.title : "";
+  }
+}
+
+function renderBottleneck(b) {
+  const banner = $("bottleneck-banner"), text = $("bottleneck-text");
+  if (!banner || !text) return;
+  const hide = !b || (b.code === "idle" && b.severity === "ok") || !b.summary;
+  banner.hidden = hide;
+  if (hide) {
+    banner.dataset.severity = "ok";
+    text.textContent = "";
+    return;
+  }
+  banner.dataset.severity = b.severity === "critical" || b.severity === "warn" ? b.severity : "ok";
+  text.textContent = b.summary;
+}
+
+function renderSwap(hw) {
+  const row = $("swap-row"), prog = $("swap-progress"), text = $("swap-text"), bar = $("swap-bar");
+  if (!row || !prog || !text || !bar) return;
+  const total = hw && hw.swap_total;
+  const show = typeof total === "number" && total > 0;
+  row.hidden = !show;
+  prog.hidden = !show;
+  if (!show) {
+    text.textContent = "–";
+    bar.style.width = "0%";
+    prog.dataset.tone = "";
+    return;
+  }
+  const hasUsed = typeof hw.swap_used === "number" && hw.swap_used >= 0;
+  const used = hasUsed ? hw.swap_used : 0;
+  const pressure = hw.memory_pressure;
+  const pressureTag = pressure === "critical" ? " · critical pressure" : pressure === "warn" ? " · warn pressure" : "";
+  text.textContent = `${hasUsed ? gb(used) : "–"} / ${gb(total)} GB${pressureTag}`;
+  bar.style.width = `${Math.min(100, Math.max(0, (100 * used) / total))}%`;
+  const usedGib = used / 1073741824;
+  prog.dataset.tone = pressure === "critical" || usedGib >= 4 ? "danger"
+                    : pressure === "warn" || usedGib >= 2 ? "warn" : "";
 }
 
 function facts(el, rows) {
@@ -843,6 +963,446 @@ document.addEventListener("click", (e) => {
   if (b) copyText(b.dataset.copy, b);
 });
 $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
+
+// ------------------------------------------------------------------ TTRACE Bottlenecks (GET /v1/trace, #ttrace)
+const TTRACE_STALL_MS = 1500;
+const TTRACE_POLL_MS = 3000;
+let ttraceOpen = false, ttraceAuto = true, ttraceSubTab = "prefill";
+let ttraceTimer = null, ttraceInflight = false, lastTtrace = null, ttraceErr = null;
+
+function summarizeTtrace(snapshot) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const optNum = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const events = Array.isArray(snapshot && snapshot.events) ? snapshot.events.filter((e) => e && typeof e === "object") : [];
+  const binaryTrace = Boolean(snapshot && snapshot.engine && snapshot.engine.binary_trace);
+  const prefill = {total_ms: 0, route_wait_ms: 0, stage_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
+  const decode = {total_ms: 0, route_wait_ms: 0, stage_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
+  let stallCount = 0, maxDecodeWinMs = null;
+  let decodeGpuExp = 0, decodeCpuExp = 0, decodeWinTokens = 0, decodeWinMs = 0;
+  let decodeDraftsOff = 0, decodeDraftsAcc = 0, reqDraftsOff = 0, reqDraftsAcc = 0;
+  let warmPrefillTok = 0, warmPrefillMs = 0, allPrefillTok = 0, allPrefillMs = 0;
+  let reqDecodeTok = 0, reqDecodeMs = 0, reqWarmTok = 0, reqWarmMs = 0;
+  const prefillRows = [], decodeRows = [], requestRows = [];
+  for (const ev of events) {
+    const kind = ev.kind;
+    const dur = num(ev.dur_ms);
+    if (kind === "prefill_chunk") {
+      const rw = num(ev.route_wait_ms), sw = num(ev.stage_wait_ms), cm = num(ev.cpu_ms);
+      const other = Math.max(0, dur - rw - sw - cm);
+      prefill.count += 1;
+      prefill.total_ms += dur;
+      prefill.route_wait_ms += rw;
+      prefill.stage_wait_ms += sw;
+      prefill.cpu_ms += cm;
+      prefill.other_ms += other;
+      const ctok = num(ev.chunk_tokens), reused = num(ev.reused);
+      if (ctok > 0 && dur > 0) {
+        allPrefillTok += ctok;
+        allPrefillMs += dur;
+        if (reused > 0) {
+          warmPrefillTok += ctok;
+          warmPrefillMs += dur;
+        }
+      }
+      const bc = num(ev.batch_cached), bs = num(ev.batch_staged);
+      prefillRows.push({
+        ts_ms: num(ev.ts_ms),
+        dur_ms: dur,
+        chunk_tokens: ctok,
+        reused,
+        route_wait_ms: rw,
+        stage_wait_ms: sw,
+        cpu_ms: cm,
+        htod_mb: num(ev.htod_bytes) / 1048576,
+        batch_cached_pct: bc + bs > 0 ? (100 * bc) / (bc + bs) : null,
+      });
+    } else if (kind === "decode_window") {
+      const rw = num(ev.route_wait_ms), sw = num(ev.stage_wait_ms), cm = num(ev.cpu_ms);
+      const other = Math.max(0, dur - rw - sw - cm);
+      const gExp = num(ev.gpu_experts), cExp = num(ev.cpu_experts), swp = num(ev.swapped_experts);
+      const tok = num(ev.tokens);
+      const dOff = num(ev.drafts_offered), dAcc = num(ev.drafts_accepted);
+      const wideCap = optNum(ev.wide_cap), wideBackoffs = optNum(ev.wide_backoffs);
+      decode.count += 1;
+      decode.total_ms += dur;
+      decode.route_wait_ms += rw;
+      decode.stage_wait_ms += sw;
+      decode.cpu_ms += cm;
+      decode.other_ms += other;
+      decodeGpuExp += gExp;
+      decodeCpuExp += cExp;
+      if (dOff > 0) {
+        decodeDraftsOff += dOff;
+        decodeDraftsAcc += dAcc;
+      }
+      if (dur > 0) {
+        if (maxDecodeWinMs == null || dur > maxDecodeWinMs) maxDecodeWinMs = dur;
+        if (dur >= TTRACE_STALL_MS) stallCount += 1;
+        if (tok > 0) {
+          decodeWinTokens += tok;
+          decodeWinMs += dur;
+        }
+      }
+      decodeRows.push({
+        ts_ms: num(ev.ts_ms),
+        dur_ms: dur,
+        tokens: tok,
+        route_wait_ms: rw,
+        stage_wait_ms: sw,
+        cpu_ms: cm,
+        gpu_experts: gExp,
+        cpu_experts: cExp,
+        swapped_experts: swp,
+        htod_mb: num(ev.htod_bytes) / 1048576,
+        active_slots: num(ev.active_slots),
+        batch: ev.batch === true,
+        drafts_offered: dOff,
+        drafts_accepted: dAcc,
+        wide_cap: wideCap,
+        wide_backoffs: wideBackoffs,
+        is_stall: dur >= TTRACE_STALL_MS,
+      });
+    } else if (kind === "request_done") {
+      const ptok = num(ev.prompt_tokens), reused = num(ev.reused);
+      const pread = num(ev.prompt_read), pms = num(ev.prompt_ms);
+      const gen = num(ev.generated), dms = num(ev.decode_ms);
+      const dOff = num(ev.drafts_offered), dAcc = num(ev.drafts_accepted);
+      if (gen > 0 && dms > 0) {
+        reqDecodeTok += gen;
+        reqDecodeMs += dms;
+      }
+      if (reused > 0 && pread > 0 && pms > 0) {
+        reqWarmTok += pread;
+        reqWarmMs += pms;
+      }
+      if (dOff > 0) {
+        reqDraftsOff += dOff;
+        reqDraftsAcc += dAcc;
+      }
+      requestRows.push({
+        ts_ms: num(ev.ts_ms),
+        prompt_tokens: ptok,
+        reused,
+        reused_pct: ptok > 0 ? Math.min(100, (100 * reused) / ptok) : 0,
+        prompt_ms: pms,
+        generated: gen,
+        decode_ms: dms,
+        decode_tps: gen > 0 && dms > 0 ? gen / (dms / 1000) : null,
+        drafts_offered: dOff,
+        drafts_accepted: dAcc,
+        batch: ev.batch === true,
+        slot: optNum(ev.slot),
+        finish: typeof ev.finish === "string" ? ev.finish : "",
+        source: typeof ev.source === "string" ? ev.source : "",
+      });
+    }
+  }
+  prefillRows.sort((a, b) => b.dur_ms - a.dur_ms || b.ts_ms - a.ts_ms);
+  decodeRows.sort((a, b) => b.dur_ms - a.dur_ms || b.ts_ms - a.ts_ms);
+  requestRows.sort((a, b) => b.ts_ms - a.ts_ms);
+  const hasLiveTtrace = binaryTrace || prefill.count > 0 || decode.count > 0;
+  const fallbackOnly = !hasLiveTtrace && requestRows.length > 0 && requestRows.every((r) => r.source === "history_fallback");
+  const decodeGpuHitPct = decodeGpuExp + decodeCpuExp > 0 ? (100 * decodeGpuExp) / (decodeGpuExp + decodeCpuExp) : null;
+  const draftsOffered = decodeDraftsOff > 0 ? decodeDraftsOff : reqDraftsOff;
+  const draftsAccepted = decodeDraftsOff > 0 ? decodeDraftsAcc : reqDraftsAcc;
+  const draftAcceptPct = draftsOffered > 0 ? Math.min(100, (100 * draftsAccepted) / draftsOffered) : null;
+  let avgWarmPrefillTps = null, warmPrefillLabel = "reused > 0";
+  if (warmPrefillMs > 0) {
+    avgWarmPrefillTps = warmPrefillTok / (warmPrefillMs / 1000);
+  } else if (reqWarmMs > 0) {
+    avgWarmPrefillTps = reqWarmTok / (reqWarmMs / 1000);
+  } else if (allPrefillMs > 0) {
+    avgWarmPrefillTps = allPrefillTok / (allPrefillMs / 1000);
+    warmPrefillLabel = "all prefill";
+  }
+  const avgDecodeTps = reqDecodeMs > 0 ? reqDecodeTok / (reqDecodeMs / 1000)
+    : (decodeWinMs > 0 ? decodeWinTokens / (decodeWinMs / 1000) : null);
+  return {
+    binary_trace: binaryTrace,
+    has_live_ttrace: hasLiveTtrace,
+    fallback_only: fallbackOnly,
+    total_events: events.length,
+    total_requests: requestRows.length,
+    stall_count: stallCount,
+    max_decode_win_ms: maxDecodeWinMs,
+    decode_gpu_hit_pct: decodeGpuHitPct,
+    decode_gpu_experts: decodeGpuExp,
+    decode_cpu_experts: decodeCpuExp,
+    drafts_offered: draftsOffered,
+    drafts_accepted: draftsAccepted,
+    draft_accept_pct: draftAcceptPct,
+    avg_warm_prefill_tps: avgWarmPrefillTps,
+    warm_prefill_label: warmPrefillLabel,
+    avg_decode_tps: avgDecodeTps,
+    prefill,
+    decode,
+    slowest_prefill: prefillRows.slice(0, 12),
+    slowest_decode: decodeRows.slice(0, 12),
+    recent_requests: requestRows.slice(0, 15),
+  };
+}
+
+function stopTtraceTimer() {
+  clearTimeout(ttraceTimer);
+  ttraceTimer = null;
+}
+
+function scheduleTtrace(immediate = false) {
+  stopTtraceTimer();
+  if (!ttraceOpen || tab !== "monitor") return;
+  if (immediate) {
+    loadTtrace();
+    return;
+  }
+  if (ttraceAuto) ttraceTimer = setTimeout(loadTtrace, TTRACE_POLL_MS);
+}
+
+function setTtraceOpen(open, opts = {}) {
+  const card = $("ttrace"), body = $("ttrace-body"), toggle = $("ttrace-toggle"), actions = $("ttrace-actions");
+  if (!card || !body || !toggle) return;
+  ttraceOpen = Boolean(open);
+  card.dataset.open = String(ttraceOpen);
+  toggle.setAttribute("aria-expanded", String(ttraceOpen));
+  body.hidden = !ttraceOpen;
+  if (actions) actions.hidden = !ttraceOpen;
+  if (ttraceOpen) {
+    if (opts.scroll) requestAnimationFrame(() => card.scrollIntoView({behavior: "smooth", block: "start"}));
+    loadTtrace();
+  } else {
+    stopTtraceTimer();
+    const meta = $("ttrace-meta");
+    if (meta && !lastTtrace) meta.textContent = "Click to inspect prefill & decode stalls";
+  }
+}
+
+async function loadTtrace() {
+  if (!ttraceOpen || tab !== "monitor") return;
+  if (ttraceInflight) return;
+  ttraceInflight = true;
+  stopTtraceTimer();
+  try {
+    const r = await fetch("v1/trace", {headers: headers()});
+    if (r.status === 401) {
+      ttraceErr = {kind: "auth", message: "API key required to read /v1/trace — enter your key under About \u2192 Settings."};
+      lastTtrace = null;
+    } else if (!r.ok) {
+      ttraceErr = {kind: "http", message: `Failed to load /v1/trace (HTTP ${r.status}).`};
+    } else {
+      lastTtrace = await r.json();
+      ttraceErr = null;
+    }
+  } catch (e) {
+    ttraceErr = {kind: "net", message: "Could not reach /v1/trace."};
+  } finally {
+    ttraceInflight = false;
+    renderTtrace();
+    if (ttraceOpen && tab === "monitor" && ttraceAuto && !(ttraceErr && ttraceErr.kind === "auth")) {
+      ttraceTimer = setTimeout(loadTtrace, TTRACE_POLL_MS);
+    }
+  }
+}
+
+function renderTtraceBar(title, totalMs, parts) {
+  const sum = parts.reduce((acc, p) => acc + p.ms, 0);
+  const denom = sum > 0 ? sum : 0;
+  const segs = denom > 0
+    ? parts.map((p) => {
+        const pct = (100 * p.ms) / denom;
+        return `<span class="ttrace-seg ttrace-seg--${esc(p.cls)}" style="width:${pct.toFixed(2)}%" title="${esc(p.label)}: ${fmt(pct, 1)}% (${fmt(p.ms / 1000, 2)} s)"></span>`;
+      }).join("")
+    : "";
+  const leg = parts.map((p) => {
+    const pct = denom > 0 ? (100 * p.ms) / denom : 0;
+    return `<span class="ttrace-legend__item"><span class="ttrace-dot ttrace-dot--${esc(p.cls)}"></span>` +
+      `<span>${esc(p.label)} ${fmt(pct, 1)}% (${fmt(p.ms / 1000, 2)} s)</span></span>`;
+  }).join("");
+  return `<div class="ttrace-bar-box"><div class="ttrace-bar-head"><span>${esc(title)}</span>` +
+    `<span class="muted">${fmt(totalMs / 1000, 2)} s</span></div>` +
+    `<div class="ttrace-stack">${segs}</div><div class="ttrace-legend">${leg}</div></div>`;
+}
+
+function renderTtraceTable(summary) {
+  const wrap = $("ttrace-table-wrap");
+  if (!wrap) return;
+  if (ttraceSubTab === "prefill") {
+    const rows = summary.slowest_prefill;
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">chunk_tokens</th>` +
+      `<th class="num">route_wait</th><th class="num">stage_wait</th><th class="num">cpu</th><th class="num">htod MB</th><th class="num">batch_cached %</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.dur_ms, 1)} ms</td><td class="num">${fmt(r.chunk_tokens)}</td>` +
+        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td><td class="num">${fmt(r.stage_wait_ms, 1)} ms</td>` +
+        `<td class="num">${fmt(r.cpu_ms, 1)} ms</td><td class="num">${fmt(r.htod_mb, 1)}</td>` +
+        `<td class="num">${r.batch_cached_pct == null ? "–" : `${fmt(r.batch_cached_pct, 1)}%`}</td></tr>`).join("")
+        : `<tr><td colspan="8" class="muted">No prefill_chunk events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  } else if (ttraceSubTab === "decode") {
+    const rows = summary.slowest_decode;
+    const showStage = rows.some((r) => r.stage_wait_ms > 0) || summary.decode.stage_wait_ms > 0;
+    const showWide = rows.some((r) => r.wide_cap != null || r.wide_backoffs != null);
+    const cols = 10 + (showStage ? 1 : 0) + (showWide ? 1 : 0);
+    const slotCell = (r) => {
+      if (r.batch) {
+        return `${r.active_slots > 0 ? `${fmt(r.active_slots)} ` : ""}<span class="st-badge st-badge--queued">batch</span>`;
+      }
+      return r.active_slots > 0 ? fmt(r.active_slots) : "–";
+    };
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">tokens</th>` +
+      `<th class="num">slots</th><th class="num">route_wait</th>` +
+      (showStage ? `<th class="num">stage_wait</th>` : "") +
+      `<th class="num">cpu</th><th class="num">gpu / cpu experts</th><th class="num">swapped</th><th class="num">drafts</th>` +
+      (showWide ? `<th class="num">wide_cap / bk</th>` : "") +
+      `<th class="num">htod MB</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.dur_ms, 1)} ms${r.is_stall ? `<span class="st-badge st-badge--error ttrace-stall-badge">STALL</span>` : ""}</td>` +
+        `<td class="num">${fmt(r.tokens)}</td><td class="num">${slotCell(r)}</td>` +
+        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td>` +
+        (showStage ? `<td class="num">${fmt(r.stage_wait_ms, 1)} ms</td>` : "") +
+        `<td class="num">${fmt(r.cpu_ms, 1)} ms</td>` +
+        `<td class="num">${fmt(r.gpu_experts)} / ${fmt(r.cpu_experts)}</td><td class="num">${fmt(r.swapped_experts)}</td>` +
+        `<td class="num">${r.drafts_offered > 0 ? `${fmt(r.drafts_accepted)}/${fmt(r.drafts_offered)}` : "–"}</td>` +
+        (showWide ? `<td class="num">${r.wide_cap == null ? "–" : fmt(r.wide_cap)}${r.wide_backoffs != null ? ` / ${fmt(r.wide_backoffs)}` : ""}</td>` : "") +
+        `<td class="num">${fmt(r.htod_mb, 1)}</td></tr>`).join("")
+        : `<tr><td colspan="${cols}" class="muted">No decode_window events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  } else {
+    const rows = summary.recent_requests;
+    const showReqDrafts = rows.some((r) => r.drafts_offered > 0);
+    const reqCols = 8 + (showReqDrafts ? 1 : 0);
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">prompt_tokens</th><th class="num">reused %</th>` +
+      `<th class="num">prompt_ms</th><th class="num">generated</th><th class="num">decode_ms</th><th class="num">decode tok/s</th>` +
+      (showReqDrafts ? `<th class="num">drafts</th>` : "") +
+      `<th>Finish</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.prompt_tokens)}</td><td class="num">${fmt(r.reused_pct, 1)}%</td>` +
+        `<td class="num">${fmt(r.prompt_ms, 0)} ms</td><td class="num">${fmt(r.generated)}</td>` +
+        `<td class="num">${fmt(r.decode_ms, 0)} ms</td><td class="num">${r.decode_tps == null ? "–" : fmt(r.decode_tps, 1)}</td>` +
+        (showReqDrafts ? `<td class="num">${r.drafts_offered > 0 ? `${fmt(r.drafts_accepted)}/${fmt(r.drafts_offered)}` : "–"}</td>` : "") +
+        `<td>${esc(r.finish || "–")}${r.batch ? ` <span class="st-badge st-badge--queued">batch${r.slot != null ? ` #${fmt(r.slot)}` : ""}</span>` : ""}</td></tr>`).join("")
+        : `<tr><td colspan="${reqCols}" class="muted">No request_done events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  }
+}
+
+function renderTtrace() {
+  const modeEl = $("ttrace-mode"), metaEl = $("ttrace-meta"), noticeEl = $("ttrace-notice");
+  const kpisEl = $("ttrace-kpis"), barsEl = $("ttrace-bars"), tabsEl = $("ttrace-tabs"), wrapEl = $("ttrace-table-wrap");
+  if (!noticeEl || !kpisEl || !barsEl || !tabsEl || !wrapEl) return;
+
+  if (ttraceErr) {
+    if (modeEl) modeEl.hidden = true;
+    if (metaEl) metaEl.textContent = ttraceErr.kind === "auth" ? "API key needed" : "Unavailable";
+    noticeEl.hidden = false;
+    noticeEl.dataset.tone = ttraceErr.kind === "auth" ? "warn" : "danger";
+    noticeEl.innerHTML = `<span>${esc(ttraceErr.message)}</span>` +
+      (ttraceErr.kind === "auth" ? `<button class="st-btn st-btn--secondary" id="ttrace-open-settings" type="button">Open Settings</button>` : "");
+    const btn = $("ttrace-open-settings");
+    if (btn) btn.onclick = () => { showTab("about"); $("api-key").focus(); };
+    kpisEl.hidden = barsEl.hidden = tabsEl.hidden = wrapEl.hidden = true;
+    return;
+  }
+  if (!lastTtrace) return;
+
+  const s = summarizeTtrace(lastTtrace);
+  if (modeEl) {
+    modeEl.hidden = false;
+    modeEl.className = `st-badge ttrace-mode ${s.binary_trace ? "st-badge--generating" : "st-badge--queued"}`;
+    modeEl.textContent = s.binary_trace ? "binary_trace: on" : (s.fallback_only ? "history fallback" : "binary_trace: off");
+  }
+  if (metaEl) {
+    const updated = lastTtrace.server_time_ms ? timeStr(lastTtrace.server_time_ms) : "";
+    metaEl.textContent = `${fmt(s.total_events)} events · ${fmt(s.total_requests)} requests${updated ? ` · updated ${updated}` : ""}`;
+  }
+
+  if (!s.has_live_ttrace) {
+    noticeEl.hidden = false;
+    noticeEl.dataset.tone = "warn";
+    noticeEl.innerHTML = `<span>Start with <code>--trace-events</code> or <code>STRATA_TRACE_EVENTS=1</code> to capture TTRACE events` +
+      `${s.fallback_only ? " (showing completed request history fallback below)." : "."}</span>`;
+    if (s.total_events === 0) {
+      kpisEl.hidden = barsEl.hidden = tabsEl.hidden = wrapEl.hidden = true;
+      return;
+    }
+    if (ttraceSubTab !== "requests" && s.prefill.count === 0 && s.decode.count === 0) ttraceSubTab = "requests";
+  } else {
+    noticeEl.hidden = true;
+  }
+
+  const stallTone = s.stall_count > 0 ? "danger" : "ok";
+  const maxWinTone = s.max_decode_win_ms != null && s.max_decode_win_ms >= TTRACE_STALL_MS ? "danger"
+    : (s.max_decode_win_ms != null && s.max_decode_win_ms >= 800 ? "warn" : "");
+  const kpiHtml = [
+    {lbl: "Total requests", val: fmt(s.total_requests), sub: `${fmt(s.prefill.count)} prefill · ${fmt(s.decode.count)} decode`, tone: ""},
+    {lbl: "Stalls \u2265 1.5s", val: fmt(s.stall_count), sub: s.stall_count > 0 ? "decode windows stalled" : "zero decode stalls", tone: stallTone},
+    {lbl: "Max decode window", val: s.max_decode_win_ms == null ? "–" : `${fmt(s.max_decode_win_ms, 0)} ms`, sub: s.decode.count ? `${fmt(s.decode.count)} windows` : "no decode windows", tone: maxWinTone},
+    {lbl: "Decode GPU hit", val: s.decode_gpu_hit_pct == null ? "–" : `${fmt(s.decode_gpu_hit_pct, 1)}%`, sub: s.decode_gpu_hit_pct == null ? "no expert counts" : `${kfmt(s.decode_gpu_experts)} / ${kfmt(s.decode_gpu_experts + s.decode_cpu_experts)}`, tone: ""},
+    {lbl: "Draft accept", val: s.draft_accept_pct == null ? "–" : `${fmt(s.draft_accept_pct, 1)}%`, sub: s.drafts_offered > 0 ? `${kfmt(s.drafts_accepted)} / ${kfmt(s.drafts_offered)}` : "no draft counts", tone: ""},
+    {lbl: "Avg warm prefill", val: s.avg_warm_prefill_tps == null ? "–" : `${fmt(s.avg_warm_prefill_tps, 1)} tok/s`, sub: s.warm_prefill_label, tone: ""},
+    {lbl: "Avg decode", val: s.avg_decode_tps == null ? "–" : `${fmt(s.avg_decode_tps, 1)} tok/s`, sub: s.binary_trace ? "binary TTRACE" : "history fallback", tone: ""},
+  ].map((k) => `<div class="ttrace-kpi"${k.tone ? ` data-tone="${k.tone}"` : ""}>` +
+    `<span class="ttrace-kpi__lbl">${esc(k.lbl)}</span><span class="ttrace-kpi__val">${esc(k.val)}</span>` +
+    `<span class="ttrace-kpi__sub">${esc(k.sub)}</span></div>`).join("");
+  kpisEl.innerHTML = kpiHtml;
+  kpisEl.hidden = false;
+
+  if (s.prefill.count > 0 || s.decode.count > 0) {
+    barsEl.innerHTML =
+      renderTtraceBar("Prefill time budget", s.prefill.total_ms, [
+        {label: "route_wait", ms: s.prefill.route_wait_ms, cls: "route"},
+        {label: "stage_wait", ms: s.prefill.stage_wait_ms, cls: "stage"},
+        {label: "cpu", ms: s.prefill.cpu_ms, cls: "cpu"},
+        {label: "other", ms: s.prefill.other_ms, cls: "other"},
+      ]) +
+      renderTtraceBar("Decode time budget", s.decode.total_ms, [
+        {label: "route_wait", ms: s.decode.route_wait_ms, cls: "route"},
+        {label: "stage_wait", ms: s.decode.stage_wait_ms, cls: "stage"},
+        {label: "cpu", ms: s.decode.cpu_ms, cls: "cpu"},
+        {label: "other", ms: s.decode.other_ms, cls: "other"},
+      ]);
+    barsEl.hidden = false;
+  } else {
+    barsEl.hidden = true;
+  }
+
+  for (const b of tabsEl.querySelectorAll(".ttrace-subtab")) {
+    const on = b.dataset.ttTab === ttraceSubTab;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  tabsEl.hidden = false;
+  wrapEl.hidden = false;
+  renderTtraceTable(s);
+}
+
+if ($("ttrace-toggle")) {
+  $("ttrace-toggle").addEventListener("click", () => {
+    const next = !ttraceOpen;
+    setTtraceOpen(next);
+    if (!next && location.hash === "#ttrace") {
+      history.replaceState(null, "", location.pathname);
+      for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === "monitor"));
+    }
+  });
+}
+if ($("ttrace-refresh")) $("ttrace-refresh").addEventListener("click", () => loadTtrace());
+if ($("ttrace-auto")) {
+  $("ttrace-auto").addEventListener("change", (e) => {
+    ttraceAuto = Boolean(e.target.checked);
+    if (ttraceAuto) scheduleTtrace(false); else stopTtraceTimer();
+  });
+}
+if ($("ttrace-tabs")) {
+  $("ttrace-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest(".ttrace-subtab");
+    if (!b || !b.dataset.ttTab) return;
+    ttraceSubTab = b.dataset.ttTab;
+    if (lastTtrace) renderTtrace();
+  });
+}
+if ($("api-key")) {
+  $("api-key").addEventListener("change", () => {
+    if (ttraceOpen && tab === "monitor") loadTtrace();
+  });
+}
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config, offered to the model on requests that ask for them ("strata_mcp": true);

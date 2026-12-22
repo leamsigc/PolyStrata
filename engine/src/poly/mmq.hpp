@@ -32,6 +32,10 @@ public:
     /// quantize() writes the rows for a matrix of ggml_type with w_cols columns as gemm_iq_i8_quantize does
     /// (strata/kernels/iq_kernels.hpp), so that a kernel of the caller's may write them in its place.
     static bool int8(int ggml_type, int64_t w_cols);
+    /// quantize() and mul() / mul_at() take the two-term NVFP4 path (nvfp4_x2.hpp) for this matrix on Blackwell sm_120.
+    static bool nvfp4(int ggml_type, int64_t w_cols);
+    /// True when STRATA_POLY_NVFP4_FAST=1 opt-in Blackwell NVFP4 prefill fast path is active.
+    static bool nvfp4_fast();
 
     /// The rows of a product with a matrix of ggml_type: row i of xq is row ids[i] of x, or row i when ids is null.
     /// x has ld floats a row, 16-byte aligned.  The rows are interleaved in xq, so a product takes the xq of one
@@ -60,6 +64,22 @@ public:
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                 int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
+#if defined(STRATA_GPU_SYCL)
+    /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
+    static bool swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() of such a matrix (ids as mul()'s, no `from`) whose products go straight through swiglu_clamp_i8_rows() with
+    /// no expert scales: its halves into xq_out as that kernel writes them for out_rows rows, the floats not written.
+    void mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                    const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* xq_out,
+                    int64_t out_rows, float limit, void* stream);
+    /// mul_half() takes a matrix of ggml_type [w_rows, w_cols] (STRATA_SYCL_MOE_HALF=1 only: a change of bits).
+    static bool half_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() (ids as mul()'s, no `from`) with each sum written as a half into dst_halves, ld_dst halves a row.
+    void mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* dst_halves,
+                  int64_t ld_dst, void* stream);
+#endif
+
     /// What a mul() with a matrix of ggml_type, [w_rows, w_cols], of up to `rows` rows takes on the card beside its
     /// arguments: floats for its products when they go to dst by ids or to rows not 16-byte aligned (ld_dst), and
     /// halves for the matrix on the BLAS path, which also takes the BLAS library.
@@ -71,6 +91,11 @@ public:
     /// given before the first mul(), so that a product allocates nothing.  Without them mul() allocates its own,
     /// outside what the caller counted.  `blas` stays the caller's to destroy; a product sets it to its stream.
     void give(float* y, size_t floats, void* dq, size_t halves, void* blas);
+    /// Explicit cuBLAS workspace attached after every cublasSetStream (STRATA_POLY_TRIM_STACK=1).
+    void set_blas_workspace(void* ws, size_t bytes) {
+        blas_ws_ = ws;
+        blas_ws_bytes_ = bytes;
+    }
 
     /// mul()'s bounds lie in `dev`, a copy of `host` (`bytes` long) that the caller has filled for the call before
     /// it calls mul(): a product that sizes its launches on the host reads them there (mmq_own.cu's BLAS path).
@@ -85,6 +110,8 @@ private:
     const void* mirror_dev_ = nullptr;
     const void* mirror_host_ = nullptr;
     size_t mirror_bytes_ = 0;
+    void* blas_ws_ = nullptr;
+    size_t blas_ws_bytes_ = 0;
 };
 
 }  // namespace strata::poly

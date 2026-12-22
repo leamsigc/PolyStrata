@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 500" width="1260" height="500" font-family="system-ui,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="1260" height="500" fill="#ffffff"/>
+<text x="30" y="30" font-size="18" font-weight="700" fill="#111827">Same change on an AMD RX 5700 XT 8 GB (HIP): decode and prompt-read speed</text>
+<text x="30" y="50" font-size="12" fill="#6b7280">RX 5700 XT 8 GB, Windows, ROCm, Qwen4 UD-IQ4_XS, the desktop serve config, 1,024 generated tokens, one run per point; the 6K staged prompt read is the median of 18 runs (the first runs of two batches read 233 to 411, see the docs).</text>
+<text x="70" y="82" font-size="15" font-weight="600" fill="#111827">Decode speed (tok/s, higher is better)</text>
+<line x1="70" y1="390.0" x2="370" y2="390.0" stroke="#e5e7eb"/>
+<text x="62" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
+<line x1="70" y1="332.0" x2="370" y2="332.0" stroke="#e5e7eb"/>
+<text x="62" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">12</text>
+<line x1="70" y1="274.0" x2="370" y2="274.0" stroke="#e5e7eb"/>
+<text x="62" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">24</text>
+<line x1="70" y1="216.0" x2="370" y2="216.0" stroke="#e5e7eb"/>
+<text x="62" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">36</text>
+<line x1="70" y1="158.0" x2="370" y2="158.0" stroke="#e5e7eb"/>
+<text x="62" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">48</text>
+<line x1="70" y1="100.0" x2="370" y2="100.0" stroke="#e5e7eb"/>
+<text x="62" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">60</text>
+<text x="70.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="159.6" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="217.1" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="370.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="220.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="24" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 24 245.0)">tokens per second</text>
+<polyline points="70.0,188.9 159.6,191.1 217.1,196.3 370.0,255.2" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="70.0" cy="188.9" r="3.5" fill="#6b7280"/>
+<circle cx="159.6" cy="191.1" r="3.5" fill="#6b7280"/>
+<circle cx="217.1" cy="196.3" r="3.5" fill="#6b7280"/>
+<circle cx="370.0" cy="255.2" r="3.5" fill="#6b7280"/>
+<polyline points="70.0,184.4 159.6,199.1 217.1,217.1 370.0,229.6" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="70.0" cy="184.4" r="3.5" fill="#7c3aed"/>
+<circle cx="159.6" cy="199.1" r="3.5" fill="#7c3aed"/>
+<circle cx="217.1" cy="217.1" r="3.5" fill="#7c3aed"/>
+<circle cx="370.0" cy="229.6" r="3.5" fill="#7c3aed"/>
+<polyline points="70.0,196.6 159.6,195.2 217.1,215.8 370.0,221.5" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="70.0" cy="196.6" r="3.5" fill="#ea580c"/>
+<circle cx="159.6" cy="195.2" r="3.5" fill="#ea580c"/>
+<circle cx="217.1" cy="215.8" r="3.5" fill="#ea580c"/>
+<circle cx="370.0" cy="221.5" r="3.5" fill="#ea580c"/>
+<polyline points="374.0,221.5 384.0,221.5" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="225.5" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  35</text>
+<polyline points="374.0,229.6 384.0,237.5" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="241.5" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  33</text>
+<polyline points="374.0,255.2 384.0,255.2" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="259.1" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  28</text>
+<text x="700" y="82" font-size="15" font-weight="600" fill="#111827">Prompt-read speed (tok/s, higher is better)</text>
+<line x1="700" y1="390.0" x2="1000" y2="390.0" stroke="#e5e7eb"/>
+<text x="692" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
+<line x1="700" y1="332.0" x2="1000" y2="332.0" stroke="#e5e7eb"/>
+<text x="692" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">140</text>
+<line x1="700" y1="274.0" x2="1000" y2="274.0" stroke="#e5e7eb"/>
+<text x="692" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">280</text>
+<line x1="700" y1="216.0" x2="1000" y2="216.0" stroke="#e5e7eb"/>
+<text x="692" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">420</text>
+<line x1="700" y1="158.0" x2="1000" y2="158.0" stroke="#e5e7eb"/>
+<text x="692" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">560</text>
+<line x1="700" y1="100.0" x2="1000" y2="100.0" stroke="#e5e7eb"/>
+<text x="692" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">700</text>
+<text x="700.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="789.6" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="847.1" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="1000.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="850.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="654" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 654 245.0)">tokens per second</text>
+<polyline points="700.0,169.0 789.6,164.6 847.1,164.1 1000.0,193.4" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="700.0" cy="169.0" r="3.5" fill="#6b7280"/>
+<circle cx="789.6" cy="164.6" r="3.5" fill="#6b7280"/>
+<circle cx="847.1" cy="164.1" r="3.5" fill="#6b7280"/>
+<circle cx="1000.0" cy="193.4" r="3.5" fill="#6b7280"/>
+<polyline points="700.0,170.4 789.6,167.0 847.1,165.5 1000.0,185.7" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="700.0" cy="170.4" r="3.5" fill="#7c3aed"/>
+<circle cx="789.6" cy="167.0" r="3.5" fill="#7c3aed"/>
+<circle cx="847.1" cy="165.5" r="3.5" fill="#7c3aed"/>
+<circle cx="1000.0" cy="185.7" r="3.5" fill="#7c3aed"/>
+<polyline points="700.0,178.3 789.6,194.7 847.1,223.0 1000.0,323.1" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="700.0" cy="178.3" r="3.5" fill="#ea580c"/>
+<circle cx="789.6" cy="194.7" r="3.5" fill="#ea580c"/>
+<circle cx="847.1" cy="223.0" r="3.5" fill="#ea580c"/>
+<circle cx="1000.0" cy="323.1" r="3.5" fill="#ea580c"/>
+<polyline points="1004.0,185.7 1014.0,185.7" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="189.7" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  493</text>
+<polyline points="1004.0,193.4 1014.0,201.7" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="205.7" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  475</text>
+<polyline points="1004.0,323.1 1014.0,323.1" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="327.1" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  162</text>
+<text x="30" y="462" font-size="12" fill="#374151">Solid lines give exactly the same output as the default. The dashed line (BasinKV) attends to a selected subset of the context, so its output can differ.</text>
+<text x="30" y="482" font-size="12" fill="#374151">"This PR" keeps the KV cache in RAM and only a small cache in VRAM, so the VRAM goes to experts; a prompt is read first with the whole cache in VRAM ("staged").</text>
+</svg>

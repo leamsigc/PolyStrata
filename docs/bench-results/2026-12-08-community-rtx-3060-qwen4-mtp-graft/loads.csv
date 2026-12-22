@@ -1,0 +1,7 @@
+arm,load_s,"gpu_after_load (MiB, util, C, W)",memavail_after_load_mib
+A1,45,11173 MiB  6 %  32  8.16 W,47884
+B1,36,11173 MiB  0 %  45  8.12 W,44881
+A2,44,11173 MiB  0 %  44  7.90 W,44085
+B2,36,11173 MiB  0 %  44  8.13 W,43857
+A3,48,11173 MiB  0 %  44  7.87 W,44501
+B3,36,11173 MiB  0 %  46  8.66 W,45092

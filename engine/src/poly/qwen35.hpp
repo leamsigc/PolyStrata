@@ -1,10 +1,10 @@
-// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), and the models
+// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 (dense "qwen35" and routed-expert "qwen35moe"), and the models
 // trained from them.
 //
 // One residual stream.  Three layers in four have a recurrent attention, the gated delta net; the fourth has
 // attention over the keys and values of every token so far, with a rotary embedding and a gate on its output.
-// Every layer's FFN is routed experts with a gated shared one.  One more block after the model's, with the plain
-// attention, guesses a token ahead.
+// Every layer's FFN is either a standard dense SwiGLU FFN ("qwen35") or routed experts with a gated shared one
+// ("qwen35moe").  One more block after the model's, with the plain attention, guesses a token ahead.
 #pragma once
 
 #include "basinkv.hpp"
@@ -17,10 +17,11 @@ class Qwen35 final : public Engine {
 public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
-    bool sees() const override { return !clover_; }
-    bool card_cache_bias() const override { return true; }
+    bool sees() const override { return !clover_ && has_mrope_; }
+    bool card_cache_bias() const override { return !dense_; }
 
 protected:
     void load_geometry() override;
@@ -41,6 +42,7 @@ protected:
 #endif
     int widest() const override;
     int streams() const override { return 1; }
+    bool supports_moe_agg() const override { return !dense_; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void prefetch_layer(int il, int n) override;
@@ -51,6 +53,7 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
@@ -58,6 +61,17 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
     void on_reset() override;
+    void on_eval_abort() override;
+    void on_copy_seq(int from, int to) override;
+    bool supports_cow_prefix() const override;
+    uint64_t capture_cow_prefix(int64_t len) override;
+    bool prepare_save_rows(int64_t end) override;
+    std::vector<int32_t> take_lost_blocks() override;
+    bool mount_cow_prefix(uint64_t id, int64_t len) override;
+    bool has_cow_prefix(uint64_t id) const override;
+    size_t cow_prefix_bytes(uint64_t id) const override;
+    void release_cow_prefix(uint64_t id) override;
+    void reserve_cold(const int* seqs, const int* tokens, int n) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -105,6 +119,7 @@ private:
         block_q4_0* h_v_q4     = nullptr;
         int next_attn = -1;   ///< for a layer: the next attention layer (kv-resident's prefetch target), or -1
         int basin_layer = -1; ///< index into basinkv_ for full-attention layers when --basinkv is enabled
+        Dev ffn_gate, ffn_up, ffn_down;   ///< dense SwiGLU FFN ("qwen35")
         Dev sh_gate_inp;   ///< the shared expert's gate
     };
 
@@ -131,16 +146,17 @@ private:
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
     bool basinkv_on() const { return opt_.basinkv; }
 
-    void gdn(Block& B, int n);
+    void gdn(Block& B, int n, const void* xq_in, bool xq_is_half);
     void gdn_block_pass(Block& B, int n);
-    void attn(Block& B, int il, int64_t pos, int n);
+    void dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
+    void attn(Block& B, int il, int64_t pos, int n, const void* xq_in, bool xq_is_half);
     void attn_block_pass(Block& B, int il, int64_t pos, int n);
-    void attn_rows(Block& B, int il, int n);
-    void attn_store(Block& B, int64_t pos, int n);
+    void attn_rows(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
+    void attn_store(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
     void store_ring(Block& B, int64_t pos, int n, const float* k, const float* v);
-    void attn_run(Block& B, int il, int64_t pos, int n, bool whole);
+    void attn_run(Block& B, int il, int64_t pos, int n, bool whole, const void* xq_in, bool xq_is_half);
     void attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out);
-    void attn_basinkv(Block& B, int il, int64_t pos, int n, bool whole);
+    void attn_basinkv(Block& B, int il, int64_t pos, int n, bool whole, const void* xq_in, bool xq_is_half);
     void attn_basinkv_exact(Block& B, int64_t pos, int n, bool whole, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
@@ -150,6 +166,8 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
+    bool dense_ = false;          ///< a dense Qwen3.5 file (architecture "qwen35", n_expert_ == 0): SwiGLU FFN
+    bool has_mrope_ = true;       ///< the file declares MRoPE sections (vision input enabled)
     bool clover_ = false;         ///< a Clover file (architecture clover_moe): text only, its ssm_a is A_log itself
     int mask_ = -1;               ///< Clover's mask token, which its block of guesses is filled with; -1: no block
     float coreset_ = 0.f;         ///< Clover: a block's tokens choose among the experts of this share of its weight
@@ -173,12 +191,14 @@ private:
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
           *score_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
+    float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
     float* q8w_ = nullptr;             ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
     size_t work_halves_ = 0;           ///< the halves of each of q8w_'s two halves (kQ8WorkRows rows at most)
     bool fattn_ = false;               ///< a prompt batch through fattn_q8() / fattn_f16() (STRATA_FATTN=0: never)
     bool fdec_ = false;                ///< a few tokens through fdec_q8() / fdec_f16() (STRATA_FDEC=0: never)
     int64_t fdec_from_ = 0;            ///< ...once the cache holds this many positions (STRATA_FDEC=1: from the first)
+    bool pending_ffn_add_ = false;     ///< layer_tail() deferred fo_ += into the next layer_head()'s add+norm+q8
     bool hip_value_split_logged_ = false;   ///< STRATA_HIP_VALUE_SPLIT has reported its availability
     // --kv-resident: two staging buffers (ping-pong) for the cold rows read from host RAM, with a stream of their own
     // for the copies in, and events: each buffer's copy is done, and the compute is through reading it
@@ -194,8 +214,13 @@ private:
     block_q4_0* q4_stage_k_ = nullptr;   ///< q4_0 rows written in one step, then dequantized into the ring
     block_q4_0* q4_stage_v_ = nullptr;
     int q4_stage_srows_ = 0;     ///< the rows those staging buffers hold
-    // --basinkv: sparse KV offload & lookahead prefetch pool + shared FP16 staging buffer for exact prefill
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // --basinkv: per-sequence sparse KV offload & lookahead prefetch pools + shared FP16 staging buffer for exact prefill
+    std::shared_ptr<BasinKvBlockStore> basin_store_;   ///< --basinkv-pool-mib: the shared cold-block pool, else null
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;

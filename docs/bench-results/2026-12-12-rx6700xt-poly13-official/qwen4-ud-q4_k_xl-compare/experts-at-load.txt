@@ -1,0 +1,28 @@
+load 1 (P12-pair1), engine started 2026-12-12 08:28:36Z:
+  strata-poly: loaded in 19.3 s; 3579 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3579 -> 3667 experts (7.06 GiB) for the VRAM free now, 155 MiB left
+load 2 (P13-pair1), engine started 2026-12-12 08:32:19Z:
+  strata-poly: loaded in 16.2 s; 3539 of 10496 routed experts in VRAM (6.8 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3539 -> 3658 experts (7.03 GiB) for the VRAM free now, 187 MiB left
+load 3 (P13-oldfile), engine started 2026-12-12 08:36:02Z:
+  strata-poly: loaded in 10.8 s; 3539 of 10496 routed experts in VRAM (6.8 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3539 -> 3651 experts (7.03 GiB) for the VRAM free now, 187 MiB left
+load 4 (P12-pair2), engine started 2026-12-12 08:40:09Z:
+  strata-poly: loaded in 7.0 s; 3579 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3579 -> 3667 experts (7.06 GiB) for the VRAM free now, 155 MiB left
+load 5 (P13-pair2), engine started 2026-12-12 08:43:23Z:
+  strata-poly: loaded in 13.5 s; 3539 of 10496 routed experts in VRAM (6.8 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3539 -> 3657 experts (7.03 GiB) for the VRAM free now, 187 MiB left
+load 6 (P12-pair3), engine started 2026-12-12 08:46:54Z:
+  strata-poly: loaded in 17.1 s; 3579 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3579 -> 3668 experts (7.06 GiB) for the VRAM free now, 155 MiB left
+load 7 (P13-pair3), engine started 2026-12-12 08:50:32Z:
+  strata-poly: loaded in 13.3 s; 3539 of 10496 routed experts in VRAM (6.8 GiB), 7 CPU threads
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 3539 -> 3657 experts (7.03 GiB) for the VRAM free now, 187 MiB left

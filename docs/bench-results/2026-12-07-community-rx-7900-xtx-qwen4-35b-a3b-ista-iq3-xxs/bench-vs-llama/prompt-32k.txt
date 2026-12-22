@@ -1,0 +1,1167 @@
+<h1 align="center">PolyStrata</h1>
+
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
+
+<p align="center"><b>Run large AI models on your own PC</b><br>
+Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
+
+<p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
+
+<p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens per second while writing an answer: Qwen3.6-35B-A3B writes 106 on a laptop with an 8 GB card and 374 on an RTX 4090 D"></p>
+
+<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code in a terminal beside PolyStrata's API Monitor"><br>
+<sub>Claude Code on Qwen3.6-35B-A3B UD-Q3_K_M, on the laptop with the 8 GB card, in real time: it adds a <code>--json</code> option to a small program, writes a test for it and runs the tests. The server had read Claude Code's system prompt when it started (<code>"warm_start": true</code>).</sub></p>
+
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="Linger on PolyStrata writing a 3D village"><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a> on PolyStrata: Inkling 2 Mini UD-Q3_K_XL on the laptop with the 8 GB card, about 33 tokens/s, writes a low-poly village in one three.js file, and Linger opens it.</sub></p>
+
+PolyStrata runs large AI models on a normal PC, models that usually need a server. They chat, write code and work
+with your apps and coding agents. Nothing leaves your PC.
+
+It runs fourteen models, on two engines:
+
+- **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** on an NVIDIA or AMD graphics card with
+  12 GB or more, on Windows or Linux. It also reads pictures. Its engine is the Strata project's, unchanged.
+
+The other thirteen run on an engine written for PolyStrata, with one NVIDIA card or [two](docs/MULTI_GPU.md#the-strata-poly-models): on Linux, and all but GLM 5.3 Flash and
+DeepSeek V4 Flash on Windows too. They are experimental: they have run on one PC with a 32 GB card, nine of the smaller ones on a laptop
+with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
+
+- **[GLM 5.3 Flash](docs/models/glm.md)**, the largest: a file of 79 to 114 GB, most of which stays in RAM.
+- **[DeepSeek V4 Flash](docs/models/deepseek.md)**, a file of 91 GB, most of which stays in RAM too. Its memory of a
+  conversation is small: a 128K context takes 0.7 GB more VRAM than 32K.
+- **[LFM2.5-24B-A2B](docs/models/lfm25.md)** by Liquid AI, a file of 11 to 25 GB. Most of its layers have no attention, so a
+  long conversation takes little VRAM: a 128K context takes 2 GB more than 32K. Its license allows commercial use
+  only to companies with less than 10 million dollars of yearly revenue.
+- **[Flint 40B-A2.5B](docs/models/flint.md)** by Recursive, made for coding agents: a file of 18 to 42 GB. Most of its layers
+  look back only 513 tokens, so a long conversation takes little VRAM: a 128K context takes 2.6 GB more than 32K.
+- **[Qwen3.6-35B-A3B](docs/models/qwen36.md)**, a file of 13 to 23 GB. It also reads pictures.
+- **[Groot 19B-A3B 261023](docs/models/groot.md)**, experimental setup integration for three of Bartowski's quantizations,
+  Q4_K_M, Q6_K and Q8_0 (12.5 to 20.2 GB), with MTP and an optional image projector. Q4_K_M text has run on an
+  8 GB RTX 5060 and on an RTX 5090 under Linux; images, Q6_K and Q8_0 are still pending.
+- **[Inkling 2 Mini](docs/models/inkling.md)** by Thinking Machines, experimental: a file of 9 to 18 GB. It has run
+  on Linux with a 32 GB NVIDIA card and on Windows with an 8 GB laptop card. It reads pictures too, one request at a time.
+- **[Clover-35B-A3B-Preview](docs/models/clover.md)** by DiffuSpace, Qwen3.6-35B-A3B trained further to also write a
+  block of tokens at once: a file of 13 to 21 GB. It reads text only.
+- **[Ornith 1.5](docs/models/ornith.md)**, which has Qwen3.6-35B-A3B's architecture and other weights: a file of 14 to 24 GB. It
+  also reads pictures.
+- **[Gemma 4 26B-A4B](docs/models/gemma4.md)**, a file of 11 to 17 GB. It also reads pictures.
+- **[Tiel Coder 35B-A3B](docs/models/tiel.md)**, Ornith 1.5 quantized for coding agents by peculiar-ragdoll: a file of
+  14 to 23 GB. It also reads pictures.
+- **[MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.md)** by OpenBMB, which has Qwen3.6-35B-A3B's architecture and weights of its
+  own, made to read pictures: a file of 16 to 29 GB.
+- **[Kolibri 1](docs/models/kolibri.md)** by Aleph Alpha, which writes German as well as English: a file of 29 to 48 GB,
+  most of which stays in RAM beside a small card.
+- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)** by Tencent, 220B-A12B, on the Strata project's own engine (`strata-hy4`): a file of 130 to
+  181 GB, from 64 GB of RAM with an 8 GB card. It also reads pictures.
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)** by Qwen, 35B-A3B (40 layers + PLE n-gram table), on `strata-poly` (`--family qwen4`, Windows/Linux CUDA & HIP, and macOS Apple Silicon Metal):
+  24.5 to 62.3 GB across Unsloth's Dynamic GGUFs (16 to 48 GB RAM), with compact thinking, tool calling, vision, embedded MTP and DFlash2 (measured up to 305 tokens/s on RTX PRO 6000 Blackwell `UD-Q4_K_XL`, 314 tokens/s on RTX 4090 D `UD-IQ2_XS`, 72 tokens/s on RTX 5060 Laptop 8 GB, and 158 tokens/s on Apple M5 Ultra Metal; AMD HIP source-portable, hardware run pending).
+
+The server can change between installed models while it runs ([how](docs/BACKENDS.md#changing-the-model)).
+
+PolyStrata was created by [VecSzn](https://github.com/VecSzn).
+PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
+Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
+
+## How fast is it?
+
+A token is about ¾ of a word.
+
+- **Writes answers:** how fast the reply appears in a short chat. 60 tokens per second is faster than you can read.
+- **Reads your prompt:** how fast it takes in what you send (a document, code or a chat history).
+
+The table gives the size the installer takes for each model, in tokens per second. Every size's numbers, the comparison with llama.cpp and how they were measured are on each model's page.
+
+| Model | Laptop with an 8 GB card<br>writes / reads | RTX 4090 D<br>writes / reads | Every size |
+| --- | ---: | ---: | --- |
+| LFM2.5-24B-A2B | 86 / 4,035 | 365 / 16,669 | [LFM2.5](docs/models/lfm25.md) |
+| Flint 40B-A2.5B | 64 / 2,643 | 166 / 6,301 | [Flint](docs/models/flint.md) |
+| Qwen3.6-35B-A3B | 106 / 2,483 | 374 / 10,672 | [Qwen3.6](docs/models/qwen36.md) |
+| Clover-35B-A3B-Preview | 83 / 2,242 | 250 / 9,891 | [Clover](docs/models/clover.md) |
+| Ornith 1.5 | 87 / 2,362 | 273 / 10,038 | [Ornith](docs/models/ornith.md) |
+| Gemma 4 26B-A4B | 92 / 2,187 | 281 / 7,575 | [Gemma 4](docs/models/gemma4.md) |
+| Tiel Coder 35B-A3B | 89 / 2,517 | 311 / 10,774 | [Tiel Coder](docs/models/tiel.md) |
+| MiniCPM-V 4.7 35B-A3B | 79 / 2,263 | 263 / 10,121 | [MiniCPM-V](docs/models/minicpmv.md) |
+| Kolibri 1 | 66 / 851 | 157 / 3,276 | [Kolibri 1](docs/models/kolibri.md) |
+| GLM 5.3 Flash | does not run: needs a 32 GB card | does not run: needs 68 GB of RAM | [GLM](docs/models/glm.md) |
+| DeepSeek V4 Flash | does not run: needs a 32 GB card | does not run: needs 80 GB of RAM | [DeepSeek](docs/models/deepseek.md) |
+| Inkling 2 Mini | 53 / 892 | 221 / 3,106 | [Inkling 2 Mini](docs/models/inkling.md) |
+| Groot 19B-A3B 261023 | 97 / 2,785 | 330 / 10,919 | [Groot](docs/models/groot.md) |
+| Hy4-Flash | does not run: needs 64 GB of RAM | does not run: needs 64 GB of RAM | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) |
+
+Laptop: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB RAM. Workstation: RTX 4090 D (24 GB), Xeon Gold 6330, 62 GB RAM. Flint is UD-Q3_K_XL on the laptop, the size the installer takes with 32 GB of RAM, and UD-Q4_K_XL on the workstation. Kolibri 1 is Q2_K on both.
+
+Qwen3.8-Flash-Next and Hy4-Flash run on the Strata project's engines and were measured by that project. Qwen3.8-Flash-Next on a PC with an RTX 5070 (12 GB) and 64 GB of RAM: IQ2_XS writes at 79 and reads a 32K prompt at 2,090 ([every size](docs/models/qwen38.md)). Hy4-Flash on an RTX 5090: 90 to 111, and a 128K prompt read at 1,694 ([its release](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
+
+The thirteen models of PolyStrata's own engine were measured with its benchmark, which you can run on your PC:
+`python polystrata.py benchmark --model <name> --prompt-tokens 24000`
+([what it sends and prints](docs/BACKENDS.md#benchmark)).
+What others measured on their own cards, and how to compare with llama.cpp on yours:
+[community results](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds).
+On the laptop PolyStrata read prompts 2.7 to 3.5 times as fast as llama.cpp b11540 and wrote 1.5 to 1.8 times
+as fast, with Qwen3.6 and with Tiel Coder ([the two runs](docs/COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp)).
+
+## How much RAM it keeps
+
+Since 0.1.45-poly.7 the engine of the thirteen models keeps less of your RAM: it no longer holds the parts of the
+model file that are already on the graphics card. On the laptop, Qwen3.6-35B-A3B after a 32,000-token prompt held
+17.9 GiB with 0.1.45-poly.6 and holds 13.1 GiB now, and writes as fast. Under Linux it went from 17.8 to 12.6 GiB.
+
+To hold less, add `"--ram-experts-mib", "6144"` to the `"args"` list of `strata-<model>.json`
+([where](docs/INSTALL.md#where-things-are-stored)) and restart. The engine then holds that many MiB of RAM for the
+experts that stay outside VRAM, while it answers too, and says so when it starts. The others stay in the system's
+file cache, where your other programs can take that memory, and are read from it when a token needs them. Where the
+experts fit in the RAM that is free it is off by default, because it writes slower, and we are still working on
+that; where they do not, the engine turns it on by itself (below). On the laptop (RTX 4070 Laptop 8 GB, 32 GB of
+RAM, Windows 11), Qwen3.6-35B-A3B UD-Q3_K_M:
+
+| | default | `--ram-experts-mib 6144` |
+| --- | ---: | ---: |
+| RAM the engine holds after it loads | 11.7 GiB | **6.5 GiB** |
+| at most while it writes: short chat / after a 32K prompt | 14.3 / 14.0 GiB | **6.7 / 7.3 GiB** |
+| between requests | 12.8 GiB | **7.1 GiB** |
+| Writes, tokens/s: the first short chat | 71.6 | 69.4 (3% slower) |
+| after the 32K prompt | 65.4 | 63.7 (3% slower) |
+| a short chat after that | 84.2 | 72.9 (13% slower) |
+| a long answer (1,024 tokens of a short chat) | 90.6 | 78.3 (14% slower) |
+
+Other programs held part of the card's VRAM in this run, so both columns write slower than with the card free. In
+two other runs it wrote 6 to 8% slower after the 32K prompt and 8 to 10% slower in the chat after it. Under Linux
+(an RTX PRO 6000 held to about 8 GB) it held 7.0 to 7.7 GiB instead of 12.3 to 14.3 and wrote 7 to 14% slower. With
+the expert cache held still, as a release is checked, the answers are the same token for token.
+
+When the experts outside VRAM do not fit in the RAM that is free, the engine now holds the ones used most in a
+budget of that RAM less 4 GiB, and reads the others from the SSD when a token needs them; it says so when it starts.
+Before, it mapped them all and the system read them back a page fault at a time. A container's memory limit counts
+too. Measured under Linux on an RTX PRO 6000 held to about 8 GB, with the engine held to 12 GB and to 10 GB of RAM,
+what a 16 GB PC has left for it, and the model file out of the file cache at each start: Qwen3.6-35B-A3B
+UD-Q3_K_M, tokens/s in the first short chat, after a 24,000-token prompt and in a short chat after that.
+
+| RAM for the engine | every expert mapped (before) | the budget it takes now |
+| --- | ---: | ---: |
+| 12 GB | 51 / 75-78 / 94-98 | **57-60 / 77-85 / 131-139** |
+| 10 GB | 39 / 48 / 69 | **51 / 64 / 92** |
+
+With no limit the same machine writes 63 / 169 / 203. It was not measured on Windows, where the same code runs.
+`"--ram-experts-mib", "-1"` keeps every expert mapped as before.
+
+The other way round, `"--lock-experts"` keeps the experts outside VRAM in RAM, so the system cannot give their
+memory to other programs and have the engine read them from the SSD again later. On one NVIDIA card the engine
+copies them into pinned memory at the load, which the system does not page out and `ulimit -l` does not limit, and
+an expert that leaves VRAM later is copied in from the model file between requests. Where it makes no such copy (an
+AMD card, a Mac, layers split over cards, too little free RAM) it locks the model file's pages instead; under Linux
+that stops at `ulimit -l`, and the engine's start line gives the limit and how to raise it.
+
+The engine also needs 350 to 400 MiB less VRAM for reading prompts: the expert cache takes it (Qwen3.6 keeps 2,712
+experts in VRAM instead of 2,444), or `--vram-reserve-mib` leaves it to other programs.
+How it works and how it was measured: [docs/BACKENDS.md](docs/BACKENDS.md#less-of-the-pcs-ram-and-vram).
+
+## What you need
+
+| Model | Graphics card | RAM (the installer's size) | Disk | System |
+| --- | --- | --- | --- | --- |
+| [Qwen3.8-Flash-Next](docs/models/qwen38.md) | NVIDIA RTX 20 to 50 series, or AMD RX 6800 / 6900, RX 7700 XT / 7800 XT / 7900 XT / XTX, RX 9060 XT / 9070 / 9070 XT, Radeon AI PRO R9700; 12 GB or more | 32 GB or more; 64 GB runs every size | about 80 GB | Windows, Linux |
+| [GLM 5.3 Flash](docs/models/glm.md) | NVIDIA RTX 20 series or newer; only run on a 32 GB card | 96 GB beside a 32 GB card | 79 to 114 GB, on an SSD | Linux |
+| [DeepSeek V4 Flash](docs/models/deepseek.md) | same as above | 72 GB beside a 32 GB card | 91 GB, on an SSD | Linux |
+| [LFM2.5-24B-A2B](docs/models/lfm25.md) | NVIDIA RTX 20 series or newer, 8 GB or more | about 20 GB beside an 8 GB card | 11 to 25 GB | Windows, Linux, Mac (beta) |
+| [Flint 40B-A2.5B](docs/models/flint.md) | same as above | about 22 GB beside an 8 GB card | 18 to 42 GB | Windows, Linux |
+| [Qwen3.6-35B-A3B](docs/models/qwen36.md) | same as above; AMD as a beta | about 21 GB beside an 8 GB card | 13 to 23 GB | Windows, Linux, Mac (beta) |
+| [Clover-35B-A3B-Preview](docs/models/clover.md) | NVIDIA RTX 20 series or newer, 8 GB or more | about 20 GB beside an 8 GB card | 13 to 21 GB | Windows, Linux |
+| [Ornith 1.5](docs/models/ornith.md) | same as above; AMD as a beta | about 22 GB beside an 8 GB card | 14 to 24 GB | Windows, Linux |
+| [Gemma 4 26B-A4B](docs/models/gemma4.md) | same as above; AMD as a beta | about 18 GB beside an 8 GB card | 11 to 17 GB | Windows, Linux |
+| [Tiel Coder 35B-A3B](docs/models/tiel.md) | same as above; AMD as a beta | about 21 GB beside an 8 GB card | 14 to 23 GB | Windows, Linux |
+| [MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.md) | same as above; AMD as a beta | about 25 GB beside an 8 GB card | 16 to 29 GB | Windows, Linux |
+| [Kolibri 1](docs/models/kolibri.md) | NVIDIA RTX 20 series or newer, 8 GB or more | about 33 GB beside an 8 GB card | 29 to 48 GB | Windows, Linux |
+| [Groot 19B-A3B 261023](docs/models/groot.md) (experimental) | shared CUDA/HIP backends; Q4_K_M text run on an 8 GB RTX 5060 (measured peak 7.05 GiB VRAM, 21.8 GiB RAM) | about 17 GB beside an 8 GB card for Q4_K_M, setup's fit estimate | 12.5 to 20.2 GB; images add 0.9 GB | Windows, Linux; images, Q6_K and Q8_0 untested |
+| [Inkling 2 Mini](docs/models/inkling.md) (experimental) | NVIDIA, 8 GB or more; it has run on an RTX 4090 D and on an RTX 4070 Laptop (8 GB, UD-Q3_K_XL) | about 21 GB beside an 8 GB card for UD-Q4_K_XL, setup's estimate | 9 to 18 GB | Windows, Linux, Mac (beta) |
+| [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) (the Strata project's engine) | NVIDIA V100 to RTX 50, 8 GB or more; AMD RX 6000 to 9000 and Strix Halo; Intel Arc | 64 GB or more for SQ-64, 96 GB for SQ-96, 128 GB for SQ-128 | 130 to 181 GB, on an SSD | Windows, Linux, Mac |
+
+RAM is the installer's estimate; a larger card needs less. The installer sets up everything else: on Windows it downloads the engine ready-made, and compiles it on your PC only on a processor without AVX2, for PolyStrata's own models on an AMD card, or when your copy's engine is newer than the latest release, offering to install the tools. Two or three cards can share a model ([multi-GPU](docs/MULTI_GPU.md)). Older graphics cards, Intel Arc, Apple Silicon Macs (Qwen3.8-Flash-Next, and Qwen3.6, LFM2.5 and Inkling 2 Mini as a beta), Strix Halo and older processors without AVX2: [the full list](docs/INSTALL.md#what-you-need). Each model's card, RAM and sizes in detail are on its page.
+
+What Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder and MiniCPM-V each need and how it was checked: [docs/BACKENDS.md](docs/BACKENDS.md#install).
+
+## Install
+
+### Let your AI set it up
+
+Do you use an AI coding assistant (Claude Code, Cursor, Codex, GitHub Copilot, ...)? Paste this into it:
+
+```text
+Set up PolyStrata on this PC for me: https://github.com/simplexai-labs/PolyStrata - follow docs/AI_SETUP.md in that repository.
+```
+
+It checks your graphics card, RAM and disk and picks the model that fits. Then it installs and starts it and tells
+you how to connect your apps. AI tools can also install, start and stop PolyStrata through its
+[MCP server](docs/MCP_SERVER.md).
+
+### Or do it yourself
+
+[Download PolyStrata](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) and unzip it (or `git clone` it).
+**Windows:** double-click **`START-HERE.bat`**. **Linux:** run **`./setup.sh`** in the PolyStrata folder.
+
+**Mac (Apple Silicon, M1 to M5, macOS 15 or newer):** install Apple's Command Line Tools once
+(`xcode-select --install` in Terminal; Xcode itself is not needed). Then open Terminal in the PolyStrata folder and run
+**`./setup.sh`**. It builds the Mac engine on your Mac (about 7 minutes), asks the same questions, downloads the model
+and starts it. Next time, `./setup.sh` starts it right away. Which size fits your Mac and how fast it is:
+[docs/MAC.md](docs/MAC.md). By default it sets up Qwen3.8-Flash-Next. `./setup.sh --family qwen36` or `--family lfm25`
+sets up Qwen3.6 or LFM2.5 instead, on strata-poly's Metal engine, as a beta: on an M5 Ultra, Qwen3.6 UD-Q2_K_XL wrote
+134 tokens/s in a short chat and read a 3,768-token prompt at 2,978 tokens/s. `--family inkling` sets up Inkling 2
+Mini the same way: on the M5 Ultra, UD-Q3_K_XL wrote 105 tokens/s in a short chat, read a 32,768-token prompt at 2,442
+tokens/s and wrote 107 tokens/s after it; it reads pictures on the CPU. Setup also offers GLM, DeepSeek, Ornith, Gemma
+4, Tiel Coder and MiniCPM-V on a Mac, but they have not been run there with their real weights. Kolibri, Flint and
+Clover need an NVIDIA or AMD card.
+
+The installer finds your card and sets up the right engine for it. It asks you a few questions:
+
+- which model and which size,
+- how much context (how much text the model keeps in mind),
+- whether it should read pictures (GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Clover and Kolibri 1 read none).
+
+Press Enter each time for the recommended answer. Then it downloads the model (about 70 GB for Qwen3.8-Flash-Next,
+79 to 114 GB for GLM 5.3 Flash, 91 GB for DeepSeek V4 Flash, 29 to 48 GB for Kolibri 1, 11 to 42 GB for the other eight) and starts it. If the download stops, run it again:
+it continues where it left off. When the model is ready, its API is at `http://127.0.0.1:8080/v1`.
+If you want an app to chat with it, we recommend [Linger](https://github.com/simplexai-labs/linger). Any app that
+speaks the OpenAI or Anthropic API works too.
+
+All fourteen are in the installer's list of models. `./setup.sh --family glm`, `deepseek`, `lfm25`, `flint`, `qwen36`, `clover`, `ornith`,
+`gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot` or `inkling` goes straight to one ([what it asks and writes](docs/GLM.md#install)).
+
+> **While the model starts, your PC can be slow or stop responding for 1-3 minutes** (longest the first time).
+> PolyStrata loads 35-55 GB into your RAM and locks part of it for the graphics card. This is normal. Wait, and don't
+> close the window. The window shows what PolyStrata is doing.
+
+**Next time**, run `START-HERE.bat` (or `./setup.sh`) again. It starts right away and downloads nothing twice. Close
+its window to stop the model. `UPDATE.bat` (`./setup.sh --update`) updates PolyStrata without starting it.
+Coming from 0.1.45-poly.10 or older: setup's files moved into `terminal/` ([what to change](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
+Updating, several cards, where the files go and every option: [docs/INSTALL.md](docs/INSTALL.md).
+
+**Is it fast on your PC?** Run `tools/BENCH.bat` (`tools/bench.sh`): about 5-10 minutes, it measures chat, 4K/16K prompts and an agent-style session with your own settings and writes a report to share ([how](docs/COMMUNITY_BENCHMARKS.md#run-the-benchmark)).
+
+## Which model should I pick?
+
+The same model comes in several sizes, compressed more or less: smaller sizes are faster and need less RAM, larger ones are closer to the original. The installer takes one for your RAM and card when you press Enter; for another size add `--model <size>` when you install.
+
+| Model | The installer takes | With less RAM | By name |
+| --- | --- | --- | --- |
+| [Qwen3.8-Flash-Next](docs/models/qwen38.md) | 32 GB of RAM: Coder; 48 to 64 GB: IQ2_XS; 96 GB or more: IQ3_S |  | Q2_0, IQ3_XXS, Unsloth's 4- to 8-bit files |
+| [GLM 5.3 Flash](docs/models/glm.md) | 3.0BIT | UD-IQ2_XXS, then REAP50-Q3_K_M |  |
+| [DeepSeek V4 Flash](docs/models/deepseek.md) | UD-IQ2_XXS (the only size) |  |  |
+| [LFM2.5-24B-A2B](docs/models/lfm25.md) | UD-Q4_K_XL | UD-Q3_K_XL | QAD-Q4_0, UD-Q6_K_XL, Q8_0 |
+| [Flint 40B-A2.5B](docs/models/flint.md) | UD-Q4_K_XL from about 40 GB of RAM | UD-Q3_K_XL | UD-Q6_K_XL, Q8_0 |
+| [Qwen3.6-35B-A3B](docs/models/qwen36.md) | UD-Q3_K_M | UD-Q2_K_XL | UD-Q4_K_M |
+| [Clover-35B-A3B-Preview](docs/models/clover.md) | Q3_K_M | APEX-I-NANOPLUS | Q4_K_M |
+| [Ornith 1.5](docs/models/ornith.md) | APEX-I-COMPACT | APEX-I-MINI | APEX-I-QUALITY |
+| [Gemma 4 26B-A4B](docs/models/gemma4.md) | UD-Q3_K_M | UD-Q2_K_XL | UD-Q4_K_M, QAT-UD-Q4_K_XL |
+| [Tiel Coder 35B-A3B](docs/models/tiel.md) | UD-Q3_K_XL | UD-IQ3_XXS | UD-Q4_K_XL |
+| [MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.md) | Q4_K_M | mix_q3gud_im | Q6_K |
+| [Kolibri 1](docs/models/kolibri.md) | Q4_K_M from about 48 GB of RAM | Q2_K | Q3_K_M |
+| [Groot 19B-A3B 261023](docs/models/groot.md) | Q4_K_M | — | Q6_K, Q8_0 |
+| [Inkling 2 Mini](docs/models/inkling.md) | UD-Q4_K_XL | UD-Q3_K_XL | UD-Q2_K_XL |
+| [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) | SQ-64 from 64 GB of RAM, SQ-96 from 96 GB, SQ-128 from 128 GB |  |  |
+
+What each size is, its download, the RAM it needs beside other cards and how close it comes to the largest: each model's page, linked from the table under "How fast is it?".
+
+## Using it
+
+All fourteen models are used the same way, through the same API.
+
+<p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="docs/media/linger-desktop.jpg" width="900" alt="Linger on a Mac: a chat room where agents report their work, beside the Chrome windows they work in"></a><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a>: several agents share one computer and the browser you are already signed in to. A picture from the Linger project.</sub></p>
+
+- **As your personal agent:** we recommend [Linger](https://github.com/simplexai-labs/linger). Download it for Mac
+  (Apple silicon), Windows or Linux from [its latest release](https://github.com/simplexai-labs/linger/releases/latest).
+- **In a terminal:** `python polystrata.py --model <name>` in the PolyStrata folder chats with an installed model, and
+  `--list-models` lists them ([more](docs/INSTALL.md#the-terminal)).
+- **In the browser:** `http://127.0.0.1:8080` has a live **Monitor** of the model and your GPU/CPU/RAM,
+  **Requests**, which opens the [API request monitor](docs/DETAILS.md#api-request-monitor) in a tab of its own once it is
+  turned on, and **About** with the settings and addresses. With more than one model installed, the list at the top
+  switches between them.
+- **Your apps and coding agents:** add an "OpenAI-compatible" provider with the base URL
+  **`http://127.0.0.1:8080/v1`**. Any API key and any model name work.
+  - Apps that use Anthropic's API: `http://127.0.0.1:8080/v1/messages` (Claude Code:
+    `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, and `"anthropic_thinking": "on_request"` in `strata-<model>.json`
+    ([why](docs/FAQ.md#can-i-use-it-with-claude-code-codex-or-other-apps))).
+  - Codex CLI and other apps that use the OpenAI Responses API: `/v1/responses`
+    ([setup](docs/DETAILS.md#the-responses-api-and-codex-cli)).
+- **Thinking:** choose **off, low, medium or high** in your app's "reasoning effort" setting. Off is the
+  fastest. High is best for hard questions.
+- **From your phone or another PC:** `START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>`. Always set a key.
+
+Where they differ:
+
+| | Qwen3.8-Flash-Next | GLM 5.3 Flash | DeepSeek V4 Flash | LFM2.5-24B-A2B | Flint 40B-A2.5B | Kolibri 1 | Qwen3.6-35B-A3B, Clover-35B-A3B-Preview, Ornith 1.5, Gemma 4 26B-A4B, Tiel Coder 35B-A3B, MiniCPM-V 4.7 35B-A3B |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Pictures** | Say yes to "Images?" in setup. Then attach pictures in your app. With less than 24 GB of graphics memory the picture encoder runs on the processor, on NVIDIA and AMD alike. | Not yet. | It reads text only. | It reads text only. | It reads text only. | It reads text only. | Say yes to "Images?" in setup, then as with Qwen3.8-Flash-Next. On a card with less than 16 GB the picture encoder runs on the processor, and a picture takes a few seconds. Clover reads text only. |
+| **Several requests** | One at a time by default, the others wait. `"parallel": 2` answers several at once ([BATCHING.md](docs/BATCHING.md)); on a 12 GB card each answer gets slower. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. |
+| **Several conversations** | Several are kept in RAM by default, room permitting, so follow-up messages and agents that take turns start in seconds ([details](docs/DETAILS.md#conversation-cache)). | The last one is kept. Setup asks whether to keep several in RAM, so that an agent and its subagents take turns without their prompts being read again ([how](docs/GLM.md#several-conversations-at-once)). | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. |
+| **Long prompts** | The first message of a chat is read in full, about 1 minute per 30,000 tokens. | The first message is read in full, about 40 seconds per 30,000 tokens. | The first message is read in full, about 29 seconds per 30,000 tokens. | The first message is read in full: 30,000 tokens take 1.3 to 1.5 seconds on the workstation and 8 to 10 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take about 2.3 seconds on the workstation and 15 to 22 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take about 6 seconds on the workstation with Q2_K and about 40 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take 4 to 5 seconds on the workstation and 14 to 27 seconds on the 8 GB laptop. |
+
+More: [where things are stored](docs/INSTALL.md#where-things-are-stored), [the API](docs/DETAILS.md#using-it).
+
+### Optional: more speed on one card when the whole model fits in RAM
+
+Two opt-in settings (by RubenTorney, #1904 and #1905). They help when you run one graphics card and your RAM holds
+every expert (PolyStrata's arena mode, for example Q2_0 or IQ3_XXS on a 64 GB PC). Open your config,
+`strata-<model>.json` in the `terminal` folder of PolyStrata ([where](docs/INSTALL.md#where-things-are-stored)), and add:
+
+- **Faster decode:** `"--adapt-async", "1"` to the `"args"` list. The expert cache then updates on a helper thread
+  instead of pausing the answer. Measured on an RTX 5070 (Windows, Q2_0): +4-5% decode, +7-10% on code and long
+  documents. Answers can differ slightly from the default (they stay the same from run to run).
+- **Faster prompt reading on Windows:** `"STRATA_PIN_BY_NEED": "1"` in the `"env"` block. Windows can lock only about
+  half the RAM for the graphics card; this locks the experts the card actually needs first. Measured on the RTX 5070:
+  +4.4% prompt reading.
+
+```json
+"args": [ ..., "--adapt-async", "1" ],
+"env": { "STRATA_PIN_BY_NEED": "1" }
+```
+
+Restart PolyStrata (`START-HERE.bat` or `./setup.sh`) after the change. To undo, remove the two entries.
+
+## Something went wrong?
+
+- **My PC froze the first time PolyStrata started.** This is normal while it loads the model. Wait, and don't close the
+  window. Still frozen after 10 minutes? Restart the PC, close other programs and try again, or pick a smaller size.
+- **It stopped while downloading or installing.** Run `START-HERE.bat` (or `./setup.sh`) again. It continues where
+  it stopped.
+- **It's very slow and the disk light keeps blinking, or it says "the engine stopped unexpectedly".** Your PC does
+  not have enough free RAM. Close other programs (browsers use a lot), or pick a smaller size (Q2_0 or IQ2_XS).
+- **It says port 8080 is already in use.** PolyStrata is already running. Look for its window.
+
+More problems and their fixes: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Still stuck? Open an
+[issue](https://github.com/simplexai-labs/PolyStrata/issues) and attach `strata-<model>.log` from the `terminal` folder. Found a
+security problem? Report it privately: [SECURITY.md](SECURITY.md).
+
+## How does it work?
+
+Models like these usually run on servers with hundreds of gigabytes of graphics memory. Your graphics card has
+8-32 GB. PolyStrata makes the model fit by **sharing the work across your whole PC**. Think of a kitchen: the things
+you use all the time stay on the counter, and the rest waits in the pantry.
+
+Each model's diagram and how it works: [docs/HOW_IT_WORKS_MODELS.md](docs/HOW_IT_WORKS_MODELS.md).
+
+## Built on PolyStrata
+
+<p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="https://raw.githubusercontent.com/simplexai-labs/linger/main/assets/linger-story.webp" width="820" alt="Linger in 28 seconds: a laptop opens, sets up a local model and connects apps. Mail, chats and meetings become shared memory. One request assembles an agent team; an agent uses the browser and waits for approval before sending an email. A timely reminder leads to a calendar booking, then the laptop closes."></a><br>
+<sub>Linger in 28 seconds: it sets up a local model, connects your apps, turns mail and meetings into memory, and asks before it sends an email.</sub></p>
+
+**[Linger](https://github.com/simplexai-labs/linger)** is an open-source personal agent that runs fully on your PC,
+with its local models on PolyStrata. It finds what you need across your apps, remembers what matters and gets
+things done while you are away. [Docs](https://docs.heylinger.com/) · [GitHub](https://github.com/simplexai-labs/linger)
+
+Built something on PolyStrata? Open an [issue](https://github.com/simplexai-labs/PolyStrata/issues) and we will add it here.
+
+## Credits and license
+
+Qwen3.8-Flash-Next is by the [Qwen team](https://huggingface.co/Qwen/Qwen3.8-Flash-Next). It was compressed by
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF), UkisAI (Swift 1.5) and Unsloth.
+GLM 5.3 Flash runs from the files of
+[neuralll](https://huggingface.co/neuralll/GLM-5.3-Flash-GSQ-RCO-3.0bit-Q4Kattn-GGUF), Unsloth and patrickbdevaney.
+Qwen3.6-35B-A3B is by the Qwen team, Gemma 4 by Google and DeepSeek V4 Flash by DeepSeek, all three in
+[Unsloth](https://huggingface.co/unsloth)'s quantization. LFM2.5-24B-A2B is by
+[Liquid AI](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B), in Unsloth's quantization and in Liquid AI's own
+QAD-Q4_0. Flint 40B-A2.5B is by [Recursive](https://huggingface.co/RecursiveSI/flint), in Unsloth's quantization.
+Inkling 2 Mini is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), in Unsloth's
+quantization. Groot 19B-A3B 261023 is by GrootTeam, in [bartowski](https://huggingface.co/bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF)'s quantization.
+Kolibri 1 is by [Aleph Alpha](https://huggingface.co/Aleph-Alpha/Kolibri-1), in
+[Hob-forge](https://huggingface.co/Hob-forge/Kolibri-1-GGUF)'s GGUF conversion.
+Clover-35B-A3B-Preview is by [DiffuSpace](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), in
+[maternion](https://huggingface.co/maternion/Clover-35B-A3B-Preview-GGUF)'s quantization and IsValorum's APEX.
+Ornith 1.5 is by ornith-ai, in
+[mudler](https://huggingface.co/mudler/Ornith-1.5-35B-A3B-APEX-MTP-GGUF)'s APEX quantization. Tiel Coder 35B-A3B is Ornith 1.5 in
+[peculiar-ragdoll](https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP)'s quantization;
+[u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) found that it runs on PolyStrata.
+MiniCPM-V 4.7 35B-A3B is by [OpenBMB](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf), in their own
+quantization; [iMilnb](https://github.com/iMilnb) brought it to PolyStrata.
+PolyStrata is built on
+[Strata](https://github.com/Niko1221/Strata) by Niko1221 and its contributors, and uses parts of
+[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). All credits:
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits). PolyStrata is open source under the [MIT License](LICENSE). A few
+parts and every model have their own licenses ([which ones](docs/HOW_IT_WORKS.md#license)).
+# How does PolyStrata work?
+
+Models like Qwen3.8-Flash-Next normally run on servers with hundreds of gigabytes of graphics memory. Your graphics
+card has 12-24 GB. PolyStrata makes it fit by **sharing the work across your whole PC** - the same idea as a kitchen, where
+the things you use all the time stay on the counter and the rest waits in the pantry. Back to the
+[README](../README.md#how-does-it-work).
+
+## Who does what
+
+<p align="center"><img src="media/how-it-works.svg" width="860" alt="The model's 24,576 experts: the busiest on the graphics card, all of them in RAM, a lookup table on the SSD"></p>
+
+- **The model is a team of 24,576 small specialists ("experts"),** and each word it writes needs only 10 of them.
+  So it doesn't have to have all of them on the graphics card at once.
+- **Your graphics card** does the part of the work needed for every word, and keeps the few thousand experts that
+  are asked most often. It keeps learning which ones those are while you use it.
+- **Your RAM** holds every expert. When a word needs one the card doesn't have, **your processor** works on it -
+  at the same time as the graphics card, so neither waits for the other.
+- **Your SSD** holds a big lookup table; the model only reads a few small rows of it per word.
+
+The same in technical terms:
+
+- **GPU (VRAM):** attention and DeltaNet mixers, the gated-residual weights, routers, shared experts, output head, the
+  MTP draft layer, the KV cache (from 64K: only its most-read part, the rest streams from RAM), and an **expert
+  cache** that fills the rest of VRAM with the most-used experts (it adapts to the conversation while you chat).
+  More VRAM matters more than a faster GPU: every extra GB holds ~700 more experts, and every expert on the GPU is one
+  the CPU does not have to compute.
+- **RAM:** all 24,576 experts, pinned. The CPU computes the experts that are not on the GPU **in place**, at the same
+  time as the GPU works on the cached ones (AVX-512 / AVX2 kernels, ggml's for the i-quants). On a PC with little RAM
+  and a big card, the [low-RAM mode](MODELS.md#a-big-graphics-card-and-little-ram) keeps in RAM only what the GPU does
+  not hold.
+- **SSD:** the 28.8 GB n-gram table, read a few rows per token through the OS cache.
+
+This works the same on NVIDIA (CUDA) and AMD (HIP) cards: the same engine, compiled for each.
+
+## Guess, then check
+
+<p align="center"><img src="media/guess-and-check.svg" width="860" alt="A small helper guesses the next words; the big model checks them all at once and keeps the right ones"></p>
+
+- **Guess, then check.** A small, fast helper built into the model guesses the next few words, and the big model
+  checks all the guesses in one go. It keeps the ones it agrees with and writes the next word itself - so one step
+  often produces several words. The helper only guesses - the big model decides every word - so you get the same
+  quality answer, 1.6-1.8x sooner.
+- In technical terms: the model's own MTP layer drafts up to 3 tokens; one pass over all 48 layers checks them, 2.4-3.2
+  tokens per pass on average. When the reply repeats the context (code edits, quoted text), **prompt lookup** drafts
+  up to 5 tokens from the earlier copy, but only where its measured acceptance and cost say it pays: code edits 6-11%
+  faster, other text unchanged. The drafts are checked like the MTP's, so the output is the same.
+
+## Reading long texts
+
+**Long texts are read in big pieces** (up to 8,192 tokens - pieces of words - at a time), which is why a long
+document or code base is read at over 1,000 tokens per second. The experts of the next layer stream to the GPU over
+PCIe while the current layer's attention runs. After the first message, PolyStrata keeps the conversation and reads only
+what is new, so follow-ups start in seconds.
+
+## More
+
+The [details](DETAILS.md#how-it-works) explain every part and its numbers, and the
+[paper](paper/Strata-Paper.pdf) tells the whole story, with the measurements behind it.
+
+## Credits
+
+- PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221 and its contributors. The Qwen
+  engine, the installer, the server and the web app are that project's work. PolyStrata adds the engine for GLM 5.3
+  Flash ([GLM.md](GLM.md)), whose file is from
+  [neuralll](https://huggingface.co/neuralll/GLM-5.3-Flash-GSQ-RCO-3.0bit-Q4Kattn-GGUF).
+- Model: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team; compressed versions by
+  [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF);
+  [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF) by UkisAI; the experimental
+  [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) by Unsloth (its support follows
+  [eddoursul/Strata](https://github.com/eddoursul/Strata)). Their licenses apply to the model files.
+- Built with parts of [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT). Ideas from
+  [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and
+  [HyperQwen](https://github.com/syv-ai/HyperQwen). More in the [details](DETAILS.md#credits-and-licenses).
+- The AMD (HIP) backend: [AMD_HIP.md](AMD_HIP.md) names the contributors and the machines it was validated on.
+
+## License
+
+PolyStrata is open source under the [MIT License](../LICENSE). A few parts carry their own licenses: `engine/third_party/ggml`
+(MIT, llama.cpp / ggml), the web app's font (SIL Open Font License 1.1) and the experimental speed projection's
+vector in `terminal/data/experimental-speed-projection` (Qwen Community License 1.0, from the model's activations). The
+models are not part of this repository; each model's own license applies to its files.
+# PolyStrata engine and server reference
+
+This page is the technical reference for the engines and their server: measured speed, the HTTP API, the settings in
+`strata-<model>.json`, memory modes and the speed switches. It is for people who tune an installation or connect their own
+software. The engine sections are about the Qwen3.8-Flash-Next engine (`strata`) unless they say strata-poly, PolyStrata's
+own engine for the other models; those models and their measurements are in [BACKENDS.md](BACKENDS.md). Dated measurements
+are in [History / older measurements](#history--older-measurements) at the end.
+
+New here? Start with the [README](../README.md). Installing is in [INSTALL.md](INSTALL.md), the models are in
+[MODELS.md](MODELS.md), common problems are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+> **On this page:** [Quick start](#quick-start) · [Speed](#speed-measured) · [Which model?](#which-model) ·
+> [Windows](#windows) · [Linux](#linux) · [Memory modes](#memory-modes) · [Sharing the GPU](#sharing-the-gpu-with-other-programs-optional) ·
+> [API](#using-it) · [MCP tools](#tools-from-mcp-servers) · [MCP server](#manage-polystrata-from-your-ai-assistant-mcp-server) ·
+> [Images](#images-vision) · [Speed settings](#speed-settings) · [CPU workers](#cpu-workers-and-thread-placement) ·
+> [Per-card defaults](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) ·
+> [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Credits](#credits-and-licenses) ·
+> [History](#history--older-measurements)
+
+**Which flags go where.** Setup's own flags go on the `START-HERE.bat` or `./setup.sh` line (`--help` lists them). The
+engine and server flags below go in the `"args"` list of `strata-<model>.json` (setup writes it, in the `terminal` folder) or
+on the `terminal/serve/server.py` command line.
+
+## Quick start
+
+1. Install and start a model: [INSTALL.md](INSTALL.md).
+2. Check that the server answers. The default address is `http://127.0.0.1:8080`:
+
+   ```sh
+   curl http://127.0.0.1:8080/health
+   curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+     -d '{"model": "strata", "messages": [{"role": "user", "content": "Write a haiku about GPUs."}], "max_tokens": 512}'
+   ```
+
+3. Point your app at `http://127.0.0.1:8080/v1` with any API key ([connecting apps](#connecting-apps)).
+4. Change a setting by editing `strata-<model>.json` and restarting. Setup rewrites the file when you run it again and
+   keeps the keys it does not manage.
+
+---
+
+<a id="speed-measured"></a>
+## Speed (measured)
+
+**Measured on:** RTX 5070 12 GB, Ryzen 5 7600 (6 cores), 64 GB DDR5-5200, Windows, Qwen3.8-Flash-Next ISTA-DASLab packs,
+engine 0.1.26 with the settings setup writes (`--prefill auto`, 8-bit KV above 4K, KV streaming from 64K). One
+code-agent prompt per length, 256 generated tokens, MTP speculative decoding on. "262K" is the full context window (a
+259,943-token prompt). The IQ2_XS row used Swift 1.5's IQ2_XS, which runs at the original's speed.
+
+### Prompt processing (tokens/s)
+
+| Model | 1K | 4K | 32K | 64K | 128K | 262K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q2_0** | 536 | 1,299 | 2,171 | 2,126 | 2,107 | 1,304† |
+| **IQ2_XS** | 534 | 1,256 | 2,092 | 1,754 | 1,752 | 1,181*† |
+| **IQ3_XXS** | 482 | 1,007 | 1,745 | 1,609 | 1,602 | - |
+| **IQ3_S** | 427 | 913 | 1,624 | 1,640 | 1,443 | - |
+| **Coder** | 656 | 1,583 | 2,177 | 2,236 | 2,208 | 1,034** |
+
+† not measured again since 0.1.22. \* measured with images on (the image encoder's VRAM reserve leaves fewer experts
+cached). \*\* not measured again since 0.1.14.
+
+### Output (tokens/s)
+
+| Model | 1K | 4K | 32K | 64K | 128K | 262K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q2_0** | 87.3 | 93.0 | 81.8 | 76.2 | 73.7 | 60.3† |
+| **IQ2_XS** | 79.6 | 78.6 | 76.3 | 63.7 | 62.7 | 52.8† |
+| **IQ3_XXS** | 61.9 | 61.6 | 58.5 | 57.2 | 49.0 | - |
+| **IQ3_S** | 52.4 | 53.3 | 48.3 | 46.3 | 45.5 | - |
+| **Coder** | 58.9 | 55.1 | 54.9 | 53.2 | 43.0 | 42.8† |
+
+† not measured again since 0.1.14. Raw data: `docs/bench-results/2026-09-29-speed-0126`.
+
+- Output speed depends on the text. Speculative decoding runs faster when more drafted tokens are accepted, so a different
+  answer to the same prompt moves it by several percent.
+- Time to first token is prompt length divided by prompt speed. With Q2_0 that is about 4 s at 4K, 25 s at 32K, under
+  2 minutes at 128K and 4.5 minutes at 262K.
+- IQ3_XXS and IQ3_S at 262K are not measured. With 43 and 50 GB of experts, a 260K-token context brings a 64 GB PC to its
+  memory limit by setup's estimate, so setup recommends up to 128K there. A longer context that you choose is kept, with a note.
+- Other cards, other CPUs and newer engines differ. The 0.1.36 fused prompt kernels and later changes raised these
+  numbers on RTX 30 and newer cards: see [History](#history--older-measurements). For your own PC, run the benchmark in
+  [BENCHMARK_PROTOCOL.md](BENCHMARK_PROTOCOL.md).
+
+More VRAM matters more than a faster GPU. Every extra GB holds about 700 more experts, and every expert on the GPU is one
+the CPU does not have to compute. `terminal/tools/make_profile.py` builds an expert profile from your own prompts: run the engine
+once with `--dump-routing trace.bin`, then see the tool's help. The shipped profile ranks every expert pair, so a trace
+changes the order only with `--reorder` (your trace's pairs first, then the base's, then the rest).
+
+## Which model?
+
+[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The families are
+Qwen3.8-Flash-Next (with its Coder, Swift, Gyro, Unsloth and NVFP4 variants) and Qwen3.6-35B-A3B
+([QWEN36.md](QWEN36.md)). The ISTA-DASLab Qwen3.8-Flash-Next packs are:
+
+| Model | Download | RAM it uses | Speed | Quality |
+| --- | ---: | ---: | --- | --- |
+| **Q2_0** | 66 GB | ~34 GB experts + ~6 GB | fastest | good |
+| **IQ2_XS** | 68 GB | ~36 GB experts + ~6 GB | close to Q2_0 | a bit better |
+| **IQ3_XXS** | 76 GB | ~43 GB experts + ~6 GB | slower (more CPU work) | best of the three |
+
+IQ3_S is a fourth, larger pack: see [MODELS.md](MODELS.md#pick-by-memory). With 64 GB of RAM these three fit (close the browser
+for IQ3_XXS and keep its context at 128K or less). With 48 GB only Q2_0 and IQ2_XS may fit. With 32 GB use the Coder.
+
+### Or: the Coder (half the experts, for code)
+
+[ISTA-DASLab's expert-pruned release](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) keeps 256 of
+each layer's 512 experts (10 still active per token), chosen on code, agent and vision data. Shard 1 is 29.6 GB (23 GB of
+experts in RAM), so it runs on 32 GB of RAM. Images work. Install it with `START-HERE.bat --setup --family coder`
+(Linux: `./setup.sh --setup --family coder`). Details: [MODELS.md](MODELS.md#coder).
+
+### Or: Swift 1.5 (a fine-tune that thinks shorter)
+
+[Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF) is UkisAI's fine-tune. It has the same
+architecture and speed as the original, its own vision encoder, and thinks for fewer tokens. Its authors recommend IQ2_XS.
+The license is the Swift Open License 1.0. Install it with `START-HERE.bat --setup --family swift --model IQ2_XS`
+(Linux: `./setup.sh --setup ...`). Details: [MODELS.md](MODELS.md#swift-15).
+
+<a id="experimental-unsloths-ud-q4_k_xl"></a>
+
+### Unsloth's UD-Q4_K_XL
+
+A 4-bit quantization of the same model (111 GB, 72 GiB of experts). Install it with `--family unsloth --model UD-Q4_K_XL`
+(RAM budget: your RAM less 17 GB, 47 on 64 GB, the rest read from the SSD; the Strata project's app, with "Leave 20% for my work", keeps the earlier RAM less 24 GB, 40 on 64 GB: 16.6 GiB free
+of 64 against 9.3 GiB, decode 57.7 against 84.2 tok/s). What it does and the manual workflow are in
+[UNSLOTH_Q4.md](UNSLOTH_Q4.md).
+
+---
+
+## Windows
+
+On Windows setup is `START-HERE.bat` ([INSTALL.md](INSTALL.md#windows)); building the engine yourself is in
+[SOURCE_INSTALL.md](SOURCE_INSTALL.md#from-source-windows). Watch the setup plan and the startup log for what is actually
+chosen on your machine, and see [TROUBLESHOOTING.md](TROUBLESHOOTING.md) if a component is missing.
+
+```
+START-HERE.bat --setup                          install another model, or change context / images
+START-HERE.bat --model IQ2_XS --context 32768 --vision yes --yes     no questions
+START-HERE.bat --gguf-dir D:\models\IQ2_XS      use GGUF files you already have
+START-HERE.bat --custom-gguf D:\models          install one custom GGUF: a file, or a folder of its shards
+START-HERE.bat --data-dir E:\PolyStrata-data    keep the model files somewhere else
+START-HERE.bat --port 8081                      another port
+START-HERE.bat --gpu 1                          another GPU, numbered as nvidia-smi does (asked when several can be used)
+START-HERE.bat --calibrate                      tune the engine for this PC (about 15-30 minutes, longer on a slow card), then start
+```
+
+With more than one model installed, it asks which one to start; `terminal\run-<model>.bat` starts one directly. The
+model files (70-120 GB) go to a `PolyStrata-data` folder next to the PolyStrata folder, and setup remembers that place
+for every PolyStrata folder on the PC (`%APPDATA%\PolyStrata\settings.json`; `~/.config/polystrata/settings.json` on
+Linux). Every option: [INSTALL.md](INSTALL.md#options-without-questions).
+
+Terminal chat from a checkout: `terminal\.venv\Scripts\python terminal\tools\chat.py`, or `python polystrata.py --model
+<name>` ([INSTALL.md](INSTALL.md#the-terminal)).
+
+### Tuning for your PC (`--calibrate`)
+
+Some engine settings depend on the PC more than on the model:
+
+| Setting | What it controls |
+| --- | --- |
+| `--pcie-frac` | Share of the experts missing from VRAM that are copied to the GPU instead of computed by the CPU. A fast PCIe link and a slow CPU want more; a laptop's narrow link wants less. |
+| `--spec-min-p` | How sure the draft layer must be to add another guess to a check. |
+| `--pool-workers` | How many CPU threads compute experts. On CPUs with efficiency cores, fewer can be faster. |
+| `--adapt-every`, `--adapt-swaps`, `--adapt-decay` | How busily the VRAM expert cache follows the conversation. A CPU that reads missed experts slowly (DDR3 or DDR4 in few channels) gains from more swaps. |
+| `--prefill-pipe` | On two or more cards (layer split), the prompt chunks that keep the cards reading at once. See [MULTI_GPU.md](MULTI_GPU.md). |
+
+The defaults were measured on a Ryzen 5 7600 with an RTX 5070. From a source checkout, `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`)
+measures output speed with each setting on your PC and keeps one only when it is more than 3% faster. The result is
+remembered per PC and model, and updates keep it. Measuring the worker count restarts the model more than once, so the PC
+is busy and can stop responding for a minute or two at each restart.
+
+### Running it at startup (Task Scheduler)
+
+To have the model up at logon, start the server from Task Scheduler or a service. Windows throttles such contexts by
+default, and the expert load then crawls.
+
+**Measured on:** RTX 5070 Ti, Ryzen 7 9800X3D, NVMe, a ~40 GB expert load, same binary, arguments and cache state.
+
+| How the server starts | Expert load |
+| --- | ---: |
+| Double-click, terminal or SSH | 1.42-1.52 GiB/s (~35 s) |
+| Task Scheduler with its defaults | 0.05 GiB/s (821-841 s) |
+| Task Scheduler with the two settings below | 1.42 GiB/s (35 s) |
+
+In the task's properties set both of these (the defaults are the opposite):
+
+- **Priority level: Normal** (Options tab; the default is Below normal).
+- **Run with highest privileges** (General tab). Without it the task runs with a limited token, which also removes
+  `SeLockMemoryPrivilege`, the privilege Windows large pages need.
+
+Both were changed at once, so the effect of each alone is not measured. If the model still starts slowly, the engine prints a
+hint under its `loaded ... GiB at ...` line.
+
+**Large pages need a new logon.** Granting "Lock pages in memory" (`secpol.msc`, User Rights Assignment) to the account
+that runs the engine takes effect at the next logon. Log off and on after granting it. Until then the startup log says
+large pages were refused. `terminal\tools\windows\enable_large_pages.ps1` (run as Administrator) grants it to the current account.
+
+---
+
+## Linux
+
+```bash
+./setup.sh
+```
+
+Setup offers choices for the detected machine and can install missing Debian or Ubuntu dependencies with `sudo apt`.
+It starts the server on `http://127.0.0.1:8080` unless you configure another address or port. Later runs of `./setup.sh`
+or `terminal/run-<model>.sh` start the model directly. The options are the same as on Windows (`./setup.sh --setup`,
+`--model Q2_0 --yes`, `--gguf-dir /data/Q2_0`). Terminal chat: `terminal/.venv/bin/python terminal/tools/chat.py`. Building from git and trying a pull
+request: [SOURCE_INSTALL.md](SOURCE_INSTALL.md#build-from-git-on-linux-to-try-a-pull-request-or-change-the-code).
+
+- **Ready-made engine:** on an x86-64 PC with an NVIDIA card, setup downloads the release's Linux engine (strata-poly and
+  the picture reader, CUDA 13) with NVIDIA's CUDA libraries from pip, as on Windows. It needs glibc 2.34 and GCC 12's
+  libstdc++ or newer (Ubuntu 22.04, Debian 12 and later). When the release has none for your checkout's source or
+  card, or it does not start on your system, setup compiles the engine instead (`--build` always compiles).
+- **Updating:** `./setup.sh --update` (it runs `git pull` first), or `git pull` and then `./setup.sh`. When the engine's
+  source changed it takes the release's ready-made engine of that source, or compiles it when there is none. If the
+  compile fails, it says so and starts the engine you had.
+- **Other distributions** (Arch, Fedora and others): install the C++ compiler and the CUDA Toolkit 13 with your package
+  manager first (Arch: `sudo pacman -S base-devel cuda`). Setup finds `nvcc` on `PATH`, in `/usr/local/cuda*` and in
+  `/opt/cuda*`.
+- **WSL** works (Ubuntu 24.04 tested) with one limit. The NVIDIA driver pins only about 1 GB there, so KV streaming
+  (`--kv-resident`) is off, the KV cache stays in VRAM and experts are copied from unpinned RAM, which makes prompts
+  slower than on native Linux.
+
+---
+
+### Downloading the model files yourself
+
+Setup downloads the model files over 16 connections (`STRATA_DL_CONNECTIONS` 1 to 32), resumes a stopped download, and checks every file's SHA-256 against the
+pinned value. Measured from two computers (a home PC and a server in China), anonymous downloads from Hugging Face ran at 16 to 19 MB/s whatever the connection count (one
+stream 7 MB/s, 16 connections 17, 32 connections 19). Hugging Face's own `hf` command with its Xet backend gave 16 to 24 MB/s anonymously in the same test, so it is
+not faster by itself. Hugging Face limits anonymous requests per IP address and says a login (a token of your own account) raises the limits, so if the download is slow
+you can fetch the file with the `hf` command, optionally after `hf auth login`, and give the folder to setup:
+
+```bash
+uvx hf auth login            # optional: your own Hugging Face account; PolyStrata does not read or send this token
+uvx hf download agentionai/Qwen3.8-Flash-Next-Gyro-GGUF Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf \
+    --revision 1ada08422e404aca51ab9df665f089f34c419c6b --local-dir /data/gyro-s
+./setup.sh --gguf-dir /data/gyro-s       # Windows: START-HERE.bat --gguf-dir D:\gyro-s
+```
+
+Use the file names and the revision setup shows for your model (the revision above is the one this version pins for Gyro-S: another version of PolyStrata may pin another).
+Keep the file's original name. Setup finds the files in `--gguf-dir`, checks their SHA-256 and does not download them again; a file that does not match the published one is
+reported and, for files in your own folder, never deleted. Without `uvx`, `pip install -U huggingface_hub` gives the same `hf` command.
+
+### Installing a model from another program (`--output jsonl`)
+
+A program that installs a model for its user (`setup.py --yes --no-start --family F --model M --data-dir D`) can add `--output jsonl`. Setup then writes
+one JSON object per line to stdout and nothing else: its usual text, and the output of every program it runs, goes to stderr. The exit codes stay the same.
+Every object has `"schema_version": 1` and an `"event"`:
+
+| `event` | Other fields | Sent when |
+| --- | --- | --- |
+| `step` | `n`, `title` | a numbered step starts (`=== Step N: ... ===` in the text) |
+| `ok` | `message` | a check passed or a part is ready (an `[ok]` line) |
+| `warning` | `message` | setup goes on but says something (a `[!]` line) |
+| `progress` | `label`, `done_bytes`, `total_bytes` | during a download: at most once a second per file, and once at the end |
+| `error` | `message`, `hint` (or null), `exit_code`; `kind` for some stops | setup stops, just before it exits with `exit_code`. `kind` is `no_space` (with `path`, `free_bytes`, `needed_bytes`) when the disk is too full, `refused` when the install would need a download it may not make, `interrupted` after Ctrl+C |
+| `done` | `exit_code`, `run_config` | the last line of a run that ends by itself: `run_config` is the absolute path of the `strata-<model>.json` setup wrote (null if it wrote none) |
+
+New fields may be added to an event; a reader should ignore fields it does not know.
+
+## Memory modes
+
+### KV cache
+
+| Option | What it does |
+| --- | --- |
+| `--kv int8` (default) | 8-bit KV cache. |
+| `--kv q4_0` | Half the KV memory with a Hadamard rotation before 4-bit rounding. About 4% faster at 128K, measurably less precise on long documents (perplexity +8-12%; needle tests still pass). Setup asks above 8K context. |
+| `--kv k8v4` | Keys at 8 bits, values as rotated 4-bit: 23% less KV memory than 8-bit, so more experts fit in VRAM. More precise than `q4_0` on long documents. Prompts are 2-5% slower. |
+| `--kv-streaming on\|off\|auto` | Keeps the context's KV cache in RAM and only the part attention reads in VRAM (`--kv-resident 32768`), so more experts fit on the GPU. Costs about 13.7 KB of RAM per context token (1.7 GB at 128K). Setup turns it on from 64K when the RAM has room; `on` overrides the RAM test with a note. Never under WSL. |
+| `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
+
+`STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
+automatically); `0` forces `cudaHostAlloc` first.
+
+### Low-RAM modes (chosen by setup)
+
+Normally all of a model's experts are copied into RAM (23-50 GB, pinned) and the GPU holds a copy of the most-used ones.
+When the RAM cannot hold them beside the system (the experts plus about 10 GB), setup picks one of these:
+
+| Mode | Flag | What it does |
+| --- | --- | --- |
+| Mapped | `--mmap-experts` | Maps the experts from one file in the model's folder (the pack's `experts.bin`, +23-50 GB of disk), or from the GGUF files themselves for native packs that have no `experts.bin`. The OS file cache holds what the GPU does not and can give that memory back. With a small GPU most experts come from the SSD and it is much slower; setup says so. |
+| Resident | `--resident-experts` | When the experts the GPU does not hold fit the RAM, the engine copies exactly those into RAM at start. Nothing is read from the SSD while it answers. |
+| RAM budget | `--resident-budget-gib N` | The N GiB of experts the GPU does not hold that the profile ranks hottest are copied into RAM; the rest are read from the files. Implies `--mmap-experts` and leaves 4 GiB of headroom. On Windows the available commit limit also caps N, and a clamped budget is reported. This is what runs [Unsloth's UD-Q4_K_XL](UNSLOTH_Q4.md) on a 64 GB PC. |
+
+- In a source checkout, `START-HERE.bat --setup --low-ram on|off` overrides the choice, and `--low-ram resident|mmap` forces one variant.
+- The resident variant keeps 4 GB of the RAM it finds free (`STRATA_RESIDENT_HEADROOM_GIB`). When even the missing experts do
+  not fit, it says so and runs the mapped mode. The server log shows per request how many expert reads went to the file
+  (`resident RAM: ... blob reads from the file`, 0 in steady use).
+- The adaptive tier (`--adapt-every`) keeps following the conversation in the resident mode. `--adapt-async 1` (opt-in,
+  `--serve`) moves the swaps between decode windows on a helper thread. With `--batch` slots it works between their
+  windows too, but not with `--batch-groups` or `--peer-device`. It is not bit-exact from run to run.
+- `STRATA_RAM_ADAPT=<n>` (opt-in, `--serve`, one GPU, needs `--adapt-every`): the RAM copy also follows the conversation.
+  A layer swaps up to 4 pairs per window: the experts the windows keep routing to (decayed count 2 or more) take the
+  RAM places of unused experts of the same layer (count below 0.5), largest difference first. The incoming expert was
+  usually read for the window before; when its blob still sits in that read's stage buffer it is copied from there and
+  no file read is made. `n` caps only the pairs that need a file read (`=1` is enough in practice). The log counts how
+  many experts moved and how many came out of a stage buffer.
+- Several GPUs: setup recommends one GPU in the low-RAM mode and asks. `--gpus 0,1` shares the model across both cards
+  ([MULTI_GPU.md](MULTI_GPU.md#using-it)). `--yes` keeps one GPU.
+- With a page-locked copy the GPU also takes its share of the misses over PCIe (`--pcie-frac`). `--pcie-frac 0` (or
+  `STRATA_RESIDENT_PIN=0`) gives the mapped mode's exact tokens. `STRATA_RESIDENT_PIN=0` applies to `--resident-experts`,
+  `--resident-budget-gib N` and the RAM copy the engine makes on its own when the expert arena does not fit.
+- Linux, opt-in: `STRATA_ARENA_MMAP=1` maps a native pack's expert arena read-only from `experts.bin` instead of reading
+  it into locked RAM (for example 2x 16 GB GPUs with 32 GB of RAM). Run it with `--pcie-frac 0`.
+- Windows, opt-in: `STRATA_FILE_RELEASE=1` trims the file-backed pages of experts after their GPU uploads. It is a
+  working-set hint, not an unmap, and it does not reduce committed memory or SSD reads
+  ([measurements and limits](bench-results/2026-10-04-windows-mapped-release/README.md)).
+- Windows, opt-in: `STRATA_PIN_BY_NEED=1` (arena on one GPU) registers the profile's non-GPU-resident experts by rank up to
+  `STRATA_ARENA_PIN_GIB` (29 by default on Windows) instead of the first ~30 GiB.
+- Windows CUDA keeps 640 MiB then 160 MiB of page-lockable memory free while the arena pins (`STRATA_PIN_RESERVE_MIB=N`, `0`
+  turns it off, and it sets the reserve on any OS). If a required buffer is still refused, the error ends with
+  `[pinned-memory-exhausted]` and names the `STRATA_ARENA_PIN_GIB` to start with.
+- `STRATA_EXCHANGE_ROTATE=1` (opt-in): an adaptive swap hands buffer ownership over instead of copying the evicted blob into
+  the RAM copy. Same tokens, fewer host copies, about 1.4 GiB more page-locked RAM. See
+  [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md).
+
+### Linux file tier
+
+When experts are read from GGUF files in place, Linux runs three things by default. Off switches are in brackets.
+
+| Part | Variable | What it does |
+| --- | --- | --- |
+| Zero-copy | `STRATA_COLD_OVERLAP=4` (`0` = off) | An expert whose three tensors' pages are all in the page cache is computed straight from the mapping, with no staging copy. |
+| io prefetch | `STRATA_IO_PREFETCH=1` (`0` = off) | I/O threads read the layer's uncached experts and the router-predicted ones of the next layers with whole-blob `pread`s into the page cache. Tunables: `STRATA_LOOKAHEAD_K`, `STRATA_IO_PREFETCH_DEPTH` (2), `STRATA_IO_PF_THREADS` (8), `STRATA_IO_PF_STAGE=1`, `STRATA_IO_PF_AHEAD=0`. |
+| Decode gate | `STRATA_IO_PF_GATE=1` (`0` = off) | Every 16 decode windows the read-ahead is judged. It runs only while the page cache has room for the experts (off below 0.55, on above 0.65: `STRATA_IO_PF_GATE_LO` and `_HI`) and while it pays (`STRATA_IO_PF_GATE_USEFUL`). |
+
+A closure for low prefetch benefit retries after 256 decode windows while capacity stays at or above the low watermark. A capacity drop below that watermark cancels the retry; reopening then requires the high watermark to be exceeded.
+
+For an `experts.bin` pack, io prefetch and the gate switch on when the page cache has room for at least 55% of the experts
+(the tightest cgroup limit or `MemAvailable`, asked once at start). Below that the pack reads as before and the log says so;
+`STRATA_IO_PREFETCH=1` forces it. The container RAM check counts a cgroup's clean page cache as available. The startup log
+names what is on. When every expert is in the GPU caches (the decode reads nothing from the file tier) the defaults, the decode gate and the routing-aware prefetch are off, and they come back when a request starts with fewer experts held (a VRAM resize, an eviction); `STRATA_IO_PREFETCH=1` keeps io prefetch and the look-ahead, `STRATA_LOOKAHEAD=1` keeps the look-ahead, `STRATA_FILE_TIER_IDLE=0` turns this off. Windows and macOS are unchanged. On a Radeon 780M iGPU, prefetch together with the adaptive tier under
+memory pressure reset the GPU in most runs; with `--adapt-every 100000` there were none, and the cause is not found.
+
+The weights and the MTP draft files are asked for ahead of their reads at start (madvise and `posix_fadvise` WILLNEED, 128 KiB
+steps), which matters on a slow drive: `STRATA_READ_AHEAD=0` turns it off, `STRATA_FILL_AHEAD=N` sets how many fill pairs
+are requested ahead (default 256).
+
+**Sequential read-ahead on the mapped experts (Linux, opt-in).** `STRATA_EXPERTS_SEQ_READAHEAD=1` marks the mapped expert
+files (`experts.bin`, or the GGUF shards in place) `MADV_SEQUENTIAL` when they are mapped. When the experts outside the GPU
+are much larger than the file cache, the kernel can stop reading ahead on the mapping: each page fault then reads one 4 KiB
+page, and a prompt waits on hundreds of thousands of small reads. With the variable each fault reads the drive's read-ahead
+window. The answers are the same. Measured on one PC: RX 6900 XT 16 GB, Ryzen 9 9950X, 32 GB RAM, Gyro-M (a 29.9 GiB
+`experts.bin` on two NVMe SSDs in RAID0), Linux 7.2, `--adapt-swaps 0`, a cold page cache before each run, the same binary
+with and without the variable (2 runs without, 4 with):
+
+| | Without | With |
+| --- | ---: | ---: |
+| Five follow-up turns of 650 to 970 new tokens | 65.2 / 76.2 s | 23.5 to 28.4 s |
+| One follow-up turn | 5.7 to 28.6 s | 4.4 to 6.3 s |
+| Major page faults in one follow-up turn | 15,000 to 1,350,000 | 73,000 to 115,000 |
+| A 20K-token first prompt | 31.0 / 31.9 s | 23.9 to 32.4 s |
+| An 800-token answer at 24K context | 32.8 / 43.9 tok/s | 42.0 to 52.2 tok/s |
+
+Without the variable a turn took about 6 s while the kernel kept reading ahead (about 15,000 faults) and 15 to 29 s once it
+stopped (0.5 to 1.35 million); in two more runs without it the first prompt took 28.6 s with 60,000 faults and 120.5 s with
+7.6 million. With adaptive swaps on (the default) that PC stopped long sessions with and without the variable (#4566), so
+these runs had them off. Not measured: a PC whose file cache holds the experts, a slower drive (the decode's scattered
+misses also read a whole window there).
+
+The prompt chunk follows the host's memory (Linux, file tier, on by default). When the page cache is smaller than the file
+set, a planner picks the chunk and ring with the fewest predicted bytes read per prompt from the RAM copy, the page cache that
+is left, the drive class and the PCIe link. It prints `chunk 8192 -> 3840, ring 96 -> 96: ...` when it changes the pick and
+`chunk 8192 kept: ...` when it does not. It does nothing when the GPU holds every expert, when the file set fits the cache,
+and on Windows. `STRATA_PREFILL_HOST_PLAN=0` turns it off; `STRATA_SSD_GBPS` overrides the drive speed;
+`--prefill N` and `STRATA_PREFILL_RING` always win.
+
+### Reading the tiers
+
+With `--stats` the engine prints the tiers of the decode (`expert tiers`: blobs from the RAM copy, blobs and MB from the
+files, read time; `routing prefetch`: how many file reads had been warmed). The server log has the same per request, and
+`GET /metrics` lists `ram_blobs`, `file_blobs`, `file_mb`, `drafts_offered` and `drafts_accepted` per recent request, with
+`totals` since the start. `hit_rate` is the VRAM share of the experts looked up; experts the GPU reads over PCIe
+(`--pcie-frac`) are not in it, so a higher `--pcie-frac` raises it even when decoding gets slower. `pcie_share` is their
+share of all routed experts. The Monitor tab shows both. The request list in the Monitor tab also shows the prompt's own speed: what the cache already held is not read
+again, so it is the fresh tokens (`prompt_tokens` minus `reused`) over the prompt time (`prompt_ms`), and a request that read no
+new token shows no number.
+
+Profiling: start the server with `STRATA_DECODE_TIMING=1` (and `STRATA_VERIFY_PROFILE=1` for the GPU side). After each request
+the engine log has a `strata decode timing:` line and a `strata decode GPU stages (ms/window):` line. The GPU profile slows
+decoding a little: use it to compare, not to measure speed. `STRATA_LOOKAHEAD_STATS=1` scores the next-layer expert
+prediction every 100 windows and costs CPU. `terminal/tools/replay_cache_policy.py` replays a `--dump-routing` trace through the
+adaptive tier's swap policy offline.
+
+In the serial serve loop the timing line lists the wall-time parts in the order they run: `adapt wait + verify +
+commit/emit + draft + adapt join + other`. `other` is the decode time minus the named parts, not a step of its own.
+The times are host wall times, averaged over every decode window, and the bracketed parts of verify are already inside
+verify. The pipelined decode keeps the older line (`ms/window = verify ...`) and batch slots are not covered, so a script
+that reads this line must accept `ms/window = adapt wait` for a serial run.
+
+### Draft layer
+
+| Option | Effect |
+| --- | --- |
+| `--mtp` | Use the model's MTP draft layer (setup passes it). The server also runs without it: drafts then come from the suffix and prompt-lookup drafter only, every token is still verified, and the draft layer's ~0.7-1 GiB of VRAM goes to the expert cache. |
+| `--spec N`, `--spec-min-p P` | Draft depth and the confidence needed to add a guess. Setup's default is `--spec 4 --spec-min-p 0.5`. |
+| `--draft-vocab en\|cyrillic\|fr\|latin` (setup) | The draft layer can only propose tokens from a subset of the vocabulary. The default subset includes every Chinese, Japanese and Korean token. `en` keeps the English and code subset (~110 MiB less VRAM, English 1-2% faster, CJK gets almost no drafts). `cyrillic` and `fr` add those scripts; `latin` adds German, Spanish, French and Polish together. With no choice, PolyStrata picks `cyrillic` or `latin` by itself when the languages of this computer (display language, regional format, keyboards) are Cyrillic or Latin-script and none of them is Chinese, Japanese or Korean; the pick is made at every start and written nowhere, and a choice you make always wins. On an RTX PRO 5000 (IQ3_S), default file -> chosen file, tok/s: Russian 180.0 -> 227.6 (`cyrillic`); German 211.7 -> 233.6, Spanish 220.1 -> 244.5, French 221.9 -> 249.1, Polish 188.4 -> 203.2 (`latin`); English 265.2 with the default, 266.0 with `latin`, 266.6 with `cyrillic`; Chinese 238.4 -> 199.2 and Japanese 222.2 -> 194.4 with `latin`, which is why any Chinese, Japanese or Korean signal keeps the default. `terminal/tools/draft_vocab.py` builds and inspects subsets. |
+| `--lookup-chain-min M`, `--mtp-hnorm stream`, `--mtp-draft-vocab FILE` | Finer controls: the shortest context match `--lookup-chain` extends (default 3), one norm per stream, and a token subset of your own. |
+
+When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
+and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
+
+**Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
+same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
+differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S
+decode -1 to -3% on a Ryzen 7600). For byte-identical repeats also add `--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0` to
+the engine args. `--pcie-frac 0` costs decode speed, so keep it for A/B runs.
+
+---
+
+## Sharing the GPU with other programs (optional)
+
+By default the model stays loaded until you close PolyStrata. Three server options, all off by default and also keys in
+`strata-<model>.json`, give the VRAM back:
+
+| Option | Config key | What it does |
+| --- | --- | --- |
+| `--idle-unload 600` | `"idle_unload_s": 600` | Unload the model after 600 s without requests. The next request loads it again. |
+| `--min-free-vram-mib 11000` | `"min_free_vram_mib": 11000` | Load an unloaded model only when that much VRAM is free (it waits up to 15 s for memory being given back). Otherwise answer **503** "the GPU is in use by another program". With several GPUs it checks the first one. |
+| `--before-load "cmd"` | `"before_load": "cmd"` or `["cmd", "arg"]` | A command run before the model is loaded again, for example one that unloads another server's model. |
+| | `"before_load_timeout_s": 120` | How long that command may run. When it fails or times out, the free VRAM decides: with `min_free_vram_mib` set and not enough free, the request gets **503** with `Retry-After`; otherwise the model loads with a warning. `"before_load_strict": true` always refuses on a failure; `"before_load_ignore_failure": true` always loads. |
+
+`POST /unload` unloads now (`409` while a request is running; `?wait=1` waits for the running turn, up to 300 s, or
+`?wait=<seconds>`). `POST /load` loads ahead of a request. Both need `Content-Type: application/json`:
+
+```sh
+curl -X POST -H "Content-Type: application/json" localhost:8080/unload
+```
+
+`/health` says `"loaded"`, `/v1/models` lists the model as `unloaded` while it is, `/props` sets `is_sleeping` and the
+Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
+model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
+
+**Lazy start.** `terminal/serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
+API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
+`before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
+`application/json` and no foreign browser Origin, and return **409** while a request is active or queued). With
+`switch_on_request`, `/v1/load` with another installed model's name switches to it (after the running requests, up to
+120 s, else 409), and `/v1/unload` with it answers `"not loaded"`. `/api/health` aliases `/health`, and `/v1/status`
+exposes `loaded` and `auto_load`.
+
+**Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
+`"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
+(`"vram_segment_mib"`). `POST /v1/vram` with `{"reserve_mib": 8000}` shrinks it between requests until that much VRAM is free;
+`{"reserve_mib": null}` grows it back toward its full size, and `{"reserve_mib": 0}` takes all of it back. The experts of the
+segments given back are computed on the CPU, so answers keep coming, slower. Nothing resizes on its own. Not with a layer
+split, the helper caches, `--peer-device` or the resident low-RAM mode.
+
+**Keep what the expert cache learned across restarts** (opt-in). `"expert_profile_save": "expert-profile-learned.bin"` saves
+the experts in VRAM, then the counted routing, then the shipped order, on a clean exit and every 10 minutes between
+requests (`"expert_profile_save_every": 5` for another interval, `0` for exit only). The next start begins from it when it
+is a profile of the same model. A relative path is in the folder of the config (`terminal`). The file is a fingerprint of what you used the model
+for and stays on your PC. A profile learned from one kind of text speeds that kind up and can slow others, so keep one file
+per kind of work. Setup rewrites the config when run again, so add the key again then.
+
+### The expert cache size is a budget
+
+`--expert-cache N` (`"expert_cache": N`) is `N` times the largest expert blob. The engine compares it only with the free VRAM
+it reads before the slots are written. `--expert-cache auto` (the default) checks again once the slots are written and
+shrinks if they do not fit. Under Windows an over-sized fixed cache does not fail. The driver pages the excess to system
+memory, the start looks normal, and only the speed collapses (see the history table for one measurement).
+
+- The startup line `... MiB of VRAM free with everything loaded` is the tell. Below about 256 MiB it adds
+  `LOW: requests may stall; add --vram-reserve-mib N` with the value that would have left room.
+- Keep the cache on `auto`, or keep an explicit size and raise `--vram-reserve-mib`, which the engine deducts before it sizes
+  the cache.
+- That figure is read before the verify windows are captured, so it moves down by tens of MiB per captured window or `--batch`
+  layout. Each request re-reads the free VRAM; from 0.1.63 the first request says `N MiB of the card's memory are free at the start of this request` only when the figure is below 1 GiB on Windows (512 MiB elsewhere) and either lower than the start-up line's or under 512 MiB, with the `--vram-reserve-mib` that would leave room (0.1.62 and before said `WARNING: only N MiB of VRAM free ...` at the first request of every start). The fix is a larger
+  `--vram-reserve-mib`, a smaller `--max-context` or `--batch`, or the NVIDIA setting `CUDA - Sysmem Fallback Policy` set to
+  `Prefer No Sysmem Fallback` for the engine's executable.
+- Performance Monitor's `GPU Process Memory` counters did not separate fast from slow runs because they count deliberately
+  pinned memory. Use the free line in the log.
+- A stall named "request" can be the OS paging the engine's own memory while it parks the outgoing conversation (the stage
+  reads `request: parking the previous conversation`). The cure is memory: a smaller `--resident-budget-gib`, a smaller
+  `--conversation-cache-mib`, or the pagefile on an SSD.
+
+GLM 5.3 Flash, Qwen3.6-35B-A3B, Ornith 1.5 and Gemma 4 26B-A4B take the same request without a switch in the
+config. Their expert cache is emptied and filled again for the new reserve, with the experts used most so far, and
+on a card without virtual memory management gets no larger than it was at the start; `{"reserve_mib": null}` is
+the reserve the engine started with. Gemma 4
+on a laptop's 8 GB card: `{"reserve_mib": 2500}` left no expert in VRAM and 2.0 GiB of it free, and the answer
+after it came at 55 tokens/s where the one before came at 66; `{"reserve_mib": null}` put 592 of the 635 experts
+back, and the next answer came at 74. On its own that engine looks before each request: from the second on it
+keeps half its reserve free, giving up its least used experts when another program takes VRAM and taking the most
+used ones it lacks when VRAM comes free ([BACKENDS.md](BACKENDS.md)). GLM 5.3 Flash was not tried.
+
+---
+
+## Using it
+
+The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the run script).
+
+| API | Endpoint |
+| --- | --- |
+| OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
+| Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
+| OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
+| Model list and health (every installed model with `switch_on_request`, [below](#using-it)) | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
+| Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
+| What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
+| Save or restore the conversation to a file | `POST /slots/0?action=save\|restore` ([session files](#session-files-disk)) |
+| Everything the Monitor tab shows | `GET /metrics` (JSON) |
+| The same for Prometheus with vLLM's metric names | `GET /metrics` with `Accept: text/plain` or `?format=prometheus` |
+| Request totals in llama-server's metric names | `GET /metrics/prometheus` |
+| The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
+| API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+r = client.chat.completions.create(model="strata", messages=[{"role": "user", "content": "Hello!"}])
+print(r.choices[0].message.content)
+```
+
+- **Prometheus.** With `Accept: text/plain` the metrics use vLLM's names (`vllm:num_requests_running`, `vllm:kv_cache_usage_perc`,
+  token and request counters, `vllm:prefix_cache_queries_total` and `_hits_total`, `vllm:spec_decode_num_draft_tokens_total`
+  and `_accepted_tokens_total`, and the time-to-first-token, inter-token and end-to-end histograms), so dashboards written
+  for vLLM read this server. PolyStrata's own facts come under `strata:` and are named after their JSON key (for example
+  `strata:live_tok_s`, `strata:last_hit_rate`, `strata:gpu_util`, `strata:ram_used_bytes`). A value the server does not have
+  has no sample. With an API key, the scraper sends it as a bearer token. Ready-made files are in `docs/monitoring/`:
+  `prometheus.yml`, `servicemonitor.yaml` and `grafana-strata.json`.
+- **Metadata.** `/models` and `/v1/models` list only the loaded model, with its context limit and input modalities (with
+  `switch_on_request`, every installed model that can run, the loaded one first: [below](#connecting-apps)). `/props` exposes
+  the chat template, context limit, configured generation defaults, model path and engine version. `n_predict: -1` means no
+  fixed output cap. `/slots` uses llama.cpp's names (`n_ctx`, `n_prompt_tokens`). `total_slots` is the number of `--batch` slots
+  (1 without). These endpoints require the API key when one is configured and never load, unload or restart models.
+- **`chat_template_caps`** (llama.cpp's field names) is checked by rendering small requests when the template loads. A rejected
+  feature is `false`. `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_system_role` and
+  `supports_preserve_reasoning` are hints for clients, not a promise that the model follows a request. Zed's llama.cpp provider
+  reads this object to offer tools.
+
+### Thinking levels: none, low, medium, high
+
+The model thinks before it answers (streamed as `reasoning_content`; Anthropic: `thinking` blocks). Choose how much per request
+in `chat.py` (`/think low`) or over the API:
+
+| API | How |
+| --- | --- |
+| OpenAI | `"reasoning_effort": "none" \| "low" \| "medium" \| "high"` (also `"reasoning": {"effort": ...}` or `"chat_template_kwargs": {"enable_thinking": false}`) |
+| Anthropic | `"output_config": {"effort": "low" \| "medium" \| "high"}`, `"thinking": {"type": "disabled"}`, or `"thinking": {"type": "enabled", "budget_tokens": N}` (under 2K = low, under 8K = medium, more = high; also the hard budget) |
+
+Without a setting the model uses its own default, **high**. `none` answers at once. The levels are instructions the model was
+trained with, not a hard token limit.
+
+<a id="config-keys"></a>
+
+### Config keys (`strata-<model>.json`, outside `"args"`)
+
+All are optional. Setup rewrites the config when run again and keeps keys it does not manage. The About tab's Model settings
+card edits some of them (the sampling defaults, `reasoning_budget_tokens`, `fit_max_tokens`, `drop_oldest`,
+`truncate_middle`, `preserve_thinking`, `anthropic_thinking`, `effort_position`, `aliases`, `idle_unload_s`, `mtp`,
+`lazy_load`, `engine_silence_s`, `api_monitor`, `switch_on_request`, `open_browser` and `--vram-reserve-mib`). An empty
+field removes the key, the earlier file is kept as `strata-<model>.json.bak`, and the change applies at the next start, or
+at the next switch to that model. Only PolyStrata's own page can save (JSON, with the API key when one is set). Network,
+key, MCP and program keys are not editable there.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the shared settings (`POST /settings`) win. |
+| `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+| `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
+| `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
+| `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
+| `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
+| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
+| `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
+| `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
+| `tool_markup_retry` | on | A reply to a request with tools that ends in tool-call markup the server does not run (a tool name the request did not declare, a call cut off before its end, a block that reads as no call) is written again once, inside the same request: the markup is held back, the model reads a short note naming the declared tools (and the closest one to the name it wrote), and its new reply takes the markup's place. Nothing is run under a guessed name. `/metrics` counts the retries (`strata:tool_markup_retries_total`). A reply that still ends in such markup carries `strata_unread_tool_markup` (`reason`: `cut_off` or `unreadable`, `chars`). `false`, or `STRATA_TOOL_MARKUP_RETRY=0` in the environment, sends the markup as text, as before. |
+| `env_to_user` | off | Moves opencode's `<env>` block (working directory, date) to the first user message so the system turn is the same for every session and the disk prefix cache restores it. |
+| `return_progress` | off | Per request `"return_progress": true` adds llama.cpp's `prompt_progress` (`total`, `cache`, `processed`, `time_ms`) to the stream, one update per `--prefill` chunk. A prompt shorter than one chunk sends nothing. |
+| `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
+| `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
+| `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
+| `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead, as 0.1.45-poly.10 and earlier did by default. A prompt that leaves less than 1,024 tokens (a quarter of a context under about 4K) is always refused. |
+| `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
+| `parallel` | `1` | Up to N requests decoded together in batch slots ([BATCHING.md](BATCHING.md)). |
+| `api_monitor` | off | Records requests for `/api-monitor`. |
+| `lazy_load` | off | Start without loading the model. |
+| `slot_save_path` | none | Enables session files. |
+| `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
+| `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
+| `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
+
+### Streaming and tool calls
+
+- With `"stream": true` everything arrives as it is made: thinking, answer and tool calls (the tool's name first, then its
+  arguments piece by piece). While the model reads a long prompt the stream sends keep-alives. The server window prints progress
+  every 15 s and `GET /status` says what it is doing. Closing the connection or pressing stop in your app stops the model.
+- A tool call counts only when it names a tool the request declared. A namespaced tool (`mcp__filesystem.write_file`) is
+  that call when the model writes `mcp__filesystem__write_file`, `mcp__filesystem=write_file`, `mcp__filesystem_write_file`,
+  or the bare member (`write_file`) and exactly one declared tool has that member. A name with `__` in it (`mcp__playwright__browser_navigate`)
+  is also that call when the model writes every `__` as `_` (`mcp_playwright_browser_navigate`), unless two declared tools collapse to the same
+  spelling. Any other call, or any call in a request that declared no tools, comes back as the text it was written as. Names are never
+  guessed: `bash` is not `shell`, and a reordered name (`server1_label_values` for `label_values_mcp_server1`) is not the declared one.
+  A call whose envelope drifted by a token (`<=NAME>`,
+  `<function:NAME>` or `<NAME>` instead of `<function=NAME>`) is read as the call when NAME is a declared tool.
+- **What the parser repairs, and what it leaves.** A string argument that quotes a whole tool call, or repeats its own
+  `</parameter><parameter=NAME>`, stays exact (#4078). A call whose `</function>` was left out is read as the call (#4427), in the
+  answer and inside the thinking. An argument the tool declares as an array or an object, or declares nothing for, is read as
+  written when it has a slip in it: a trailing or doubled comma, single quotes or `True`/`False`/`None`, a bare string between two
+  members of an object (`"status": "pending", "in_progress", "pending": false`), brackets left open at the end. The server window
+  says `N tool call argument(s) repaired` and `/metrics/prometheus` counts them in `strata:tool_args_repaired_total`. Text that
+  is not an array or an object, a string cut short and a string-typed parameter are never touched. After the thinking has ended at
+  a closing think tag, a second one at the start of a line in the answer is dropped (the model quoted the tag while thinking, #4077):
+  the call that follows is kept. The reasoning between the two went out as the answer already, because a stream cannot take text
+  back.
+- **A call that came back as text because its name was not declared (#3796).** The text stays exactly as the model wrote it and
+  `finish_reason` stays `stop` (or `end_turn` on `/v1/messages`). Next to it the reply carries a list, only when there is something in it:
+  `"strata_rejected_tool_calls": [{"name": "bash", "reason": "undeclared"}]` (at the top level of a Chat Completions reply, in
+  its last streamed chunk, and in the `message_delta` event and the message of `/v1/messages`; up to five names). A client that
+  wants to recover can answer the model with the tool names it does have and ask again; PolyStrata never runs or forwards a call for a
+  tool the request did not declare. The server window prints the same names (`N <tool_call> block(s) ... went back as text`), and
+  `/metrics/prometheus` counts the blocks in `strata:tool_calls_unread_total`. A block that is malformed (not an undeclared name) is counted
+  there and in the window, but has no name to list.
+- **Anthropic's tool search on `/v1/messages` (#4663).** A tool with `"defer_loading": true` is declared but not listed in the
+  prompt; a `tool_reference` block in a `tool_result` (a tool search's result) puts that tool's definition into the prompt where it
+  stands, in the form the tool list uses, so loading a tool leaves the prompt's start, and the prompt cache, unchanged. Any other
+  reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
+  it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
+  there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
+  must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
+  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
+  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  without it the answer is only checked to be one JSON object. Malformed output returns **502** with
+  `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
+  Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
+  not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
+  only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
+  Valid output is never touched. `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` are valid JSON, so they stay: a `\beta` beside a `\alpha`
+  comes back with a backspace. Off by default.
+- `logit_bias` and token/bias pair lists work on CUDA, HIP and Metal engines, also with continuous batching (`--batch` / `--parallel`: each slot keeps its own bias) ([LOGIT_BIAS.md](LOGIT_BIAS.md)).
+- Stop strings (`stop`, `stop_sequences`), `temperature`, `top_p`, `top_k`, `min_p` and `seed` are honored per request.
+  `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
+  `penalty_last_n`; llama.cpp's `repeat_penalty` and `repeat_last_n` work too) apply to every token the speculative check
+  verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
+  `penalty_last_n` (64 when a penalty is set and the request gives none) is a window over the tokens of the current answer: the
+  prompt, including earlier assistant turns in it, is not counted, so the numbers or a quoted earlier answer in a new task are not
+  penalised. `STRATA_PENALTY_PROMPT=1` counts the last `penalty_last_n` tokens of prompt and answer together, the old window.
+  This holds for the Qwen3.8 and Qwen3.6-35B-A3B engines on CUDA, HIP, Metal and SYCL.
+- Sampling defaults, in order of precedence: the request, the shared settings (`POST /settings`), the config's `sampling` block,
+  then the model card. Without a block, thinking requests get temperature 1.0, top_p 0.95, top_k 20, and non-thinking
+  requests get 0.7, 0.8, 20 with presence_penalty 1.5 (Qwen3.6-35B-A3B uses presence_penalty 1.5 in both). Greedy is only for
+  whoever asks: `temperature: 0` in the request or `"sampling": {"temperature": 0}` in the config. A greedy request is sent
+  without the model card's penalties: a penalty makes the engine sample from its logits, so the answer would not be the
+  greedy one, and the MTP drafts (which run only for greedy requests) would not run (#2940). With the default adaptive
+  tier a sampled result is not reproducible from run to run. For seed-reproducible output add `--adapt-every 100000`.
+- Sampled drafting is opt-in and not faster in a way that holds up. `STRATA_SPEC_COUPLED=1` (or `--coupled-draft`) and
+  `STRATA_SPEC_GUMBEL=1` raise the accepted-draft rate on some machines; `STRATA_SPEC_PROB=1` is speculative rejection
+  sampling. `STRATA_SPEC_DEPTH=1` prints acceptance by draft depth and `STRATA_SPEC_MIN_TEMP=0.9` limits sampled drafting
+  to hotter requests. Try them on your own card before relying on them.
+- **logprobs: how likely each token was (CUDA/HIP).** `"logprobs": true` with `"top_logprobs": 0..20` on
+  `/v1/chat/completions`, streamed or not, adds `choices[0].logprobs.content[]` to the reply (`token`, `logprob`,
+  `bytes`, `top_logprobs`); with thinking on, the thinking's entries come under `reasoning_content` instead. The
+  tokens, joined, spell the reply exactly (a character split across two tokens lands in the one that finishes it).
+  A reply is bounded by `max_tokens` -- or by the rest of the context when it is not sent -- and by no cap of our
+  own, as on OpenAI and vLLM, neither of which ties a length limit to logprobs. A reply that is not streamed, or
+  that answers a `json_schema` (buffered to be validated), does hold every entry until it ends, so a long one holds
+  a lot of them; a streamed reply hands each entry out with its chunk and keeps none. `"allowed_token_ids": [ids]`
+  keeps only those ids in `top_logprobs`, most likely first, renormalised to sum to 1; the chosen token is one of
+  them when it was named (vLLM's field, but vLLM masks generation with it, while here it filters what is reported,
+  so a token outside the named ids keeps its own `logprob` and an empty list). An id past the model's vocabulary is
+  a 400. A token whose probability could not be read gets no entry, and the reply goes on. On a server started with
+  `--parallel`, only a `max_tokens` 1 request gets them: it is the one a batch slot decodes through the single-token
+  path, which writes an LP line. A longer reply there is a 400, since the slot's `BT` lines carry none -- entries for
+  a prefix only, which a client cannot tell from the model's own answer.
+- `STRATA_SPEC_PROB=1` with the default `--spec-min-p` gate: the gate tests the token the draft head drew from its distribution
+  q. A draft that fails the gate still counts as a proposal. The verifier keeps q's mass on the tokens that pass the gate
+  (not renormalised; call it mu), accepts an offered token D with probability min(1, p(D)/mu(D)), and draws the replacement
+  for a rejection or a failed gate from the positive part of p - mu. The older rule checked against the unfiltered q and
+  treated a failed gate as a plain sample, which shifts the output: with p = (0.5, 0.5), q = (0.875, 0.125) and a threshold
+  of 0.5 it gave (0.5625, 0.4375). `STRATA_SPEC_PROB_GATE=top` gates on q's largest probability before the draw instead and
+  keeps the normalised-q rule. The gated rule needs serial decode on one device with `--lookup-chain 0 --adapt-swaps 0
+  --pcie-frac 0` and without `STRATA_SPEC_COST`; otherwise the engine says so once and keeps the older rule. This is a
+  correctness change, not a speed change. `spec_admission_test` enumerates the rule exactly for a two-token vocabulary,
+  `gated_proposal_test` checks the proposal packet and `spec_proposal_parity` checks the GPU verifier against a CPU
+  reference. A model-level distribution run is not published yet.
+- With `STRATA_SPEC_PROB=1` the CPU experts of a native (IQ) pack compute a token's rows the same way whatever the window
+  width: the grouped kernels that round differently from the one-token result are replaced by the one-token arithmetic,
+  and the grouped kernels that already match it stay. Prefill and every other decode keep their arithmetic.
+  `native_arithmetic_parity` checks every group width from 1 to 8 for the supported formats, bit for bit. Comparing other
+  decode modes against each other still needs one target evaluator; `STRATA_IQ_MT_MIN=1` selects the grouped IQ arithmetic
+  at every width and also changes prefill, so keep it the same in both arms.
+- **Non-finite logits end the request and drop the cached state (on by default).** If a verify window's logits are NaN, the
+  window emits no tokens, the request ends, and the next request drops the live session, checkpoints and parked
+  conversations and reads its prompt from token 0. The server retries a request that had sent nothing once, transparently.
+  A started reply ends as `"length"`, and a second hit on the retry returns an error. `STRATA_NAN_GUARD=0` turns the check off;
+  `STRATA_NAN_INJECT=<n>[,<n>...]` flags the n-th checked window to test the path. The one-shot command line and the
+  Intel (SYCL) port do not check.
+  The Apple Metal port has no device kernel for it; after each head window it scans the window's logits rows in
+  unified memory from the host (`metal_scan_rows` in `engine/src/core/verify.cpp`) and records the same fact. On an M1 Max
+  the scan costs about 60 microseconds a decode window, 0.2% of the window.
+  The origin of a real poisoning was found in the Metal port: the Mixture-of-Experts activations (`XS`, the gathered
+  input, and `HS`, the gated intermediate) are fp16, and a value outside fp16's range became `inf`. The expert
+  down-GEMM multiplies those activations by quantized weights that are legitimately zero, so `inf * 0` produced a
+  canonical NaN (`0x7fc00000`) in one token row's combined expert output. That row's residual, then every layer above
+  it, then the GDN scan state went NaN, and the window's logits with them - which is why the report named a different
+  layer each time, and why the magnitudes were all O(1) with no ramp. Every fp16 activation store on that path now
+  saturates to +/-65504 (`hsat` in `engine/metal/kernels/moe_mm.metal`) and the combine drops a non-finite term instead of
+  summing it; both only differ from the old result where that result was already non-finite, so finite answers are
+  unchanged. Non-finite words are also cleared from the GDN scan state and conv history at every prompt chunk

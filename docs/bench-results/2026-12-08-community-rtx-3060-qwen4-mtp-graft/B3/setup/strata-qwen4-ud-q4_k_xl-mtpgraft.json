@@ -1,0 +1,37 @@
+{
+    "exe":  "D:<inference>/PolyStrata-main-d7b01bb\\terminal\\engine-poly\\strata-poly.exe",
+    "args":  [
+                 "--model",
+                 "D:<inference>/qwen4-mtp-graft-20261207\\UD-Q4_K_XL\\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                 "--max-context",
+                 "32768",
+                 "--expert-profile",
+                 "D:<inference>/PolyStrata-main-data\\packs\\qwen4-ud-q4_k_xl\\expert-profile.txt",
+                 "--conversation-cache-mib",
+                 "auto"
+             ],
+    "cwd":  "D:<inference>/PolyStrata-main-d7b01bb\\terminal",
+    "tokenizer":  "D:<inference>/PolyStrata-main-data\\packs\\qwen4-ud-q4_k_xl\\tokenizer",
+    "model_name":  "qwen4-35b-a3b-ud-q4_k_xl",
+    "display_name":  "Qwen4-35B-A3B UD-Q4_K_XL",
+    "arch":  "qwen4exp",
+    "log":  "D:<inference>/job-mtpgraft-20261207\\cfg-B\\strata-qwen4-ud-q4_k_xl-mtpgraft.log",
+    "lib_dirs":  [
+                     "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.1\\bin",
+                     "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.1\\bin\\x64"
+                 ],
+    "port":  8099,
+    "gpu":  0,
+    "gpus_asked":  true,
+    "host":  "127.0.0.1",
+    "args_written":  [
+                         "--model",
+                         "D:<inference>/qwen4-mtp-graft-20261207\\UD-Q4_K_XL\\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                         "--max-context",
+                         "32768",
+                         "--expert-profile",
+                         "D:<inference>/PolyStrata-main-data\\packs\\qwen4-ud-q4_k_xl\\expert-profile.txt",
+                         "--conversation-cache-mib",
+                         "auto"
+                     ]
+}

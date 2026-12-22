@@ -1,0 +1,32 @@
+PROMPT (short logic puzzle):
+There are three boxes. One is labelled 'Apples', one 'Oranges', and one 'Apples and Oranges'. Every label is wrong. You may take out one fruit from one box, without looking inside. Which box should you pick from, and how do you then relabel all three boxes correctly? Explain your reasoning briefly.
+
+--- REASONING (None tokens per server, 395 chars) ---
+Classic puzzle. Pick from the box labelled "Apples and Oranges". Since all labels are wrong, that box contains only apples or only oranges. Say you draw an apple → it's the Apples box. Then the box labelled "Oranges" cannot be oranges (label wrong) and cannot be apples (already found), so it's Apples and Oranges. The remaining box labelled "Apples" must be Oranges.
+
+Explain reasoning briefly.
+
+--- ANSWER (1172 chars) ---
+## Pick from the box labelled "Apples and Oranges"
+
+**Why that one?** Since *every* label is wrong, the box labelled "Apples and Oranges" cannot be mixed — it must be pure apples or pure oranges. So a single fruit drawn from it tells you its entire contents. (Drawing from either of the other two boxes is useless: e.g. from the "Apples" box you might draw an apple or an orange and still not know whether it's the pure-apple or the mixed box.)
+
+**Working it out** — suppose you draw an **apple**:
+
+1. **"Apples and Oranges" box → Apples.** (It can't be mixed, and it isn't oranges.)
+2. **"Oranges" box → Apples and Oranges.** It can't be oranges (label is wrong), and apples are already accounted for.
+3. **"Apples" box → Oranges.** Only one box and one label left.
+
+If instead you draw an **orange**, the same logic mirrors:
+
+1. **"Apples and Oranges" box → Oranges.**
+2. **"Apples" box → Apples and Oranges** (can't be apples; apples are taken).
+3. **"Oranges" box → Apples.**
+
+**The key insight:** the mixed label is the only one guaranteed to be a "pure" box, so it's the only single draw that resolves everything — the other two boxes are then forced by elimination.
+
+--- TOOL CALLS ---
+[]
+
+--- STATS ---
+prompt_tokens 91  completion_tokens 408  first_token 0.78 s  total 6.59 s  decode 70.28 tok/s  finish stop  error 

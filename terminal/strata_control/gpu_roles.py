@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from strata_control import gpu_fit
+from strata_control.childenv import windows_no_window_kwargs
 
 ROLES = ("main", "helper", "off")
 OFF_AT_OR_BELOW_GB = 8.0          # owner rule: a card with 8 GB or less starts Off (it is not a helper unless the person turns it on)
@@ -544,7 +545,8 @@ def nvidia_speeds(timeout: float = 20.0) -> dict[int, float]:
         env.pop("CUDA_VISIBLE_DEVICES", None)
         # stdin=DEVNULL (A9, measured): inside the app's MCP server (stdin and stdout are pipes to the host) this child ran into its 20 s limit with the parent's stdin and its answer was thrown away;
         # with no stdin it takes 0.05 s. It made the app's first read of the PC take 25 s instead of 4.
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, stdin=subprocess.DEVNULL,
+                           **windows_no_window_kwargs())
         out = {}
         for line in r.stdout.splitlines():
             i, sm, khz = (int(x) for x in line.split())

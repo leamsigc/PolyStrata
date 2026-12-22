@@ -1,5 +1,6 @@
 import io
 import os
+import collections
 import queue
 import sys
 import threading
@@ -52,7 +53,7 @@ class PhaseWatchdogTests(unittest.TestCase):
         eng.gpu_busy = None
         eng.gen = 1
         eng._last_output_at = time.monotonic()
-        eng.sampling_keys = lambda s, hy4=False: ""
+        eng.sampling_keys = lambda s, hy4=False, split=False: ""
         eng.turn_key = lambda ids: ""
         eng.pen_from_key = lambda a, b: ""
         eng.eos_ids = []
@@ -66,6 +67,9 @@ class PhaseWatchdogTests(unittest.TestCase):
         eng.slot_busy = [False] * batch
         eng.slot_held = [[] for _ in range(batch)]
         eng.slot_used = [0.0] * batch
+        eng.active_decode_slots = set()
+        eng.slot_paused = set()
+        eng.decode_waiters = collections.deque()
         eng.slot_live = [None] * batch
         eng._orphan_seen = {}
         eng.slot_cv = threading.Condition()

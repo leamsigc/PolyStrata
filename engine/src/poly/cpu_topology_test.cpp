@@ -1,7 +1,10 @@
 #include "strata/poly/cpu_topology.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -131,6 +134,368 @@ void test_parse_linux_cpulist() {
     CHECK(parse_linux_cpulist("0-1048575").empty());
 }
 
+void test_linux_numa_helpers() {
+    // normalize_pci_sysfs_bdf: 8-digit/4-digit/>16-bit domains, lowercase hex, real function preserved, strict validation.
+    CHECK(normalize_pci_sysfs_bdf("00000000:B8:00.0") == "0000:b8:00.0");
+    CHECK(normalize_pci_sysfs_bdf("0000:3b:00.1") == "0000:3b:00.1");
+    CHECK(normalize_pci_sysfs_bdf("00010000:00:00.2") == "10000:00:00.2");
+    CHECK(normalize_pci_sysfs_bdf("0:AF:1F.7") == "0000:af:1f.7");
+    CHECK(normalize_pci_sysfs_bdf("1a:01:02.3") == "001a:01:02.3");
+    CHECK(normalize_pci_sysfs_bdf("  000012AB:3C:1F.7 \n") == "12ab:3c:1f.7");
+    for (const char* bad : {
+             static_cast<const char*>(nullptr),
+             "",
+             "   ",
+             "0000:00:00",
+             "0000:0:00.0",
+             "0000:00:0.0",
+             "0000:00:00.00",
+             ":00:00.0",
+             "000000000:00:00.0",
+             "0000:GG:00.0",
+             "000g:00:00.0",
+             "0000:00:20.0",
+             "0000:00:ff.0",
+             "0000:00:00.8",
+             "0000:00:00.a",
+             "0000:00:00.0:1",
+         }) {
+        CHECK(normalize_pci_sysfs_bdf(bad).empty());
+    }
+
+    // is_explicit_pin_workers: empty / "off" / "auto" allow stay_near(); explicit CPU lists suppress it.
+    CHECK(!is_explicit_pin_workers(nullptr));
+    CHECK(!is_explicit_pin_workers(""));
+    CHECK(!is_explicit_pin_workers("off"));
+    CHECK(!is_explicit_pin_workers("auto"));
+    CHECK(is_explicit_pin_workers("0"));
+    CHECK(is_explicit_pin_workers("2,4,6-9"));
+    CHECK(is_explicit_pin_workers("0-15"));
+
+    // parse_linux_numa_node: non-negative in [0, 4096) with optional surrounding whitespace only.
+    CHECK(parse_linux_numa_node("0\n") == 0);
+    CHECK(parse_linux_numa_node("1") == 1);
+    CHECK(parse_linux_numa_node(" 2 \n") == 2);
+    CHECK(parse_linux_numa_node("4095\r\n") == 4095);
+    CHECK(parse_linux_numa_node("4096") == -1);
+    CHECK(parse_linux_numa_node("-1\n") == -1);
+    CHECK(parse_linux_numa_node("") == -1);
+    CHECK(parse_linux_numa_node(nullptr) == -1);
+    CHECK(parse_linux_numa_node(" \t\n") == -1);
+    CHECK(parse_linux_numa_node("abc") == -1);
+    CHECK(parse_linux_numa_node("1abc") == -1);
+    CHECK(parse_linux_numa_node("0 1") == -1);
+    CHECK(parse_linux_numa_node("99999") == -1);
+    CHECK(parse_linux_numa_node("99999999999999999999999") == -1);
+
+    // parse_proc_status_mems_allowed: strict parsing of Mems_allowed_list.
+    std::vector<int> mems = {99};
+    CHECK(parse_proc_status_mems_allowed("Name:\tstrata-poly\nMems_allowed:\t00000003\nMems_allowed_list:\t0-1\n", mems));
+    CHECK((mems == std::vector<int>{0, 1}));
+
+    CHECK(parse_proc_status_mems_allowed("Mems_allowed_list:\t1\n", mems));
+    CHECK((mems == std::vector<int>{1}));
+
+    CHECK(parse_proc_status_mems_allowed("Name:\tapp\nMems_allowed_list: 0,2\r\nThreads:\t8\n", mems));
+    CHECK((mems == std::vector<int>{0, 2}));
+
+    // Missing line clears out and returns false.
+    mems = {0, 1};
+    CHECK(!parse_proc_status_mems_allowed("Name:\tstrata-poly\nCpus_allowed_list:\t0-207\n", mems));
+    CHECK(mems.empty());
+
+    // Prefix must match start of line.
+    CHECK(!parse_proc_status_mems_allowed("OtherMems_allowed_list:\t0-1\n", mems));
+    CHECK(mems.empty());
+
+    // Malformed / hostile values return false and clear out.
+    for (const char* bad : {
+             "Mems_allowed_list:\t\n",
+             "Mems_allowed_list:\tabc\n",
+             "Mems_allowed_list:\t0,abc\n",
+             "Mems_allowed_list:\t0-1-2\n",
+             "Mems_allowed_list:\t5-2\n",
+             "Mems_allowed_list:\t-1\n",
+             "Mems_allowed_list:\t0,,1\n",
+             "Mems_allowed_list:\t0,1,\n",
+             "Mems_allowed_list:\t4096\n",
+         }) {
+        mems = {0};
+        CHECK(!parse_proc_status_mems_allowed(bad, mems));
+        CHECK(mems.empty());
+    }
+    CHECK(!parse_proc_status_mems_allowed(nullptr, mems));
+    CHECK(mems.empty());
+
+    // is_numa_card_switch_off: case-insensitive match for 0 / off / false / no.
+    CHECK(!is_numa_card_switch_off(nullptr));
+    CHECK(!is_numa_card_switch_off(""));
+    CHECK(!is_numa_card_switch_off("   "));
+    CHECK(!is_numa_card_switch_off("1"));
+    CHECK(!is_numa_card_switch_off("on"));
+    CHECK(!is_numa_card_switch_off("o f f"));
+    CHECK(is_numa_card_switch_off("0"));
+    CHECK(is_numa_card_switch_off("off"));
+    CHECK(is_numa_card_switch_off("OFF"));
+    CHECK(is_numa_card_switch_off("False"));
+    CHECK(is_numa_card_switch_off("NO"));
+    CHECK(is_numa_card_switch_off(" off "));
+}
+
+void test_decide_linux_numa_node() {
+    auto make_cpus = [](int base, int count) {
+        std::vector<int> v;
+        v.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) v.push_back(base + i);
+        return v;
+    };
+    auto base_two_node = [&]() {
+        LinuxNumaInput in{};
+        in.stay_near = true;
+        in.numa_card_off = false;
+        in.threads = 8;
+        in.node_allowed_cpus = {make_cpus(0, 16), make_cpus(16, 16)};
+        in.mems_known = true;
+        in.mems_allowed = {0, 1};
+        return in;
+    };
+    auto approx = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+
+    // 1. Single NUMA node -> kNone.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.node_allowed_cpus = {make_cpus(0, 16)};
+        in.gpu_nodes = {0};
+        in.prefer_gpu_node = true;
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == -1 && d.reason == LinuxNumaReason::kNone);
+    }
+
+    // 2. stay_near = false (--any-node or explicit --pin-workers <list>) -> kNone.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.stay_near = !is_explicit_pin_workers("2,4,6-9");
+        in.gpu_nodes = {1};
+        in.prefer_gpu_node = true;
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(!in.stay_near && d.node == -1 && d.reason == LinuxNumaReason::kNone);
+    }
+
+    // 3. Already constrained to 1 node (external taskset/numactl/cpuset) -> kNone (do not override).
+    {
+        LinuxNumaInput in = base_two_node();
+        in.node_allowed_cpus = {make_cpus(0, 16), {}};
+        in.gpu_nodes = {0};
+        in.prefer_gpu_node = true;
+        in.page_node_pages = {100, 0};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == -1 && d.reason == LinuxNumaReason::kNone);
+    }
+
+    // 4. Full-VRAM (prefer_gpu_node=true) with remote 95% page cache on node 0, GPU on node 1 -> {1, kGpuNode}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.page_node_pages = {95, 5};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 1 && d.reason == LinuxNumaReason::kGpuNode && approx(d.page_share, 0.0));
+    }
+
+    // 5. Full-VRAM with split page cache / empty page cache, GPU on node 1 -> {1, kGpuNode}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.page_node_pages = {50, 50};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == 1 && d1.reason == LinuxNumaReason::kGpuNode && approx(d1.page_share, 0.0));
+
+        in.page_node_pages.clear();
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == 1 && d2.reason == LinuxNumaReason::kGpuNode && approx(d2.page_share, 0.0));
+    }
+
+    // 6. Partial-VRAM (prefer_gpu_node=false) with 80% page cache on node 0, GPU on node 1 -> {0, kPageCache, 0.8}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {80, 20};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 0 && d.reason == LinuxNumaReason::kPageCache && approx(d.page_share, 0.8));
+    }
+
+    // 7. Partial-VRAM with 57%/43% split page cache, GPU on node 1 -> {1, kGpuNode, 0.57}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {57, 43};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 1 && d.reason == LinuxNumaReason::kGpuNode && approx(d.page_share, 0.57));
+    }
+
+    // 8. Partial-VRAM cold start (0 pages), GPU on node 1 -> {1, kGpuNode, 0.0}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == 1 && d1.reason == LinuxNumaReason::kGpuNode && approx(d1.page_share, 0.0));
+
+        in.page_node_pages = {0, 0};
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == 1 && d2.reason == LinuxNumaReason::kGpuNode && approx(d2.page_share, 0.0));
+    }
+
+    // 9. Self-allocated cold buffers (prefer_gpu_node=true), GPU on node 1 -> {1, kGpuNode}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 1 && d.reason == LinuxNumaReason::kGpuNode && approx(d.page_share, 0.0));
+    }
+
+    // 10. Multi-GPU same node {0, 0} -> {0, kGpuNode}.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {0, 0};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 0 && d.reason == LinuxNumaReason::kGpuNode);
+    }
+
+    // 11. Multi-GPU cross-NUMA {0, 1}: refuses GPU bind; still allows page-cache fallback when >= 60%.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {0, 1};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == -1 && d1.reason == LinuxNumaReason::kNone);
+
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {80, 20};
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == 0 && d2.reason == LinuxNumaReason::kPageCache && approx(d2.page_share, 0.8));
+
+        in.prefer_gpu_node = true;
+        const LinuxNumaDecision d3 = decide_linux_numa_node(in);
+        CHECK(d3.node == 0 && d3.reason == LinuxNumaReason::kPageCache && approx(d3.page_share, 0.8));
+    }
+
+    // 12. Unknown GPU node {-1} or {1, -1} -> refuses GPU bind, falls back cleanly.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {-1};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == -1 && d1.reason == LinuxNumaReason::kNone);
+
+        in.gpu_nodes = {1, -1};
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == -1 && d2.reason == LinuxNumaReason::kNone);
+
+        in.page_node_pages = {10, 90};
+        const LinuxNumaDecision d3 = decide_linux_numa_node(in);
+        CHECK(d3.node == 1 && d3.reason == LinuxNumaReason::kPageCache && approx(d3.page_share, 0.9));
+    }
+
+    // 13. STRATA_NUMA_CARD=0 (numa_card_off=true) -> skips GPU bind, still allows page-cache bind >= 60%.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.numa_card_off = true;
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == -1 && d1.reason == LinuxNumaReason::kNone);
+
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {75, 25};
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == 0 && d2.reason == LinuxNumaReason::kPageCache && approx(d2.page_share, 0.75));
+    }
+
+    // 14. Mems_allowed_list enforced consistently for BOTH kGpuNode and kPageCache.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {1};
+        in.mems_known = true;
+        in.mems_allowed = {0};
+        const LinuxNumaDecision d1 = decide_linux_numa_node(in);
+        CHECK(d1.node == -1 && d1.reason == LinuxNumaReason::kNone);
+
+        // Even with 90% page cache on disallowed node 1, MUST NOT bypass mems_allowed via kPageCache.
+        in.page_node_pages = {10, 90};
+        const LinuxNumaDecision d2 = decide_linux_numa_node(in);
+        CHECK(d2.node == -1 && d2.reason == LinuxNumaReason::kNone && approx(d2.page_share, 0.9));
+
+        // !prefer_gpu_node with 90% page cache on disallowed node 1 and GPU on allowed node 0 -> kNone
+        // (neither bypass mems_allowed nor pin CPU threads onto remote GPU node).
+        in.prefer_gpu_node = false;
+        in.gpu_nodes = {0};
+        const LinuxNumaDecision d3 = decide_linux_numa_node(in);
+        CHECK(d3.node == -1 && d3.reason == LinuxNumaReason::kNone && approx(d3.page_share, 0.9));
+
+        // When mems_known is false (unavailable), GPU bind is still permitted.
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {1};
+        in.mems_known = false;
+        const LinuxNumaDecision d4 = decide_linux_numa_node(in);
+        CHECK(d4.node == 1 && d4.reason == LinuxNumaReason::kGpuNode);
+    }
+
+    // 15. Insufficient CPUs on GPU node -> refuses GPU bind.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.threads = 8;
+        in.node_allowed_cpus = {make_cpus(0, 16), make_cpus(16, 4)};
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == -1 && d.reason == LinuxNumaReason::kNone);
+    }
+
+    // 15b. !prefer_gpu_node with hot >= 60% page cache on ineligible node (16 CPUs < 22 threads)
+    // and eligible remote GPU node (32 CPUs) -> MUST return kNone, NOT remote GPU node!
+    {
+        LinuxNumaInput in = base_two_node();
+        in.threads = 22;
+        in.node_allowed_cpus = {make_cpus(0, 16), make_cpus(16, 32)};
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {95, 5};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == -1 && d.reason == LinuxNumaReason::kNone && approx(d.page_share, 0.95));
+    }
+
+    // 16. Sparse NUMA node IDs (node 0 and node 2 populated, node 1 empty) -> picks node 2 properly.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.node_allowed_cpus = {make_cpus(0, 16), {}, make_cpus(16, 16)};
+        in.mems_known = true;
+        in.mems_allowed = {0, 2};
+        in.prefer_gpu_node = true;
+        in.gpu_nodes = {2};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 2 && d.reason == LinuxNumaReason::kGpuNode);
+    }
+
+    // Extra edge case: negative page counts ignored and huge counts do not overflow.
+    {
+        LinuxNumaInput in = base_two_node();
+        in.prefer_gpu_node = false;
+        in.page_node_pages = {-100, std::numeric_limits<long long>::max() / 2 + 10,
+                              std::numeric_limits<long long>::max() / 2 + 10};
+        in.gpu_nodes = {1};
+        const LinuxNumaDecision d = decide_linux_numa_node(in);
+        CHECK(d.node == 1 && d.reason == LinuxNumaReason::kGpuNode);
+    }
+}
+
 #if defined(_WIN32)
 void append_core_record(std::vector<uint8_t>& buf, uint8_t eff_class, uint8_t flags,
                         const std::vector<std::pair<WORD, KAFFINITY>>& groups) {
@@ -200,6 +565,8 @@ int main() {
     test_synthetic_hybrid_and_uniform_topologies();
     test_linux_numa_default_threads();
     test_parse_linux_cpulist();
+    test_linux_numa_helpers();
+    test_decide_linux_numa_node();
 #if defined(_WIN32)
     test_win32_parser_and_priority();
 #endif

@@ -52,13 +52,14 @@ class Result:
         self.passed = self.failed = self.skipped = 0
         self.seconds = 0.0
         self.failures = []     # test ids or the failing command
+        self.flaky = []        # test ids that failed initially and passed on serial retry
         self.skips = {}        # reason -> count
         self.log = ""
 
     def row(self):
         return {"step": self.name, "status": self.status, "passed": self.passed, "failed": self.failed,
                 "skipped": self.skipped, "seconds": round(self.seconds, 1), "reason": self.reason,
-                "failures": self.failures[:200], "skips": self.skips, "log": self.log}
+                "failures": self.failures[:200], "flaky": self.flaky, "skips": self.skips, "log": self.log}
 
 
 class Scratch:
@@ -204,7 +205,7 @@ def msvc_env(base_env):
 
 # ---------------------------------------------------------------------------------------------------------- parsing
 
-def parse_junit(path, res, prefix=""):
+def parse_junit(path, res, prefix="", passed_out=None, error_msgs_out=None):
     try:
         tree = ET.parse(path)
     except (OSError, ET.ParseError):
@@ -212,7 +213,13 @@ def parse_junit(path, res, prefix=""):
     for case in tree.iter("testcase"):
         name = (case.get("classname") or "") + "::" + (case.get("name") or "")
         kids = {c.tag for c in case}
-        if "skipped" in kids:
+        if "failure" in kids or "error" in kids:
+            res.failed += 1
+            res.failures.append(prefix + name)
+            if error_msgs_out is not None and "error" in kids:
+                for el in case.findall("error"):
+                    error_msgs_out.append((el.get("message") or "") + "\n" + (el.text or ""))
+        elif "skipped" in kids:
             sk = case.find("skipped")
             msg = (sk.get("message") or "").strip()
             if msg.lower().startswith("collection skipped") and (sk.text or "").strip():   # a module-level skip: the reason is in the text
@@ -223,12 +230,84 @@ def parse_junit(path, res, prefix=""):
                 reason = "(skipped in the test file without a reason: " + (case.get("name") or "?")[:80] + ")"
             res.skipped += 1
             res.skips[reason] = res.skips.get(reason, 0) + 1
-        elif "failure" in kids or "error" in kids:
-            res.failed += 1
-            res.failures.append(prefix + name)
         else:
             res.passed += 1
+            if passed_out is not None:
+                if isinstance(passed_out, set):
+                    passed_out.add(prefix + name)
+                else:
+                    passed_out.append(prefix + name)
     return True
+
+
+def _has_xdist_worker_crash(error_msgs):
+    markers = ("crashed while running", "node down:", "maximum crashed workers reached")
+    for msg in error_msgs:
+        low = msg.lower()
+        if any(m in low for m in markers):
+            return True
+    return False
+
+
+def _retry_flaky(ctx, res, rc, ok, log, t0, timeout_total, build_retry_cmd, cwd, env, junit_prefix, retryable_rc):
+    """Serially retry a bounded set of failed tests when --retry-flakes is enabled.
+    Fail-closed: only clears rc when every previously failed test is confirmed passed in valid retry JUnit XML
+    and the retry command exits 0."""
+    if ctx.retry_flakes <= 0 or rc is None or rc != retryable_rc or not ok or res.failed <= 0:
+        return rc, False
+    still_failing = list(dict.fromkeys(res.failures))
+    if res.failed > ctx.retry_flakes_max_failed or not (1 <= len(still_failing) <= ctx.retry_flakes_max_failed):
+        return rc, False
+    for attempt in range(1, ctx.retry_flakes + 1):
+        if not still_failing:
+            break
+        rem = timeout_total - (time.time() - t0)
+        if rem <= 5:
+            break
+        retry_junit = ctx.scratch.path("%s-retry%d.xml" % (junit_prefix, attempt))
+        try:
+            os.remove(retry_junit)
+        except OSError:
+            pass
+        with open(log, "ab") as lf:
+            lf.write(("\n[tools/check: retrying %d failed test(s) serially (attempt %d/%d)]\n"
+                      % (len(still_failing), attempt, ctx.retry_flakes)).encode("utf-8"))
+        rrc, _ = run_cmd(build_retry_cmd(retry_junit), cwd, env, rem, log)
+        res.seconds = time.time() - t0
+        if rrc is None:
+            return 1, True
+        rr = Result(res.name)
+        retry_passed = set()
+        rok = parse_junit(retry_junit, rr, passed_out=retry_passed)
+        if not rok:
+            return rc, False
+        prior_set = set(still_failing)
+        retry_failed = set(rr.failures)
+        unexpected = [f for f in rr.failures if f not in prior_set]
+        recovered = [tid for tid in still_failing if tid in retry_passed and tid not in retry_failed]
+        if recovered:
+            recovered_set = set(recovered)
+            for tid in recovered:
+                if tid not in res.flaky:
+                    res.flaky.append(tid)
+            res.failures = [f for f in res.failures if f not in recovered_set]
+            res.failed = len(res.failures)
+            res.passed += len(recovered)
+            still_failing = [tid for tid in still_failing if tid not in recovered_set]
+        if unexpected:
+            for f in unexpected:
+                if f not in res.failures:
+                    res.failures.append(f)
+            res.failed = len(res.failures)
+            return (rrc if rrc != 0 else rc), False
+        if not still_failing and rr.failed == 0 and rrc == 0:
+            return 0, False
+        if not still_failing:
+            return (rrc if rrc != 0 else rc), False
+        if rrc != retryable_rc or rr.failed == 0:
+            # Retry ended with a non-test-failure exit code or skipped/omitted failing test(s): fail closed.
+            return (rrc if rrc != 0 else rc), False
+    return rc, False
 
 
 def finish(res, rc, timed_out, log):
@@ -272,7 +351,8 @@ def step_cmake(ctx):
     jobs = max(1, ctx.jobs) if ctx.jobs is not None else default_build_jobs(env)
     t = ctx.timeout("cmake-cpu")
     t0 = time.time()
-    for label, cmd in (("configure", [cmake, "--preset", "cpu-check", "-B", build]),
+    configure_cmd = [cmake, "--preset", "cpu-check", "-B", build, *("-D" + d for d in ctx.cmake_defines)]
+    for label, cmd in (("configure", configure_cmd),
                        ("build", [cmake, "--build", build, "--parallel", str(jobs)])):
         rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
         if rc is None or rc != 0:
@@ -280,8 +360,14 @@ def step_cmake(ctx):
             r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
             r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
             return finish(r, rc if rc is not None else 1, rc is None, log)
+    ctest = shutil.which("ctest")
     junit = ctx.scratch.path("ctest.xml")
-    rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(jobs, 8)),
+    for stale in (junit, os.path.join(build, "Testing", "Temporary", "LastTestsFailed.log")):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+    rc, _ = run_cmd([ctest, "--test-dir", build, "--output-on-failure", "--parallel", str(min(jobs, 8)),
                      "--timeout", "120", "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
     r.seconds = time.time() - t0
     if rc is None:
@@ -289,11 +375,21 @@ def step_cmake(ctx):
     if not parse_junit(junit, r):
         r.failures.append("ctest wrote no result file")
         return finish(r, 1, False, log)
+    rc, timed_out = _retry_flaky(
+        ctx, r, rc, True, log, t0, t,
+        lambda rj: [ctest, "--test-dir", build, "--rerun-failed", "--output-on-failure", "--parallel", "1",
+                    "--timeout", "120", "--no-tests=error", "--output-junit", rj],
+        ROOT, env, "ctest", retryable_rc=8,
+    )
+    if timed_out:
+        return finish(r, 1, True, log)
     # the one-line summary the CMakeLists prints at configure time (which kinds of test were registered)
-    for line in open(log, "rb").read().decode("utf-8", "replace").splitlines():
-        if "strata tests:" in line:
-            r.reason = line.split("-- ", 1)[-1].strip()
-            break
+    if os.path.exists(log):
+        with open(log, "rb") as lf:
+            for line in lf.read().decode("utf-8", "replace").splitlines():
+                if "strata tests:" in line:
+                    r.reason = line.split("-- ", 1)[-1].strip()
+                    break
     return finish(r, rc, False, log)
 
 
@@ -334,11 +430,27 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if dist == "loadfile" and all(os.path.isfile(p) for p in paths):
             workers = min(workers, len(paths))
         xdist = ["-n", str(workers), "--dist", dist] if workers > 1 and have_module("xdist") else []
-        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
+        allow_retry = ctx.retry_flakes > 0 and env.get("STRATA_SNAPSHOT_UPDATE") != "1"
+        if allow_retry:
+            cache_dir = ctx.scratch.path(name + ".pytest_cache")
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            cache_dir_opt = cache_dir.replace("\\", "/")
+            cache_args = ["-o", "cache_dir=" + cache_dir_opt]
+        else:
+            cache_dir_opt = None
+            cache_args = ["-p", "no:cacheprovider"]
+        cmd = [sys.executable, "-m", "pytest", "-q", *cache_args, "-o", "junit_family=xunit2",
                "--junitxml=" + junit, "--maxfail=1000000", *xdist, *extra, *paths]
-        rc, secs = run_cmd(cmd, cwd or ROOT, env, ctx.timeout(name), log)
+        try:
+            os.remove(junit)
+        except OSError:
+            pass
+        t = ctx.timeout(name)
+        t0 = time.time()
+        rc, secs = run_cmd(cmd, cwd or ROOT, env, t, log)
         r.seconds = secs
-        ok = parse_junit(junit, r)
+        init_errors = []
+        ok = parse_junit(junit, r, error_msgs_out=init_errors)
         if rc is None and not ok:
             return finish(r, 1, True, log)
         if not ok and rc not in (0, 5):
@@ -348,7 +460,16 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
             r.reason = "pytest collected no tests"
             r.status = "not run"
             return r
-        return finish(r, rc, rc is None, log)
+        timed_out = rc is None
+        if allow_retry and not timed_out and not _has_xdist_worker_crash(init_errors):
+            rc, timed_out = _retry_flaky(
+                ctx, r, rc, ok, log, t0, t,
+                lambda rj: [sys.executable, "-m", "pytest", "-q", "-o", "cache_dir=" + cache_dir_opt,
+                            "-o", "junit_family=xunit2", "--lf", "--lfnf=none",
+                            "--junitxml=" + rj, "--maxfail=1000000", *extra, *paths],
+                cwd or ROOT, env, name, retryable_rc=1,
+            )
+        return finish(r, rc, timed_out, log)
     return run
 
 
@@ -401,8 +522,12 @@ STEP_FUNCS = {
 
 
 class Ctx:
-    def __init__(self, scratch, scale, jobs=None, shard=None):
+    def __init__(self, scratch, scale, jobs=None, shard=None, retry_flakes=0, retry_flakes_max_failed=3,
+                 cmake_defines=()):
         self.scratch, self.scale, self.jobs, self.shard = scratch, scale, jobs, shard
+        self.retry_flakes = retry_flakes
+        self.retry_flakes_max_failed = retry_flakes_max_failed
+        self.cmake_defines = tuple(cmake_defines or ())
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -410,8 +535,14 @@ class Ctx:
 
 def table(results):
     head = ("step", "status", "passed", "failed", "skipped", "time", "")
+    def _note(r):
+        if r.status != "passed":
+            return r.reason
+        if r.flaky:
+            return "%d flaky (passed on serial retry)" % len(r.flaky)
+        return ""
     rows = [head] + [(r.name, r.status.upper() if r.status != "passed" else "passed", str(r.passed), str(r.failed), str(r.skipped),
-                      "%dm%02ds" % divmod(int(r.seconds), 60), r.reason if r.status != "passed" else "") for r in results]
+                      "%dm%02ds" % divmod(int(r.seconds), 60), _note(r)) for r in results]
     w = [max(len(row[i]) for row in rows) for i in range(6)]
     out = []
     for i, row in enumerate(rows):
@@ -433,7 +564,21 @@ def main(argv=None):
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
     ap.add_argument("--shard", help="I/N: run every N-th test file of the Python steps (e.g. 1/4), for a machine with short job limits")
     ap.add_argument("--jobs", type=int, default=None, help="build/test parallelism (1 runs pytest in a single process)")
+    ap.add_argument("--retry-flakes", type=int, default=0,
+                    help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)")
+    ap.add_argument("--retry-flakes-max-failed", type=int, default=3,
+                    help="maximum number of unique failed tests eligible for --retry-flakes (default: 3)")
+    ap.add_argument("--cmake-define", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra -DKEY=VALUE passed to cmake configure (repeatable, opt-in)")
     a = ap.parse_args(argv)
+    if a.retry_flakes < 0:
+        ap.error("--retry-flakes must be >= 0")
+    if a.retry_flakes_max_failed < 1:
+        ap.error("--retry-flakes-max-failed must be >= 1")
+    for d in a.cmake_define:
+        key, sep, _ = d.partition("=")
+        if not sep or not key or key.startswith("-") or any(c.isspace() for c in key):
+            ap.error("--cmake-define wants KEY=VALUE (got %r)" % (d,))
     if a.list:
         for s in STEPS:
             print("%-15s timeout %ds" % (s, TIMEOUTS[s]))
@@ -450,7 +595,8 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard)
+    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, a.retry_flakes, a.retry_flakes_max_failed,
+              cmake_defines=a.cmake_define)
     results = []
     print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
     try:
@@ -475,6 +621,15 @@ def main(argv=None):
                     print("  ... %d more (see %s)" % (len(r.failures) - 40, r.log))
                 if r.log:
                     print("  log: " + r.log)
+        flaky = [(r.name, tid) for r in results for tid in r.flaky]
+        if flaky:
+            print("\nFLAKY (passed on serial retry):")
+            for name, tid in flaky:
+                print("  %s  %s" % (name, tid))
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                for name, tid in flaky:
+                    clean_tid = tid.replace("\r", " ").replace("\n", " ")
+                    print("::warning title=Flaky test retried::%s: %s passed on serial retry" % (name, clean_tid))
         skips = [(r.name, k, v) for r in results for k, v in sorted(r.skips.items(), key=lambda kv: -kv[1])]
         if skips:
             print("\nSKIPPED, with the reason:")

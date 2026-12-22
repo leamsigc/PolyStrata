@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from strata_control.childenv import windows_no_window_kwargs
 from strata_control.user_args import MULTI_VALUE_FLAGS
 
 _ENTRY = re.compile(r"^  (--[A-Za-z0-9][A-Za-z0-9-]*)( +)?(.*)$")
@@ -238,7 +239,7 @@ def engine_help_text(engine: str | Path | None) -> str | None:
     try:
         from strata_control import tuning
         proc = subprocess.run([*tuning.engine_command(Path(engine)), "--help"], capture_output=True, text=True, errors="replace", timeout=20,
-                              env=tuning.engine_env(Path(engine)))
+                              env=tuning.engine_env(Path(engine)), **windows_no_window_kwargs())
     except Exception:                                        # noqa: BLE001
         return None
     text = f"{proc.stdout or ''}\n{proc.stderr or ''}"

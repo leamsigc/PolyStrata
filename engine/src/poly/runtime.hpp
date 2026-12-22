@@ -7,8 +7,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -78,12 +80,208 @@ inline double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
+/// Unrecoverable sticky GPU context error (device fault, command buffer failure, illegal memory access, etc.).
+/// Under `--serve` the engine ends itself immediately via `std::_Exit(3)` so the server can restart it cleanly.
+struct FatalGpuError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// True when a GPU runtime error string describes a sticky/unrecoverable context fault rather than a
+/// recoverable error such as out-of-memory or invalid argument.
+inline bool is_fatal_gpu_error_text(const char* text) noexcept {
+    if (!text || !*text) return false;
+    static constexpr const char* kPhrases[] = {
+        "command buffer failed",
+        "sycl kernel or command failed",
+        "illegal memory access",
+        "illegal address",
+        "unspecified launch failure",
+        "launch failure",
+        "hardware exception",
+        "illegal instruction",
+        "misaligned address",
+        "uncorrectable ecc",
+        "launch timed out",
+        "device-side assert",
+        "device lost",
+        "context is destroyed",
+    };
+    const auto lower_ascii = [](unsigned char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    };
+    for (const char* phrase : kPhrases) {
+        for (const char* p = text; *p; ++p) {
+            const char* a = p;
+            const char* b = phrase;
+            while (*a && *b && lower_ascii(static_cast<unsigned char>(*a)) == *b) {
+                ++a;
+                ++b;
+            }
+            if (!*b) return true;
+        }
+    }
+    return false;
+}
+
+/// True when an arbitrary exception message (`e.what()`) describes a sticky fatal GPU fault. Rejects host file I/O,
+/// SHM, and request-validation prefixes so a file path containing words like "device lost" is never misclassified.
+inline bool is_fatal_gpu_error_message(const char* text) noexcept {
+    if (!text || !*text) return false;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (!*text) return false;
+    static constexpr const char* kNonGpuPrefixes[] = {
+        "cannot open ",
+        "cannot write ",
+        "cannot read ",
+        "cannot create ",
+        "cannot rename ",
+        "cannot stat ",
+        "cannot remove ",
+        "bad shm ",
+        "the file cannot ",
+        "the prompt ",
+        "prompt ",
+        "expected: ",
+        "bad request",
+        "unsupported model:",
+    };
+    const auto lower_ascii = [](unsigned char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    };
+    for (const char* prefix : kNonGpuPrefixes) {
+        const char* a = text;
+        const char* b = prefix;
+        while (*a && *b && lower_ascii(static_cast<unsigned char>(*a)) == *b) {
+            ++a;
+            ++b;
+        }
+        if (!*b) return false;
+    }
+    return is_fatal_gpu_error_text(text);
+}
+
 // A failed call also leaves its error for cudaGetLastError(), where the check after the next kernel launch would
 // find it and fail a later request with it.  The exception reports it, so it is taken back.
 inline void ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return;
+    const char* err = cudaGetErrorString(e);
     cudaGetLastError();
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    const std::string msg = std::string(what) + ": " + (err ? err : "unknown error");
+    if (is_fatal_gpu_error_text(err)) throw FatalGpuError(msg);
+    throw std::runtime_error(msg);
+}
+
+// 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, #554): 1D hipMemcpy succeeds across hipMemMap
+// piece boundaries where hipMemcpy2D returns hipErrorInvalidValue.  Exposed as a separate helper so CUDA unit tests
+// can exercise the exact staging paths too; copy_rows_2d() below keeps CUDA on the native cudaMemcpy2D fast path.
+inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
+                                   cudaMemcpyKind kind, const char* what, size_t stage_max = size_t(8) << 20) {
+    if (n == 0 || width == 0) return;
+    if (dpitch == width && spitch == width) {
+        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        return;
+    }
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    if (kind == cudaMemcpyDeviceToHost && spitch == width) {
+        // Device side is contiguous (e.g. idx_pool / compressed row caches): 1D D2H into a bounded staging buffer,
+        // then scatter into strided host rows.
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / width));
+        std::vector<uint8_t> tmp(chunk * width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            ck(cudaMemcpy(tmp.data(), s + done * width, m * width, cudaMemcpyDeviceToHost), what);
+            for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * width, width);
+            done += m;
+        }
+        return;
+    }
+    if (kind == cudaMemcpyHostToDevice && dpitch == width) {
+        // Device side is contiguous: gather strided host rows into a bounded staging buffer, then 1D H2D.
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / width));
+        std::vector<uint8_t> tmp(chunk * width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            for (size_t i = 0; i < m; ++i) std::memcpy(tmp.data() + i * width, s + (done + i) * spitch, width);
+            ck(cudaMemcpy(d + done * width, tmp.data(), m * width, cudaMemcpyHostToDevice), what);
+            done += m;
+        }
+        return;
+    }
+    if (kind == cudaMemcpyDeviceToHost && spitch > width) {
+        // Device side is strided (e.g. interleaved Q8_0 KV): chunked 1D D2H reads strictly [row_0, row_{m-1}+width),
+        // never past the last valid row's width, then unpacks into host rows.
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / spitch));
+        std::vector<uint8_t> tmp((chunk - 1) * spitch + width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            const size_t span = (m - 1) * spitch + width;
+            ck(cudaMemcpy(tmp.data(), s + done * spitch, span, cudaMemcpyDeviceToHost), what);
+            for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * spitch, width);
+            done += m;
+        }
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    if (kind == cudaMemcpyHostToDevice && dpitch > width) {
+        // Device side is strided (e.g. interleaved multi-layer Q8_0 KV): never overwrite inter-row bytes, and never
+        // let hipMemcpy2D cross a hipMemMap piece boundary.  Use hipMemGetAddressRange to run piece-aligned 2D
+        // copies, falling back to 1D for any single row straddling a piece boundary.
+        for (size_t done = 0; done < n;) {
+            uint8_t* cur = d + done * dpitch;
+            hipDeviceptr_t base = nullptr;
+            size_t psize = 0;
+            const hipError_t qe = hipMemGetAddressRange(&base, &psize, static_cast<hipDeviceptr_t>(cur));
+            if (qe != hipSuccess) {
+                (void) cudaGetLastError();
+            } else if (psize > 0) {
+                const uintptr_t b_addr = reinterpret_cast<uintptr_t>(base);
+                const uintptr_t c_addr = reinterpret_cast<uintptr_t>(cur);
+                if (c_addr >= b_addr && c_addr - b_addr < psize && width <= psize - (c_addr - b_addr)) {
+                    const size_t avail = psize - (c_addr - b_addr);
+                    const size_t fit = 1 + (avail - width) / dpitch;
+                    const size_t m = std::min(fit, n - done);
+                    if (m == 1) {
+                        ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+                    } else {
+                        ck(cudaMemcpy2D(cur, dpitch, s + done * spitch, spitch, width, m, kind), what);
+                    }
+                    done += m;
+                    continue;
+                }
+            }
+            ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+            ++done;
+        }
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        ck(cudaMemcpy(d + i * dpitch, s + i * spitch, width, kind), what);
+    }
+}
+
+// n rows of `width` bytes, dpitch apart at dst and spitch apart at src.
+// CUDA keeps native cudaMemcpy2D; HIP routes through copy_rows_2d_staged_1d to avoid ROCm/clr#301 (#554); Metal has
+// no cudaMemcpy2D and copies row-by-row if pitches differ.
+inline void copy_rows_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
+                         cudaMemcpyKind kind, const char* what) {
+    if (n == 0 || width == 0) return;
+    if (dpitch == width && spitch == width) {
+        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    copy_rows_2d_staged_1d(dst, dpitch, src, spitch, width, n, kind, what);
+#elif defined(STRATA_GPU_METAL)
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) {
+        ck(cudaMemcpy(d + i * dpitch, s + i * spitch, width, kind), what);
+    }
+#else
+    ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
+#endif
 }
 
 inline size_t pad(size_t n) { return (n + 255) & ~size_t(255); }
@@ -126,27 +324,46 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 // metadata, and a tensor is in the file that lists it.
 class Shards {
 public:
-    explicit Shards(const std::string& path) {
+    explicit Shards(const std::string& path, const std::vector<std::string>& extras = {},
+                    bool allow_missing_tail = false) {
         files_.push_back(std::make_unique<GgufFile>(path));
         paths_.push_back(path);
-        const MetaValue* no = files_[0]->get("split.no");
-        const MetaValue* count = files_[0]->get("split.count");
-        if (no && no->is_num() && no->u != 0)
-            throw std::runtime_error(path + " is not the first file of its model: give the one whose name ends in "
-                                            "-00001-of-...");
-        const int n = count && count->is_num() ? (int) count->u : 1;
-        if (n > 1) {
-            char tail[40];
-            std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
-            const size_t len = std::strlen(tail);
-            if (path.size() < len || path.compare(path.size() - len, len, tail) != 0)
-                throw std::runtime_error(path + " is the first of " + std::to_string(n) +
-                                         " files, and the others are found by its name: it must end in " + tail);
-            const std::string base = path.substr(0, path.size() - len);
-            for (int i = 2; i <= n; ++i) {
-                std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
-                files_.push_back(std::make_unique<GgufFile>(base + tail));
-                paths_.push_back(base + tail);
+        // --shard PATH (repeatable): renamed or metadata-stripped splits name their
+        // files directly; the split-metadata derivation does not run for them.
+        if (!extras.empty()) {
+            for (const auto& p : extras) {
+                files_.push_back(std::make_unique<GgufFile>(p));
+                paths_.push_back(p);
+            }
+        } else {
+            const MetaValue* no = files_[0]->get("split.no");
+            const MetaValue* count = files_[0]->get("split.count");
+            if (no && no->is_num() && no->u != 0)
+                throw std::runtime_error(path + " is not the first file of its model: give the one whose name ends in "
+                                                "-00001-of-...");
+            const int n = count && count->is_num() ? (int) count->u : 1;
+            if (n > 1) {
+                char tail[40];
+                std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
+                const size_t len = std::strlen(tail);
+                if (path.size() < len || path.compare(path.size() - len, len, tail) != 0) {
+                    if (!(allow_missing_tail && n == 2))
+                        throw std::runtime_error(path + " is the first of " + std::to_string(n) +
+                                                 " files, and the others are found by its name: it must end in " + tail);
+                } else {
+                    const std::string base = path.substr(0, path.size() - len);
+                    for (int i = 2; i <= n; ++i) {
+                        std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
+                        const std::string cand = base + tail;
+                        if (allow_missing_tail && i == n) {
+                            std::FILE* probe = std::fopen(cand.c_str(), "rb");
+                            if (!probe) continue;
+                            std::fclose(probe);
+                        }
+                        files_.push_back(std::make_unique<GgufFile>(cand));
+                        paths_.push_back(cand);
+                    }
+                }
             }
         }
         for (const auto& f : files_)
@@ -196,14 +413,15 @@ public:
     void each(F&& f) const {
         for (const auto& w : where_) f(*w.second.t);
     }
-    /// A tensor's byte count, after checking that its file holds that much.
-    size_t payload(const TensorInfo& t) const {
-        const GgufFile& g = *where_.at(t.name).file;
+    /// A tensor's byte count in a given GgufFile, after checking that the file holds that much.
+    static size_t tensor_payload(const GgufFile& g, const TensorInfo& t) {
         const uint64_t bytes = tensor_payload_bytes(t), room = g.file_size() - g.data_start();
         if (bytes == 0 || t.offset > room || bytes > room - t.offset)
             throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " does not fit its file");
         return (size_t) bytes;
     }
+    /// A tensor's byte count, after checking that its file holds that much.
+    size_t payload(const TensorInfo& t) const { return tensor_payload(*where_.at(t.name).file, t); }
 
 private:
     struct Where {

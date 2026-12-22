@@ -1,0 +1,153 @@
+2026-12-12T07:53:43+00:00 <host> run-groot-q4_k_m.sh[236876]: loading the model (the first start takes a minute or two) ...
+2026-12-12T07:53:43+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T07:53:51+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 1 s (64.8 tok/s) (length, cancel=False), expert cache 90.6% hit
+2026-12-12T07:53:52+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 1 tokens in 1 s (no speed) (length, cancel=False), expert cache 82.4% hit
+2026-12-12T07:53:53+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 452 of 906 tokens, 1 s so far
+2026-12-12T07:53:53+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 1 tokens in 1 s (no speed) (length, cancel=False), expert cache 75.8% hit
+2026-12-12T07:53:55+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 1,027 of 1,028 tokens, 1 s so far
+2026-12-12T07:53:55+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 8 tokens in 1 s (65.7 tok/s) (length, cancel=False), expert cache 96.6% hit
+2026-12-12T07:53:56+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 9 of max 100 tokens, 36.0 tok/s, 1 s
+2026-12-12T07:53:57+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (101.0 tok/s) (length, cancel=False), expert cache 97.2% hit
+2026-12-12T07:53:58+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 8 of max 100 tokens, 32.0 tok/s, 1 s
+2026-12-12T07:53:59+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 86 of max 100 tokens, 74.9 tok/s, 2 s
+2026-12-12T07:53:59+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (77.8 tok/s) (length, cancel=False), expert cache 95.7% hit
+2026-12-12T07:54:00+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 12 of max 100 tokens, 48.0 tok/s, 1 s
+2026-12-12T07:54:01+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 93 of max 100 tokens, 82.4 tok/s, 2 s
+2026-12-12T07:54:01+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (83.3 tok/s) (length, cancel=False), expert cache 93.8% hit
+2026-12-12T07:54:02+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 9 of max 100 tokens, 36.0 tok/s, 1 s
+2026-12-12T07:54:03+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (117.6 tok/s) (length, cancel=False), expert cache 96.1% hit
+2026-12-12T07:54:04+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 10 of max 100 tokens, 40.0 tok/s, 1 s
+2026-12-12T07:54:05+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (88.2 tok/s) (length, cancel=False), expert cache 97.2% hit
+2026-12-12T07:54:06+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 8 of max 100 tokens, 32.0 tok/s, 1 s
+2026-12-12T07:54:07+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 96 of max 100 tokens, 85.1 tok/s, 2 s
+2026-12-12T07:54:07+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (86.0 tok/s) (length, cancel=False), expert cache 96.4% hit
+2026-12-12T07:54:08+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 7 of max 100 tokens, 28.0 tok/s, 1 s
+2026-12-12T07:54:09+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (114.0 tok/s) (length, cancel=False), expert cache 95.6% hit
+2026-12-12T07:54:10+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 11 of max 100 tokens, 44.0 tok/s, 1 s
+2026-12-12T07:54:11+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (87.8 tok/s) (length, cancel=False), expert cache 96.8% hit
+2026-12-12T07:54:12+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 6 of max 100 tokens, 24.0 tok/s, 1 s
+2026-12-12T07:54:13+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 96 of max 100 tokens, 90.1 tok/s, 2 s
+2026-12-12T07:54:13+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 100 tokens in 2 s (90.2 tok/s) (length, cancel=False), expert cache 96.2% hit
+2026-12-12T07:54:14+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 980 of 4,019 tokens, 1 s so far
+2026-12-12T07:54:15+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 2,940 of 4,019 tokens, 2 s so far
+2026-12-12T07:54:16+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 3 s (61.9 tok/s) (length, cancel=False), expert cache 97.6% hit
+2026-12-12T07:54:17+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 784 of 4,019 tokens, 1 s so far
+2026-12-12T07:54:18+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 2,744 of 4,019 tokens, 2 s so far
+2026-12-12T07:54:20+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 3 s (63.6 tok/s) (length, cancel=False), expert cache 99.2% hit
+2026-12-12T07:54:21+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 784 of 4,019 tokens, 1 s so far
+2026-12-12T07:54:22+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 2,744 of 4,019 tokens, 2 s so far
+2026-12-12T07:54:23+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 3 s (66.6 tok/s) (length, cancel=False), expert cache 99.4% hit
+2026-12-12T07:54:24+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 783 of 16,058 tokens, 1 s so far
+2026-12-12T07:54:26+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 2,741 of 16,058 tokens, 3 s so far
+2026-12-12T07:54:27+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,307 of 16,058 tokens, 4 s so far
+2026-12-12T07:54:28+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 5,874 of 16,058 tokens, 5 s so far
+2026-12-12T07:54:30+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,441 of 16,058 tokens, 7 s so far
+2026-12-12T07:54:31+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,007 of 16,058 tokens, 8 s so far
+2026-12-12T07:54:32+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,574 of 16,058 tokens, 9 s so far
+2026-12-12T07:54:33+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,140 of 16,058 tokens, 10 s so far
+2026-12-12T07:54:34+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 13,707 of 16,058 tokens, 11 s so far
+2026-12-12T07:54:36+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 15,273 of 16,058 tokens, 13 s so far
+2026-12-12T07:54:37+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 14 s (55.1 tok/s) (length, cancel=False), expert cache 98.2% hit
+2026-12-12T07:54:38+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 783 of 16,058 tokens, 2 s so far
+2026-12-12T07:54:40+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 2,741 of 16,058 tokens, 3 s so far
+2026-12-12T07:54:41+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,307 of 16,058 tokens, 4 s so far
+2026-12-12T07:54:42+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 5,874 of 16,058 tokens, 6 s so far
+2026-12-12T07:54:43+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,441 of 16,058 tokens, 7 s so far
+2026-12-12T07:54:45+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,007 of 16,058 tokens, 8 s so far
+2026-12-12T07:54:46+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,574 of 16,058 tokens, 9 s so far
+2026-12-12T07:54:47+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,140 of 16,058 tokens, 10 s so far
+2026-12-12T07:54:48+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 13,707 of 16,058 tokens, 11 s so far
+2026-12-12T07:54:49+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 15,273 of 16,058 tokens, 13 s so far
+2026-12-12T07:54:51+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 14 s (55.0 tok/s) (length, cancel=False), expert cache 99.4% hit
+2026-12-12T07:54:52+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 391 of 16,058 tokens, 1 s so far
+2026-12-12T07:54:53+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 1,566 of 16,058 tokens, 2 s so far
+2026-12-12T07:54:54+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 3,133 of 16,058 tokens, 4 s so far
+2026-12-12T07:54:55+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,699 of 16,058 tokens, 5 s so far
+2026-12-12T07:54:57+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 6,266 of 16,058 tokens, 6 s so far
+2026-12-12T07:54:58+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,832 of 16,058 tokens, 7 s so far
+2026-12-12T07:54:59+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,399 of 16,058 tokens, 8 s so far
+2026-12-12T07:55:00+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,965 of 16,058 tokens, 10 s so far
+2026-12-12T07:55:01+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,532 of 16,058 tokens, 11 s so far
+2026-12-12T07:55:03+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 14,098 of 16,058 tokens, 12 s so far
+2026-12-12T07:55:04+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 15,665 of 16,058 tokens, 13 s so far
+2026-12-12T07:55:04+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 14 s (56.4 tok/s) (length, cancel=False), expert cache 99.8% hit
+2026-12-12T07:55:06+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 304 of 609 tokens, 1 s so far
+2026-12-12T07:55:06+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 40 tokens in 2 s (99.4 tok/s) (stop, cancel=False), expert cache 69.8% hit
+2026-12-12T07:55:08+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 1,463 of 4,136 tokens, 1 s so far
+2026-12-12T07:55:09+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 3,187 of 4,136 tokens, 2 s so far
+2026-12-12T07:55:10+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 64 tokens in 4 s (92.0 tok/s) (stop, cancel=False), expert cache 98.5% hit
+2026-12-12T07:55:11+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,656 of 5,795 tokens, 1 s so far
+2026-12-12T07:55:13+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 62 tokens in 3 s (90.4 tok/s) (stop, cancel=False), expert cache 99.2% hit
+2026-12-12T07:55:14+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 6,363 of 9,159 tokens, 1 s so far
+2026-12-12T07:55:15+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,596 of 9,159 tokens, 2 s so far
+2026-12-12T07:55:16+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 8,911 of 9,159 tokens, 3 s so far
+2026-12-12T07:55:17+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 59 tokens in 4 s (86.4 tok/s) (stop, cancel=False), expert cache 99.4% hit
+2026-12-12T07:55:19+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,710 of 12,014 tokens, 1 s so far
+2026-12-12T07:55:20+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,826 of 12,014 tokens, 2 s so far
+2026-12-12T07:55:21+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 11,943 of 12,014 tokens, 4 s so far
+2026-12-12T07:55:21+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 47 tokens in 4 s (84.6 tok/s) (stop, cancel=False), expert cache 99.6% hit
+2026-12-12T07:55:23+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,445 of 15,006 tokens, 1 s so far
+2026-12-12T07:55:24+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 13,469 of 15,006 tokens, 2 s so far
+2026-12-12T07:55:25+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 14,639 of 15,006 tokens, 4 s so far
+2026-12-12T07:55:26+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 64 tokens in 5 s (83.0 tok/s) (length, cancel=False), expert cache 97.9% hit
+2026-12-12T07:55:27+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 608 of 609 tokens, 1 s so far
+2026-12-12T07:55:28+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 8 tokens in 1 s (84.7 tok/s) (stop, cancel=False), expert cache 46.1% hit
+2026-12-12T07:55:29+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 1,455 of 4,104 tokens, 1 s so far
+2026-12-12T07:55:30+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 3,163 of 4,104 tokens, 2 s so far
+2026-12-12T07:55:31+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 53 tokens in 4 s (102.0 tok/s) (stop, cancel=False), expert cache 99.9% hit
+2026-12-12T07:55:32+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,661 of 5,752 tokens, 1 s so far
+2026-12-12T07:55:34+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 56 tokens in 3 s (85.9 tok/s) (stop, cancel=False), expert cache 99.8% hit
+2026-12-12T07:55:35+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 6,319 of 9,110 tokens, 1 s so far
+2026-12-12T07:55:36+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,550 of 9,110 tokens, 2 s so far
+2026-12-12T07:55:37+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 8,862 of 9,110 tokens, 3 s so far
+2026-12-12T07:55:38+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 52 tokens in 4 s (88.6 tok/s) (stop, cancel=False), expert cache 99.9% hit
+2026-12-12T07:55:40+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,659 of 11,958 tokens, 1 s so far
+2026-12-12T07:55:41+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,773 of 11,958 tokens, 3 s so far
+2026-12-12T07:55:42+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 11,887 of 11,958 tokens, 4 s so far
+2026-12-12T07:55:42+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 46 tokens in 4 s (90.2 tok/s) (stop, cancel=False), expert cache 99.8% hit
+2026-12-12T07:55:44+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,389 of 14,949 tokens, 1 s so far
+2026-12-12T07:55:45+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 13,412 of 14,949 tokens, 3 s so far
+2026-12-12T07:55:46+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 14,582 of 14,949 tokens, 4 s so far
+2026-12-12T07:55:47+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 64 tokens in 5 s (89.0 tok/s) (length, cancel=False), expert cache 99.5% hit
+2026-12-12T07:55:48+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 608 of 609 tokens, 1 s so far
+2026-12-12T07:55:49+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 45 tokens in 2 s (97.5 tok/s) (stop, cancel=False), expert cache 76.0% hit
+2026-12-12T07:55:50+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 1,464 of 4,141 tokens, 1 s so far
+2026-12-12T07:55:52+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 3,190 of 4,141 tokens, 3 s so far
+2026-12-12T07:55:53+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 55 tokens in 4 s (87.8 tok/s) (stop, cancel=False), expert cache 99.7% hit
+2026-12-12T07:55:54+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 4,699 of 5,791 tokens, 1 s so far
+2026-12-12T07:55:56+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 60 tokens in 3 s (93.3 tok/s) (stop, cancel=False), expert cache 99.8% hit
+2026-12-12T07:55:57+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 6,359 of 9,153 tokens, 1 s so far
+2026-12-12T07:55:58+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 7,591 of 9,153 tokens, 2 s so far
+2026-12-12T07:55:59+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 8,905 of 9,153 tokens, 3 s so far
+2026-12-12T07:56:00+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 62 tokens in 4 s (99.2 tok/s) (stop, cancel=False), expert cache 99.9% hit
+2026-12-12T07:56:01+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 9,704 of 12,011 tokens, 2 s so far
+2026-12-12T07:56:02+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 10,822 of 12,011 tokens, 3 s so far
+2026-12-12T07:56:03+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 11,940 of 12,011 tokens, 4 s so far
+2026-12-12T07:56:04+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 46 tokens in 4 s (84.7 tok/s) (stop, cancel=False), expert cache 100.0% hit
+2026-12-12T07:56:05+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 12,515 of 15,002 tokens, 1 s so far
+2026-12-12T07:56:07+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 13,465 of 15,002 tokens, 2 s so far
+2026-12-12T07:56:08+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 14,635 of 15,002 tokens, 4 s so far
+2026-12-12T07:56:09+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 64 tokens in 5 s (88.6 tok/s) (length, cancel=False), expert cache 99.7% hit
+2026-12-12T07:56:10+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] reading the prompt: 62 of 62 tokens, 1 s so far
+2026-12-12T07:56:11+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 81 of max 128 tokens, 80.0 tok/s, 2 s
+2026-12-12T07:56:11+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 3 s (84.3 tok/s) (length, cancel=False), expert cache 97.2% hit
+2026-12-12T07:56:12+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 3 of max 128 tokens, 12.0 tok/s, 1 s
+2026-12-12T07:56:13+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 83 of max 128 tokens, 79.5 tok/s, 2 s
+2026-12-12T07:56:14+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 3 s (81.8 tok/s) (length, cancel=False), expert cache 97.2% hit
+2026-12-12T07:56:15+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 7 of max 128 tokens, 28.0 tok/s, 1 s
+2026-12-12T07:56:16+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 87 of max 128 tokens, 81.7 tok/s, 2 s
+2026-12-12T07:56:16+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 2 s (87.8 tok/s) (length, cancel=False), expert cache 97.7% hit
+2026-12-12T07:56:17+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 3 of max 128 tokens, 12.0 tok/s, 1 s
+2026-12-12T07:56:18+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 86 of max 128 tokens, 82.1 tok/s, 2 s
+2026-12-12T07:56:19+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 3 s (78.6 tok/s) (length, cancel=False), expert cache 97.6% hit
+2026-12-12T07:56:20+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 4 of max 128 tokens, 16.0 tok/s, 1 s
+2026-12-12T07:56:21+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 91 of max 128 tokens, 84.7 tok/s, 2 s
+2026-12-12T07:56:21+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 2 s (82.8 tok/s) (length, cancel=False), expert cache 97.9% hit
+2026-12-12T07:56:22+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 5 of max 128 tokens, 20.0 tok/s, 1 s
+2026-12-12T07:56:23+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] answering: 91 of max 128 tokens, 84.3 tok/s, 2 s
+2026-12-12T07:56:24+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 128 tokens in 2 s (84.9 tok/s) (length, cancel=False), expert cache 97.8% hit
+2026-12-12T07:56:24+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] stopping (Ctrl+C again to end the engine at once) ...
+2026-12-12T07:56:25+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] stopped

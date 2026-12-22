@@ -1,0 +1,220 @@
+2026-12-08T10:23:34 rerun sequence start
+2026-12-08T10:55:46 sha256 original shard 1 c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+2026-12-08T10:55:46 sha256 grafted shard 1 df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+2026-12-08T10:55:46 start A1; 206 MiB, 0 %, 31, 7.37 W; MemAvail 50876 MiB
+2026-12-08T10:55:48 prewarm start
+2026-12-08T10:57:01 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 73 s (323 MB/s)
+2026-12-08T10:57:35 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 34 s (326 MB/s)
+2026-12-08T10:57:36 standby normal 22.9 GB, standby reserve 26.7 GB, available 50,848 MB
+2026-12-08T10:57:36 server pid 27468
+2026-12-08T10:58:22 loaded in 45 s; 11173 MiB, 6 %, 32, 8.16 W; MemAvail 48237 MiB
+2026-12-08T10:59:06 == outcmp
+2026-12-08T11:00:55 outcmp exit 0
+2026-12-08T11:00:55 == chatlong
+2026-12-08T11:03:48 chatlong exit 0
+2026-12-08T11:03:48 == strata_bench
+2026-12-08T11:07:14 strata_bench exit 0
+2026-12-08T11:07:14 == needle
+2026-12-08T11:09:32 needle exit 0
+2026-12-08T11:09:32 == needle-ladder
+2026-12-08T11:11:07 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 17192 (child process of PID 26756) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 26756 (child process of PID 28600) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 28600 (child process of PID 27468) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 27468 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T11:12:12 server stopped; leftover engine: 
+2026-12-08T11:12:12 206 MiB, 0 %, 48, 8.34 W; done A1 stop=0
+2026-12-08T11:12:12 arm A1 exit 0
+2026-12-08T11:12:32 start B1; 206 MiB, 0 %, 48, 8.45 W; MemAvail 50876 MiB
+2026-12-08T11:12:34 prewarm start
+2026-12-08T11:13:36 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 61 s (384 MB/s)
+2026-12-08T11:14:09 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 33 s (329 MB/s)
+2026-12-08T11:14:10 standby normal 22.7 GB, standby reserve 26.9 GB, available 50,872 MB
+2026-12-08T11:14:10 server pid 32040
+2026-12-08T11:14:46 loaded in 36 s; 11173 MiB, 0 %, 45, 8.83 W; MemAvail 45246 MiB
+2026-12-08T11:15:22 == outcmp
+2026-12-08T11:16:53 outcmp exit 0
+2026-12-08T11:16:53 == chatlong
+2026-12-08T11:19:41 chatlong exit 0
+2026-12-08T11:19:41 == strata_bench
+2026-12-08T11:23:02 strata_bench exit 0
+2026-12-08T11:23:02 == needle
+2026-12-08T11:25:18 needle exit 0
+2026-12-08T11:25:18 == needle-ladder
+2026-12-08T11:26:53 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 26092 (child process of PID 26672) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 26672 (child process of PID 35492) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 35492 (child process of PID 32040) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 32040 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T11:27:57 server stopped; leftover engine: 
+2026-12-08T11:27:57 206 MiB, 0 %, 48, 8.30 W; done B1 stop=0
+2026-12-08T11:27:57 arm B1 exit 0
+2026-12-08T11:28:18 start A2; 206 MiB, 1 %, 48, 8.34 W; MemAvail 50843 MiB
+2026-12-08T11:28:20 prewarm start
+2026-12-08T11:29:32 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 72 s (327 MB/s)
+2026-12-08T11:30:05 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 34 s (328 MB/s)
+2026-12-08T11:30:06 standby normal 22.7 GB, standby reserve 26.9 GB, available 50,839 MB
+2026-12-08T11:30:06 server pid 12504
+2026-12-08T11:30:51 loaded in 44 s; 11173 MiB, 0 %, 44, 7.90 W; MemAvail 44440 MiB
+2026-12-08T11:31:35 == outcmp
+2026-12-08T11:33:34 outcmp exit 0
+2026-12-08T11:33:34 == chatlong
+2026-12-08T11:36:35 chatlong exit 0
+2026-12-08T11:36:35 == strata_bench
+2026-12-08T11:40:01 strata_bench exit 0
+2026-12-08T11:40:01 == needle
+2026-12-08T11:42:27 needle exit 0
+2026-12-08T11:42:27 == needle-ladder
+2026-12-08T11:44:02 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 33604 (child process of PID 21124) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 21124 (child process of PID 29684) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 29684 (child process of PID 12504) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 12504 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T11:45:07 server stopped; leftover engine: 
+2026-12-08T11:45:07 206 MiB, 0 %, 48, 8.10 W; done A2 stop=0
+2026-12-08T11:45:07 arm A2 exit 0
+2026-12-08T11:45:27 start B2; 206 MiB, 1 %, 48, 8.31 W; MemAvail 50935 MiB
+2026-12-08T11:45:29 prewarm start
+2026-12-08T11:46:45 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 76 s (311 MB/s)
+2026-12-08T11:47:22 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 37 s (297 MB/s)
+2026-12-08T11:47:23 standby normal 22.7 GB, standby reserve 27.0 GB, available 50,930 MB
+2026-12-08T11:47:23 server pid 35064
+2026-12-08T11:47:59 loaded in 36 s; 11173 MiB, 0 %, 44, 8.13 W; MemAvail 44218 MiB
+2026-12-08T11:48:49 == outcmp
+2026-12-08T11:50:19 outcmp exit 0
+2026-12-08T11:50:19 == chatlong
+2026-12-08T11:53:08 chatlong exit 0
+2026-12-08T11:53:08 == strata_bench
+2026-12-08T11:56:35 strata_bench exit 0
+2026-12-08T11:56:35 == needle
+2026-12-08T11:58:50 needle exit 0
+2026-12-08T11:58:50 == needle-ladder
+2026-12-08T12:00:26 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 22700 (child process of PID 20380) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 20380 (child process of PID 25772) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 25772 (child process of PID 35064) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 35064 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T12:01:30 server stopped; leftover engine: 
+2026-12-08T12:01:30 206 MiB, 1 %, 48, 8.28 W; done B2 stop=0
+2026-12-08T12:01:30 arm B2 exit 0
+2026-12-08T12:01:50 start A3; 206 MiB, 1 %, 48, 8.35 W; MemAvail 50905 MiB
+2026-12-08T12:01:52 prewarm start
+2026-12-08T12:03:04 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 71 s (330 MB/s)
+2026-12-08T12:03:37 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 33 s (329 MB/s)
+2026-12-08T12:03:38 standby normal 22.7 GB, standby reserve 26.9 GB, available 50,902 MB
+2026-12-08T12:03:38 server pid 19532
+2026-12-08T12:04:26 loaded in 48 s; 11173 MiB, 0 %, 44, 7.87 W; MemAvail 44844 MiB
+2026-12-08T12:05:23 == outcmp
+2026-12-08T12:07:07 outcmp exit 0
+2026-12-08T12:07:07 == chatlong
+2026-12-08T12:09:49 chatlong exit 0
+2026-12-08T12:09:49 == strata_bench
+2026-12-08T12:13:11 strata_bench exit 0
+2026-12-08T12:13:11 == needle
+2026-12-08T12:15:27 needle exit 0
+2026-12-08T12:15:27 == needle-ladder
+2026-12-08T12:17:03 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 34812 (child process of PID 8000) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 8000 (child process of PID 11924) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 11924 (child process of PID 19532) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 19532 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T12:18:07 server stopped; leftover engine: 
+2026-12-08T12:18:07 206 MiB, 0 %, 48, 8.29 W; done A3 stop=0
+2026-12-08T12:18:07 arm A3 exit 0
+2026-12-08T12:18:27 start B3; 206 MiB, 0 %, 48, 8.42 W; MemAvail 50876 MiB
+2026-12-08T12:18:29 prewarm start
+2026-12-08T12:19:36 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 67 s (352 MB/s)
+2026-12-08T12:20:10 prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 33 s (329 MB/s)
+2026-12-08T12:20:11 standby normal 22.6 GB, standby reserve 27.0 GB, available 50,860 MB
+2026-12-08T12:20:11 server pid 33864
+2026-12-08T12:20:47 loaded in 36 s; 11173 MiB, 0 %, 46, 8.66 W; MemAvail 45446 MiB
+2026-12-08T12:21:22 == outcmp
+2026-12-08T12:22:51 outcmp exit 0
+2026-12-08T12:22:51 == chatlong
+2026-12-08T12:25:40 chatlong exit 0
+2026-12-08T12:25:40 == strata_bench
+2026-12-08T12:28:56 strata_bench exit 0
+2026-12-08T12:28:56 == needle
+2026-12-08T12:31:14 needle exit 0
+2026-12-08T12:31:14 == needle-ladder
+2026-12-08T12:32:49 needle-ladder exit 0
+taskkill.exe : ERROR: The process with PID 25724 (child process of PID 8884) could not be 
+terminated.
+At D:<inference>/job-mtpgraft-20261207\scripts\mtp-bench2.ps1:88 char:26
++ if(-not $srv.HasExited){ & taskkill.exe /PID $srv.Id /T | Out-Null; i ...
++                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: The proc... be terminated.:String) [], Remote 
+   Exception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Reason: This process can only be terminated forcefully (with /F option).
+ERROR: The process with PID 8884 (child process of PID 6808) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 6808 (child process of PID 33864) could not be terminated.
+Reason: One or more child processes of this process were still running.
+ERROR: The process with PID 33864 (child process of PID 28528) could not be terminated.
+Reason: One or more child processes of this process were still running.
+2026-12-08T12:33:54 server stopped; leftover engine: 
+2026-12-08T12:33:54 206 MiB, 0 %, 48, 8.20 W; done B3 stop=0
+2026-12-08T12:33:54 arm B3 exit 0
+2026-12-08T12:34:14 RERUN SEQUENCE DONE

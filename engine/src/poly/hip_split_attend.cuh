@@ -21,9 +21,9 @@ constexpr int kThreads = 256;   // 8 waves of 32
 constexpr int kPad = 260;       // a row of the tile in LDS: 256 codes and 4 more, so a lane a row reads without bank conflicts
 constexpr int kMaxRows = 4;     // tokens a launch: 8 x 4 = 32 queries
 
-/// STRATA_HIP_SPLIT_ATTEND: 0 off, 1 the scores with fp32 queries (the old kernels' numbers to float rounding), 2 with the queries rounded to int8 in
-/// blocks of 32 values (as llama.cpp does for q8 caches): the scores are integer dot products, about 1e-3 off the fp32 ones.
-inline int mode(const char* v) { return v == nullptr ? 0 : std::atoi(v); }
+/// STRATA_HIP_SPLIT_ATTEND: 0 off, 1 (default on HIP) the scores with fp32 queries (the old kernels' numbers to float rounding),
+/// 2 with the queries rounded to int8 in blocks of 32 values (as llama.cpp does for q8 caches): the scores are integer dot products, about 1e-3 off the fp32 ones.
+inline int mode(const char* v) { return (v == nullptr || v[0] == '\0') ? 1 : std::atoi(v); }
 inline bool requested(const char* v) { return mode(v) != 0; }
 
 // CUDA's signed __dp4a.  Navi 10 (gfx1010: wave32, no dot instructions) selects and sign-extends the bytes with SDWA; elsewhere the
@@ -50,6 +50,22 @@ inline bool fits(int dim, int n_head, int kv_heads, int keys, int rows, int wind
     const int c = rows < kMaxRows ? rows : kMaxRows;
     const size_t blocks = (size_t(keys) + kKeys - 1) / kKeys;
     return part_floats >= size_t(c) * n_head * blocks * (kDim + 2);
+}
+
+__device__ __forceinline__ float sa_dpp_xor_f(float v, int offset) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    int bits = __float_as_int(v);
+    int res;
+    if (offset == 1) res = __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, false);
+    else if (offset == 2) res = __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, false);
+    else if (offset == 4) res = __builtin_amdgcn_update_dpp(bits, bits, 0x164, 0xF, 0xF, false);
+    else if (offset == 8) res = __builtin_amdgcn_update_dpp(bits, bits, 0x168, 0xF, 0xF, false);
+    else res = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xFEDCBA98u, false, false);
+    return __int_as_float(res);
+#else
+    return __shfl_xor(v, offset, 32);
+#endif
 }
 
 // QG groups of 4 queries (8 x tokens padded up to 8, 16 or 32 queries): a tile of 32 * 8 / QG keys, a wave a (query group, 32 keys) in the scores.
@@ -210,7 +226,7 @@ split_q8(const float* __restrict__ q, const int8_t* __restrict__ kc, const uint1
 #pragma unroll
             for (int i = 0; i < TILE / 32; ++i) { sv[i] = S[qi * (TILE + 1) + lane + 32 * i]; tmax = fmaxf(tmax, sv[i]); }
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, o, 32));
+            for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, sa_dpp_xor_f(tmax, o));
             const float m_new = fmaxf(m_run[u], tmax);
             const float a = (m_new == -INFINITY) ? 1.0f : expf(m_run[u] - m_new);   // m_run = -inf: 0
             float psum = 0.0f;
@@ -221,7 +237,7 @@ split_q8(const float* __restrict__ q, const int8_t* __restrict__ kc, const uint1
                 psum += e;
             }
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor(psum, o, 32);
+            for (int o = 16; o > 0; o >>= 1) psum += sa_dpp_xor_f(psum, o);
             l_run[u] = l_run[u] * a + psum;
             m_run[u] = m_new;
             if (lane == 0) alpha[qi] = a;

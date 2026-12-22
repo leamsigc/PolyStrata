@@ -22,6 +22,8 @@ protected:
     void check_draft_block() override;
     size_t recurrent_floats() const override;
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void alloc_caches() override;
@@ -41,6 +43,8 @@ protected:
     const Names* meta_alias(const char* key) const override;
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
     struct Block {
         bool dsa = false;
@@ -68,6 +72,7 @@ private:
     void dsa_store(Block& B, int64_t pos, int n);
     void dsa_select(Block& B, int64_t pos, int first, int n);
     void dense_ffn(Block& B, int il, int n);
+    void save_block_extra(const Block& B, int64_t pos, uint8_t* dst);
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
 

@@ -1,0 +1,19 @@
+02:19:19 == start (job <job-dir>)
+02:19:29 package check: help exit 2; missing DLLs: 0; same 252/252
+02:19:30 GPU idle check: dedicated VRAM in use 565 MiB
+02:19:30 == load: run-qwen4-ud-q4_k_xl.bat
+02:19:38 loaded in 8 s (wall, from start of the run script)
+02:19:41 card check: chat answered (ready, 391)
+02:19:41 == strata_bench
+02:28:26 strata_bench exit 0
+02:28:26 == needle-32k
+02:33:31 needle-32k exit 0
+02:33:31 == polystrata-benchmark-run1
+02:34:40 polystrata-benchmark-run1 exit 0
+02:34:40 == polystrata-benchmark-run2
+02:34:59 polystrata-benchmark-run2 exit 0
+02:34:59 == polystrata-benchmark-run3
+02:35:19 polystrata-benchmark-run3 exit 0
+02:35:19 == needle-ladder
+02:43:13 needle-ladder exit 0
+02:43:19 == job finished (stop=False); server stopped; VRAM after 565 MiB

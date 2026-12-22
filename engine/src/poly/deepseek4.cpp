@@ -3,6 +3,7 @@
 #include "deepseek4.hpp"
 
 #include "runtime.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "strata/quant/types.hpp"
@@ -41,6 +42,7 @@ Rope make_rope(float base, int n_rot, float freq_scale, float ext_factor, int n_
 // row, its rows).  A position before the sequence's start has no run.
 template <class F>
 void ring_runs(int64_t pos, int keep, int ring, F&& f) {
+    if (ring <= 0 || keep <= 0) return;
     for (int64_t p = std::max<int64_t>(0, pos - keep); p < pos;) {
         const int64_t at = p % ring, m = std::min<int64_t>(pos - p, ring - at);
         f((size_t) (p - (pos - keep)), (size_t) at, (size_t) m);
@@ -447,7 +449,7 @@ void DeepSeek4::route(int il, const float* logits, int32_t token, int* ids, floa
 bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     if (!B.by_token.empty()) return false;
-    route_rows(rl_, n_expert_, n_used_, n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 
@@ -497,13 +499,7 @@ size_t DeepSeek4::extra_bytes() const {
     return b;
 }
 
-// A layer's part, behind the recurrent state (which this architecture has none of) and the layers before it.  A
-// position before the sequence's start leaves zeros.
-void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
-    dst += state_n_ * sizeof(float);
-    for (int j = 0; j < il; ++j) dst += layer_extra(blocks_[(size_t) j]);
-    const Block& B = blocks_[(size_t) il];
-    if (!B.raw) return;
+void DeepSeek4::save_layer_extra(const Block& B, int64_t pos, uint8_t* dst) {
     const size_t raw_row = (size_t) head_dim_ * sizeof(uint16_t);
     std::memset(dst, 0, layer_extra(B));
     ring_runs(pos, window_, raw_ring_, [&](size_t slot, size_t at, size_t m) {
@@ -526,13 +522,44 @@ void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
     }
 }
 
+// A layer's part, behind the recurrent state (which this architecture has none of) and the layers before it.  A
+// position before the sequence's start leaves zeros.
+void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
+    dst += state_n_ * sizeof(float);
+    for (int j = 0; j < il; ++j) dst += layer_extra(blocks_[(size_t) j]);
+    const Block& B = blocks_[(size_t) il];
+    if (!B.raw) return;
+    save_layer_extra(B, pos, dst);
+}
+
+void DeepSeek4::save_extra_only(uint8_t* dst) {
+    if (!dst || extra_bytes() == 0) return;
+    for (const Block& B : blocks_) {
+        if (!B.raw) continue;
+        save_layer_extra(B, pos_, dst);
+        dst += layer_extra(B);
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool DeepSeek4::burst_needs_extra(int t) const {
+    if (extra_bytes() == 0 || t <= 0) return false;
+    if (swa_burst_needs_extra(pos_, t, raw_ring_, window_)) return true;
+    for (const Block& B : blocks_) {
+        if (!B.raw || (!B.comp.dim && !B.idx.dim)) continue;
+        if (swa_burst_needs_extra(pos_, t, B.ring, keep_rows(B))) return true;
+    }
+    return false;
+}
+
 void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
     const size_t raw_row = (size_t) head_dim_ * sizeof(uint16_t);
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.raw) continue;
         ring_runs(pos, window_, raw_ring_, [&](size_t slot, size_t at, size_t m) {
-            ck(cudaMemcpy((uint8_t*) B.raw + at * raw_row, src + slot * raw_row, m * raw_row, cudaMemcpyHostToDevice),
-               "load state");
+            h2d((uint8_t*) B.raw + at * raw_row, src + slot * raw_row, m * raw_row);
+            copied = true;
         });
         src += (size_t) window_ * raw_row;
         for (const Squeeze* S : {&B.comp, &B.idx}) {
@@ -540,13 +567,14 @@ void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
             const size_t row = (size_t) S->width * sizeof(float);
             for (float* ring : {S->kv, S->score}) {
                 ring_runs(pos, keep_rows(B), B.ring, [&](size_t slot, size_t at, size_t m) {
-                    ck(cudaMemcpy((uint8_t*) ring + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice),
-                       "load state");
+                    h2d((uint8_t*) ring + at * row, src + slot * row, m * row);
+                    copied = true;
                 });
                 src += (size_t) keep_rows(B) * row;
             }
         }
     }
+    if (copied) sync_st("load state");
 }
 
 // A row: the compressed rows of the blocks it ends, which the row that ends a block has and the others have room
@@ -574,10 +602,9 @@ void DeepSeek4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             const size_t key = (size_t) width * sizeof(uint16_t);
             std::memset(dst, 0, (size_t) n * key);
             if (b1 > b0)
-                ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key, (size_t) r * key,
-                                (const uint8_t*) cache + (size_t) b0 * key, key, key, (size_t) (b1 - b0),
-                                cudaMemcpyDeviceToHost),
-                   "save rows");
+                copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key, (size_t) r * key,
+                             (const uint8_t*) cache + (size_t) b0 * key, key, key, (size_t) (b1 - b0),
+                             cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * key;
         }
     }
@@ -595,9 +622,8 @@ void DeepSeek4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
             if (!cache) continue;
             const size_t key = (size_t) width * sizeof(uint16_t);
             if (b1 > b0)
-                ck(cudaMemcpy2D((uint8_t*) cache + (size_t) b0 * key, key, src + (size_t) (b0 * r + r - 1 - from) * key,
-                                (size_t) r * key, key, (size_t) (b1 - b0), cudaMemcpyHostToDevice),
-                   "load rows");
+                copy_rows_2d((uint8_t*) cache + (size_t) b0 * key, key, src + (size_t) (b0 * r + r - 1 - from) * key,
+                             (size_t) r * key, key, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load rows");
             src += (size_t) count * key;
         }
     }

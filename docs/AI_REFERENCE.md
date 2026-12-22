@@ -42,6 +42,8 @@ The installer's `--family` names (`START-HERE.bat --help`). Each model's sizes, 
 | Ornith 1.5 122B (offered, not in the README's list) | `strata-poly` | `ornith122` | [ORNITH.md](ORNITH.md) |
 | Qwen3.6-35B-A3B on the Strata project's engine | `strata` | `qwen36-strata` | [QWEN36.md](QWEN36.md) |
 | Qwen4-35B-A3B (Windows/Linux CUDA & HIP; macOS Apple Silicon Metal) | `strata-poly` | `qwen4` | [qwen4.md](models/qwen4.md) |
+| Qwen4-35B-A3B GSQ-RCO, ISTA-DASLab's 2-3 bit builds of the same model | `strata-poly` | `qwen4-gsq` | [qwen4.md](models/qwen4.md#gsq-rco-builds---family-qwen4-gsq) |
+| Qwen4-35B-A3B GSQ-RCO Swift, UkisAI's fine-tune in the same builds | `strata-poly` | `qwen4-gsq-swift` | [qwen4.md](models/qwen4.md#swift-gsq-rco-builds---family-qwen4-gsq-swift) |
 
 Coder, Swift, Gyro, NVFP4 and OrcaRouter are Qwen3.8-Flash-Next variants, not separate models. `qwen36` and
 `qwen36-strata` are the same model on the two engines ([BACKENDS.md](BACKENDS.md#qwen36-on-two-engines)).
@@ -87,6 +89,8 @@ models of `strata-poly` are in the README's "Which model should I pick?" table a
 | Qwen3.6-35B-A3B | Unsloth, on `strata-poly` | `qwen36` | UD-Q3_K_M, UD-Q2_K_XL, UD-Q4_K_M |
 | Qwen3.6-35B-A3B | Unsloth, on the Strata project's engine | `qwen36-strata` | UD-Q4_K_XL, UD-Q6_K_XL, Q8_0 |
 | Qwen4-35B-A3B | Unsloth Dynamic, on `strata-poly` (CUDA, HIP & Apple Silicon Metal) | `qwen4` | UD-IQ2_XS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q6_K_XL, UD-Q8_K_XL (CUDA 13 & Apple Silicon Metal measured in [qwen4.md](models/qwen4.md); AMD HIP source-portable, hardware run pending) |
+| Qwen4-35B-A3B | ISTA-DASLab's GSQ-RCO builds, on `strata-poly` | `qwen4-gsq` | IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; sizes read from the pinned GGUF headers, not yet measured on our hardware ([qwen4.md](models/qwen4.md#gsq-rco-builds---family-qwen4-gsq)) |
+| Qwen4-35B-A3B | UkisAI's Swift fine-tune, in ISTA-DASLab's GSQ-RCO builds, on `strata-poly` | `qwen4-gsq-swift` | IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; sizes read from the pinned GGUF headers, not yet measured on our hardware ([qwen4.md](models/qwen4.md#swift-gsq-rco-builds---family-qwen4-gsq-swift)) |
 
 ## Hardware and sizing
 
@@ -97,7 +101,7 @@ does not imply that every model or feature works on it.
 | --- | --- |
 | NVIDIA RTX / CUDA | [INSTALL.md](INSTALL.md#what-you-need) |
 | AMD Radeon / HIP | [AMD_HIP.md](AMD_HIP.md); RX 6000 validation differs from newer cards |
-| Intel Arc / SYCL | [INTEL_ARC.md](INTEL_ARC.md); experimental (`--backend sycl`): Linux, built from source, Qwen3.8-Flash-Next only. [INTEL.md](INTEL.md) records source-port details |
+| Intel Arc / SYCL | [INTEL_ARC.md](INTEL_ARC.md); experimental (`--backend sycl`): Linux, built from source, Qwen3.8-Flash-Next only. Qwen3.6-35B-A3B runs on `strata-poly` built by hand (Arc B390 only; [INTEL.md](INTEL.md#qwen36-35b-a3b-on-strata-poly-experimental)). [INTEL.md](INTEL.md) records source-port details |
 | Apple Silicon / Metal | [MAC.md](MAC.md) |
 | AMD Ryzen AI Max / Strix Halo | [STRIX_HALO.md](STRIX_HALO.md) |
 | Multiple GPUs and older hardware | [MULTI_GPU.md](MULTI_GPU.md), [OLDER_GPUS.md](OLDER_GPUS.md) |

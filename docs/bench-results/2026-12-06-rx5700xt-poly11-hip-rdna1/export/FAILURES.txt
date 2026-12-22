@@ -1,0 +1,17 @@
+FAILURES (engine/tool results and stop rules) and script/harness events, kept separate.
+
+- none: the config loaded, every tool exited 0, no OOM/HIP/crash lines, no guard triggered.
+
+Windows events during the run (not engine failures; P11-qwen4-ud-q4kxl/journal/system.txt):
+- 02:23:48 local, Windows Error Reporting 1001 LiveKernelEvent 141: a queued report of the OLD dump WATCHDOG-20261204-0925.dmp
+  (the 2026-12-04 09:25 llama.cpp GPU timeout) being processed now. No new LiveKernelReports file and no display-driver (4101) or
+  amdkmdag event since this job started; the engine log has no error and every request answered.
+- 02:24:21 local, Windows Error Reporting 1001 RADAR_PRE_LEAK_64 for strata-poly.exe: Windows' memory-growth heuristic (the engine
+  maps the 36 GB model and keeps an 8 GiB conversation cache); not a crash, the process served to the end.
+- Skipped by the tools themselves (context 32768): strata_bench's 32K fresh prompt; needle ladder 48k and 60k.
+
+Script/harness events (before the measured job; no engine fault):
+- First two job starts stopped at the package check because of the job script, not the package: (1) PowerShell 5.1's Start-Process
+  did not report the exit code (handle not kept); (2) strata-poly --help was run without the config's lib_dirs (engine-poly/rocm/bin)
+  on PATH, so Windows reported 0xC0000135 (DLL not found); the server always puts lib_dirs first. Both fixed in run/bench-job.ps1;
+  the results folder was cleared and the job restarted from the beginning (no model load had happened).

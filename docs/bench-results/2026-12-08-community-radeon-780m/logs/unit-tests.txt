@@ -1,0 +1,25 @@
+test_malformed_lines_are_counted_and_skipped (test_logscope.MalformedLinesTest.test_malformed_lines_are_counted_and_skipped) ... ok
+test_nan_and_infinity_durations_are_invalid (test_logscope.MalformedLinesTest.test_nan_and_infinity_durations_are_invalid) ... ok
+test_strict_exit_code (test_logscope.MalformedLinesTest.test_strict_exit_code) ... ok
+test_strict_without_malformed_exits_zero (test_logscope.MalformedLinesTest.test_strict_without_malformed_exits_zero) ... ok
+test_aggregates_rounded_to_3_decimals (test_logscope.MetricsTest.test_aggregates_rounded_to_3_decimals) ... ok
+test_mean_and_errors (test_logscope.MetricsTest.test_mean_and_errors) ... ok
+test_p95_nearest_rank (test_logscope.MetricsTest.test_p95_nearest_rank) ... ok
+test_p95_single_record (test_logscope.MetricsTest.test_p95_single_record) ... ok
+test_service_filter (test_logscope.MetricsTest.test_service_filter) ... ok
+test_deterministic_service_ordering (test_logscope.OutputTest.test_deterministic_service_ordering) ... ok
+test_empty_input_returns_empty_services (test_logscope.OutputTest.test_empty_input_returns_empty_services) ... ok
+test_empty_selection (test_logscope.OutputTest.test_empty_selection) ... ok
+test_json_schema_keys (test_logscope.OutputTest.test_json_schema_keys) ... ok
+test_missing_input_file (test_logscope.OutputTest.test_missing_input_file) ... ok
+test_stdin (test_logscope.OutputTest.test_stdin) ... ok
+test_text_format (test_logscope.OutputTest.test_text_format) ... ok
+test_invalid_since_exits_nonzero (test_logscope.TimeFilterTest.test_invalid_since_exits_nonzero) ... ok
+test_offset_comparisons_use_instants (test_logscope.TimeFilterTest.test_offset_comparisons_use_instants) ... ok
+test_reversed_range_exits_nonzero (test_logscope.TimeFilterTest.test_reversed_range_exits_nonzero) ... ok
+test_since_inclusive_until_exclusive (test_logscope.TimeFilterTest.test_since_inclusive_until_exclusive) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.662s
+
+OK

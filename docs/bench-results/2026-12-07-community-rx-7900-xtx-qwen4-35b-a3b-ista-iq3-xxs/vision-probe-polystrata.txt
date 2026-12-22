@@ -1,0 +1,10 @@
+Vision probe, PolyStrata v0.2.20-poly.12 (test build 461eeedf), Qwen4-35B-A3B ISTA IQ3_XXS + mmproj BF16.
+Vision encoder: <home>/models/bin/strata-vision-hip (HIP build), started on the CPU by the server
+(engine log: "strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 0.4 s, on the CPU, 12 threads").
+Image: 720x240 PNG, white background, black text "QWEN4 VISION 4711" and "ISTA GSQ-RCO Testbild".
+Request: OpenAI /v1/chat/completions, one image_url data part, max_tokens 120, temperature 0.
+
+Result: correct. The reasoning trace reads: "Ich sehe zwei Zeilen: groß \"QWEN4 VISION 4711\" und kleiner
+\"ISTA GSQ-RCO Testbild\". Die Frage fragt nach \"Zahl und Text\" – die Zahl ist 471..." — the visible answer was cut by
+the 120-token cap while still writing ("Zahl: **47"). Image tokens: 223 prompt tokens in all; decode 167.5 tok/s,
+draft acceptance 60/91.

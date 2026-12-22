@@ -58,6 +58,8 @@ struct Caps {
 };
 inline Caps caps() { return Caps{}; }
 void* host_view(const void* device_pointer);
+/// GPU address of a live pinned host range on UMA, or nullptr for the copy path.
+void* metal_host_ptr(void* host, size_t bytes);
 
 Error get_last_error();
 Error peek_last_error();
@@ -117,6 +119,8 @@ Error event_elapsed_ms(float* ms, Event a, Event b);
 
 Error begin_capture(Stream s);
 Error end_capture(Stream s, Graph* g);
+/// Whether `s` is between begin_capture and end_capture (its dispatches are being recorded, not run).
+bool stream_capturing(Stream s);
 Error graph_node_count(Graph g, size_t* n);
 Error graph_instantiate(GraphExec* x, Graph g);
 inline Error graph_instantiate(GraphExec* x, Graph g, unsigned long long) { return graph_instantiate(x, g); }

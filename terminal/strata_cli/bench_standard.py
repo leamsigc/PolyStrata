@@ -34,6 +34,7 @@ from pathlib import Path
 
 from strata_cli import bench_facts as facts
 from strata_cli.bench import _private_mkdir, _write_new
+from strata_control.childenv import CREATE_NEW_PROCESS_GROUP, windows_no_window_kwargs
 from strata_control.profiles import ProfileError
 
 FORMAT = "strata-standard-benchmark"
@@ -676,12 +677,9 @@ def start_engine(ref: str, target: Target, log_path: Path, log, timeout_s: float
     root = Path(__file__).resolve().parents[1]
     command = [sys.executable, str(root / "strata.py"), "serve", "--profile", ref, "--quiet"]
     handle = open(log_path, "wb")
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT, **kwargs)
+    kwargs = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT,
+                            **kwargs, **windows_no_window_kwargs(CREATE_NEW_PROCESS_GROUP))
     proc._strata_log = handle                              # closed by stop_engine
     if os.name == "nt":
         # Windows has no process group to signal: the engine tree is put in a job object this run owns, which ends every process in it in one call
@@ -777,7 +775,8 @@ def stop_engine(proc) -> str | None:
                         pass
                 if proc.poll() is None:
                     try:
-                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60,
+                                              **windows_no_window_kwargs())
                         if done.returncode != 0 and proc.poll() is None:
                             said = (done.stderr or done.stdout or b"").decode("utf-8", errors="replace").strip()
                             problem = f"taskkill for process {proc.pid} failed (exit {done.returncode}){': ' + said[:200] if said else ''}"

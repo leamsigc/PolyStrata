@@ -4,6 +4,7 @@ without atiadlxx.dll every reader reports "unavailable" (ok() False, read() {}) 
 serve/test_telemetry_adl.py (Lip Wee Yeo)."""
 import os
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -35,7 +36,8 @@ class OnlyTheMonitor(unittest.TestCase):
     """Strictly additive: only Telemetry's readers change on Windows AMD; free_vram_mib / gpu_vram_mib / the drafter keep _Amd."""
 
     def test_reader_choice(self):
-        with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
+        # An empty SYSFS makes _Amd(1).ok() False on any host (a Linux box with AMD GPUs in /sys would otherwise read them)
+        with tempfile.TemporaryDirectory() as empty_sysfs, mock.patch.object(t, "SYSFS", empty_sysfs), mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
             self.assertIsInstance(t.gpu_reader(0, amd=True), t._Amd)             # the server's checks: unchanged
             win.assert_not_called()
             t.monitor_reader(1, amd=True)                                        # the Monitor: ADL2 when sysfs reads nothing
@@ -45,6 +47,14 @@ class OnlyTheMonitor(unittest.TestCase):
             win.assert_not_called()
         with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win, mock.patch.object(t, "_Nvml"), mock.patch.object(t, "_Metal"):
             t.monitor_reader(0, amd=False)                                       # NVIDIA / Metal: never ADL2
+            win.assert_not_called()
+
+    def test_working_reader_is_kept(self):
+        """#813: gpu_reader's reader is kept when it works (ok() True); _AmdWin is only the sysfs-reads-nothing fallback."""
+        working = mock.Mock()
+        working.ok.return_value = True
+        with mock.patch.object(t, "gpu_reader", return_value=working), mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
+            self.assertIs(t.monitor_reader(1, amd=True), working)
             win.assert_not_called()
 
 

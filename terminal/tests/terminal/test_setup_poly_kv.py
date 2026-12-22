@@ -40,7 +40,7 @@ class PolyKvInkling(unittest.TestCase):
 
     def test_the_command_line_takes_fp8(self):
         text = (Path(S.__file__)).read_text(encoding="utf-8")
-        self.assertIn('choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8"]', text)
+        self.assertIn('choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8", "nvfp4", "fp4"]', text)
 
 
 if __name__ == "__main__":

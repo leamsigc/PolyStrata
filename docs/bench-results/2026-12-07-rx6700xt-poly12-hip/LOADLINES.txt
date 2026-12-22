@@ -1,0 +1,78 @@
+Engine load lines, poly.12 and poly.11 (expert placement and cache sizes, to check before reading any prompt-speed change as a kernel effect).
+#505's poly.11 lines (2026-12-06) are included as the same-version reference.
+
+== poly.12 P12-qwen4-q4kxl (this run (2026-12-07))
+[strata] 2026-12-07 20:53:17 engine started: <poly12-checkout>/terminal/engine-poly/strata-poly --serve --model <poly12-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly12-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 11.5 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: the expert cache 3197 -> 3284 experts (6.31 GiB) for the VRAM free now, 180 MiB left
+
+== poly.12 P12-qwen36-q4km (this run (2026-12-07))
+[strata] 2026-12-07 21:06:42 engine started: <poly12-checkout>/terminal/engine-poly/strata-poly --serve --model <poly12-data>/models/qwen36-UD-Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --max-context 65536 --expert-profile <poly12-data>/packs/qwen36-ud-q4_k_m/expert-profile.txt --conversation-cache-mib auto --tail-skip 6 --kv-whole
+strata-poly: loaded in 11.2 s; 3875 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: the expert cache 3875 -> 3962 experts (7.05 GiB) for the VRAM free now, 176 MiB left
+
+== poly.11 P11-qwen4-q4kxl (this run (2026-12-07))
+[strata] 2026-12-07 21:23:25 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 9.0 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=359 MiB -> arena=6256 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3197 -> 3182 experts (6.11 GiB) for the VRAM free now, 391 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6240 MiB vpool=0 MiB released=0 MiB
+
+== poly.11 P11-qwen36-q4km (this run (2026-12-07))
+[strata] 2026-12-07 21:36:16 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen36-UD-Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen36-ud-q4_k_m/expert-profile.txt --conversation-cache-mib auto --tail-skip 6 --kv-whole
+strata-poly: loaded in 8.5 s; 3875 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=340 MiB -> arena=7008 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3875 -> 3850 experts (6.84 GiB) for the VRAM free now, 388 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6992 MiB vpool=0 MiB released=0 MiB
+
+== poly.11 P11-qwen4-rep1 (this run (2026-12-07))
+[strata] 2026-12-07 21:55:27 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 9.1 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=359 MiB -> arena=6256 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3197 -> 3182 experts (6.11 GiB) for the VRAM free now, 391 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6240 MiB vpool=0 MiB released=0 MiB
+
+== poly.12 P12-qwen4-rep1 (this run (2026-12-07))
+[strata] 2026-12-07 22:00:01 engine started: <poly12-checkout>/terminal/engine-poly/strata-poly --serve --model <poly12-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly12-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 5.4 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: the expert cache 3197 -> 3279 experts (6.31 GiB) for the VRAM free now, 177 MiB left
+
+== poly.11 P11-qwen4-rep2 (this run (2026-12-07))
+[strata] 2026-12-07 22:04:26 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 5.2 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=359 MiB -> arena=6256 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3197 -> 3182 experts (6.11 GiB) for the VRAM free now, 391 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6240 MiB vpool=0 MiB released=0 MiB
+
+== poly.12 P12-qwen4-rep2 (this run (2026-12-07))
+[strata] 2026-12-07 22:08:52 engine started: <poly12-checkout>/terminal/engine-poly/strata-poly --serve --model <poly12-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly12-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 5.3 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: the expert cache 3197 -> 3278 experts (6.31 GiB) for the VRAM free now, 177 MiB left
+
+== poly.11 P11-qwen4-q4kxl (#505 (2026-12-06))
+[strata] 2026-12-06 06:29:20 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen4-ud-q4_k_xl/expert-profile.txt --conversation-cache-mib auto --kv-whole
+strata-poly: loaded in 6.6 s; 3197 of 10496 routed experts in VRAM (6.1 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=359 MiB -> arena=6256 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3197 -> 3182 experts (6.11 GiB) for the VRAM free now, 391 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6240 MiB vpool=0 MiB released=0 MiB
+
+== poly.11 P11-qwen36-q4km (#505 (2026-12-06))
+[strata] 2026-12-06 06:41:35 engine started: <poly11-checkout>/terminal/engine-poly/strata-poly --serve --model <poly11-data>/models/qwen36-UD-Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --max-context 65536 --expert-profile <poly11-data>/packs/qwen36-ud-q4_k_m/expert-profile.txt --conversation-cache-mib auto --tail-skip 6 --kv-whole
+strata-poly: loaded in 14.5 s; 3875 of 10496 routed experts in VRAM (6.9 GiB), 7 CPU threads
+strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=339 MiB -> arena=7008 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 3875 -> 3850 experts (6.84 GiB) for the VRAM free now, 387 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=382 MiB -> arena=6992 MiB vpool=0 MiB released=0 MiB
+

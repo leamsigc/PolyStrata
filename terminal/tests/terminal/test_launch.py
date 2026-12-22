@@ -325,14 +325,19 @@ class RunConfig(unittest.TestCase):
     def test_settings_view_values_survive_the_next_launch(self):
         # About > Settings on the web page writes into the config this model started with (serve/runconfig.py saves there).
         # The next `strata launch` rebuilds that file from the installed one: a saved value must not quietly revert there.
-        prev = {**self.BASE, "idle_unload_s": 300, "reasoning_budget_tokens": 4000, "api_monitor": True,
-                "sampling": {"temperature": 0.4}}
+        saved = {"idle_unload_s": 300.5, "reasoning_budget_tokens": 4000, "api_monitor": True, "fit_max_tokens": False,
+                 "thinking_max_codeblocks": 0, "script_filter": "auto",
+                 "conversation_cache_disk_mib": 8192, "conversation_cache_disk_queue_mib": 512,
+                 "conversation_cache_disk_min_tokens": 256, "conversation_cache_prefault_mib": 0}
+        prev = {**self.BASE, **saved, "sampling": {"temperature": 0.4}}
         cfg = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset(), prev=prev)
-        self.assertEqual((cfg["idle_unload_s"], cfg["reasoning_budget_tokens"], cfg["api_monitor"]), (300, 4000, True))
+        plain = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset())    # no earlier start: nothing to carry
+        for key, value in saved.items():
+            self.assertEqual(cfg[key], value, key)
+            self.assertIs(type(cfg[key]), type(value), key)                      # 0 and False compare equal
+            self.assertNotIn(key, plain)
         self.assertEqual(cfg["sampling"], {"temperature": 0.4})
         self.assertEqual(cfg["args"], self.BASE["args"])                          # nothing was added to the engine's command line
-        plain = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset())    # no earlier start: nothing to carry
-        self.assertNotIn("idle_unload_s", plain)
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
         self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model

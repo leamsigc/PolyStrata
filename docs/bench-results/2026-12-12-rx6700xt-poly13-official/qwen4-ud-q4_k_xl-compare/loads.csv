@@ -1,0 +1,8 @@
+load,run,engine_started_utc,requests_logged_by_engine,health_loaded,max_context,images,expert_slots_vram,expert_cache_mib,cpu_threads,load_seconds,conversation_cache_mib,conversation_cache_slots,drafting_at_idle
+1,P12-pair1,2026-12-12 08:28:36Z,43,True,32768,False,3579,7066,7,19.3,8192,4,
+2,P13-pair1,2026-12-12 08:32:19Z,43,True,32768,False,3539,6963,7,16.2,8192,4,
+3,P13-oldfile,2026-12-12 08:36:02Z,43,True,32768,False,3539,6963,7,10.8,8192,4,
+4,P12-pair2,2026-12-12 08:40:09Z,43,True,32768,False,3579,7066,7,7.0,8192,4,
+5,P13-pair2,2026-12-12 08:43:23Z,43,True,32768,False,3539,6963,7,13.5,8192,4,
+6,P12-pair3,2026-12-12 08:46:54Z,43,True,32768,False,3579,7066,7,17.1,8192,4,
+7,P13-pair3,2026-12-12 08:50:32Z,43,True,32768,False,3539,6963,7,13.3,8192,4,

@@ -2,6 +2,7 @@
 #include "gemma4.hpp"
 
 #include "runtime.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -28,6 +29,8 @@ int64_t of_layer(const MetaValue& v, int il) {
 void Gemma4::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     freq_ = Dev{};
+    n_swa_ = 0;
+    swa_wm_.clear();
 }
 
 void Gemma4::load_geometry() {
@@ -101,7 +104,7 @@ void Gemma4::load_geometry() {
     clamp_exp_.assign((size_t) n_layer_, INFINITY);
     clamp_shexp_ = clamp_exp_;
 
-    if (other) {
+    if (other && opt_.draft) {
         dg_ = std::move(other);
         load_draft_shape();
         block_ = dg_.get();   // the file its tensors are read from (home())
@@ -161,6 +164,7 @@ void Gemma4::load_draft_shape() {
 
 // Twice, like the model's weights: the first time adds up the arena.
 void Gemma4::load_drafter() {
+    if (!opt_.draft || !dg_) return;
     const Shards& g = *dg_;
     auto up = [&](const std::string& name, int64_t a, int64_t b, Want w) { return upload(g.find(name), name, a, b, w); };
     d_pre_ = up("nextn.pre_projection.weight", 2 * n_embd_, d_embd_, kAnyMat);
@@ -258,6 +262,11 @@ int Gemma4::widest() const {
 void Gemma4::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
+    int n_swa = 0;
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].swa) ++n_swa;
+    n_swa_ = n_swa;
+    swa_wm_.ensure(std::max<int>({opt_.batch + 1, bound_ + 1, 1}));
     max_dim_ = std::max(dim_full_, dim_swa_);
     if (int8()) {
         const bool vq8 = !int8k();   // --kv int8k: the keys' side is codes, the values' stays fp16
@@ -396,6 +405,7 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
         free_b = vpool_bytes();
@@ -404,9 +414,17 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t need = pool_on_ ? (twin_v_.base ? 2 * more : more) + 2 * pg_ : more;   // (a handle of rounding a side)
     size_t cut = free_b < need + quarter ? need + quarter - free_b : 0;
     if (cut) shrink_cache(cut);
+    const size_t before_k = twin_k_.mapped;
+    const size_t before_v = twin_v_.mapped;
     vmm_map(twin_k_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
     if (twin_v_.base)   // --kv int8k leaves the values in the fp16 cache: no twin of their own
         vmm_map(twin_v_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
+    if (!pool_on_ || !pool_claimed_) {
+        const size_t added =
+            (twin_k_.mapped > before_k ? twin_k_.mapped - before_k : 0) +
+            (twin_v_.mapped > before_v ? twin_v_.mapped - before_v : 0);
+        dxgi_reclaim_.note_alloc(added);
+    }
     twin_mapped_ = twin_k_.mapped / sizeof(uint16_t);
 }
 
@@ -557,10 +575,30 @@ size_t Gemma4::extra_bytes() const {
     return b;
 }
 
-// A window layer's rows, behind the recurrent state (which this architecture has none of) and the window layers
-// before it.
+// A window layer's rows, behind the recurrent state (which this architecture has none of, but state_n_ counts the
+// draft model's input row when one is loaded) and the window layers before it.
 void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
     if (!blocks_[(size_t) il].swa) return;
+    save_ring(il, pos, dst + state_n_ * sizeof(float));
+}
+
+// The window layers' rows alone, as load_extra() reads them back: what burst_window() saves before a burst and puts
+// back when not all of its guesses were right.  The engine's default saves nothing, and the rings were put back as
+// zeros.  Gemma 4 has no read-only verify (ro_verify_active() is false), so every burst saves and puts back, with or
+// without a draft model.
+void Gemma4::save_extra_only(uint8_t* dst) {
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (blocks_[(size_t) il].swa) save_ring(il, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Gemma4::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
+// Window layer il's rows at its place among the window layers' rows, which start at `rings`.
+void Gemma4::save_ring(int il, int64_t pos, uint8_t* rings) {
+    uint8_t* dst = rings;
     const auto whole = [&](const Block& B) {
         const size_t codes = (size_t) B.n_kv * B.dim;
         const size_t delta = int8() ? (size_t) B.n_kv * (B.dim / kQ8_0Values) * sizeof(uint16_t) : 0;
@@ -568,7 +606,6 @@ void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
         if (int8k()) return codes + delta + codes * sizeof(uint16_t);
         return 2 * (codes + delta);
     };
-    dst += state_n_ * sizeof(float);
     for (int j = 0; j < il; ++j)
         if (blocks_[(size_t) j].swa) dst += (size_t) keep_ * whole(blocks_[(size_t) j]);
     const Block& B = blocks_[(size_t) il];
@@ -598,14 +635,34 @@ void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
     save_ring((const uint8_t*) B.vals, code_row * sizeof(uint16_t));
 }
 
-void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+int64_t Gemma4::live_trim_floor() const {
+    int64_t local = INT64_MAX;
+    if (state_n_ == 0 && !draft_) {
+        local = (ring_ <= 0 || n_swa_ <= 0) ? (card_state_bytes() == 0 ? 0 : INT64_MAX)
+                                            : swa_wm_.floor(bound_, keep_);
+    }
+    return next_ ? std::max(local, next_->live_trim_floor()) : local;
+}
+
+void Gemma4::on_reset() { swa_wm_.reset(bound_); }
+
+void Gemma4::on_copy_seq(int from, int to) { swa_wm_.copy(to, from); }
+
+void Gemma4::on_seq_write(int seq, int64_t end_pos) {
+    if (n_swa_ > 0) swa_wm_.note_write(seq, end_pos, ring_);
+}
+
+void Gemma4::restore_extra_only(const uint8_t* src, int64_t pos) {
+    if (!src) return;
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         const size_t code_row = (size_t) B.n_kv * B.dim;
         const size_t delta_row = (size_t) B.n_kv * (B.dim / kQ8_0Values) * sizeof(uint16_t);
         auto load_ring = [&](uint8_t* cache, size_t row) {
             window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-                ck(cudaMemcpy(cache + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice), "load state");
+                h2d(cache + at * row, src + slot * row, m * row);
+                copied = true;
             });
             src += (size_t) keep_ * row;
         };
@@ -624,6 +681,21 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, code_row * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, code_row * sizeof(uint16_t));
     }
+    if (copied) sync_st("load state");
+}
+
+void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ <= 0 || n_swa_ <= 0) return;
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        if (const Image* im = image_at(pos); im && pos != im->at)
+            throw std::logic_error("load_state: cannot live-rewind into the middle of a picture");
+        return;
+    }
+    restore_extra_only(src, pos);
+    if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }
 
 // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
@@ -677,8 +749,8 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
 
 // Queries and keys are normed a head and turned by the position; values are normed without weights.  The scores
 // are not scaled: the norms set their size.
-void Gemma4::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);
+void Gemma4::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);
     // a call is a picture or has no row of one (whole())
     const Image* im = image_at(pos);
     for (const Image& o : images_)
@@ -687,16 +759,22 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
     const bool sees_all = B.swa && im != nullptr;
     const float* freq = B.swa ? nullptr : fp(freq_);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
     const float* values = kraw_;   // a layer without a value projection takes the keys'
-    if (B.wv.p) {
-        lin(B.wv, xn_, vraw_, n, xq_);
-        values = vraw_;
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, at);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, at);
+        if (B.wv.p) {
+            if (xq_is_half) lin_half(B.wv, xn_, vraw_, n, xq_in);
+            else lin(B.wv, xn_, vraw_, n, xq_in);
+            values = vraw_;
+        }
     }
     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, pos, n, rms_eps_, st_);
     store(k_, B, pos, n, false);
@@ -740,14 +818,20 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence and past its pictures: the products for all of them at once, and a row
 // at a time the turn (it takes one position and counts on from it), the stored keys and values and the attention,
 // in the row's sequence.  A layer's rows are its heads at its own width.
-void Gemma4::attn_rows(Block& B, int n) {
+void Gemma4::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     const float* freq = B.swa ? nullptr : fp(freq_);
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
     const float* values = kraw_;   // a layer without a value projection takes the keys'
-    if (B.wv.p) {
-        lin(B.wv, xn_, vraw_, n, xq_);
-        values = vraw_;
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        if (B.wv.p) {
+            if (xq_is_half) lin_half(B.wv, xn_, vraw_, n, xq_in);
+            else lin(B.wv, xn_, vraw_, n, xq_in);
+            values = vraw_;
+        }
     }
     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, 0, n, rms_eps_, st_);   // a norm, no turn
     const size_t hq = (size_t) n_head_ * B.dim, kv = (size_t) B.n_kv * B.dim;
@@ -804,10 +888,13 @@ void Gemma4::attn_rows(Block& B, int n) {
 void Gemma4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const int all = n * n_embd_;
-    rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    attn(B, pos_, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        attn(B, pos_, n, attn_xq, attn_half);
+    }
     rms_norm(ao_, fp(B.post_attn), cur_, n_embd_, n, rms_eps_, st_);
     dbg("attn", il, cur_, n_embd_);
     axpy(cur_, 1.f, r_, all, true, st_);
@@ -822,10 +909,26 @@ void Gemma4::layer_head(Layer& L, int il, int n) {
     }
     // the MLP is beside the experts, and goes after the router, while the host routes (moe_shared())
     rms_norm(r_, fp(B.rscale), rin_, n_embd_, n, rms_eps_, st_);
-    rms_norm(r_, fp(B.pre_moe), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(B.pre_moe), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool pre_half = false;
+            (void) norm_proj_in(r_, nullptr, fp(B.pre_moe), xn_, xq_, pre_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(B.pre_moe), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
+        moe_router(L, n);
+    }
 }
 
 // The router reads the residual, normed and scaled a value at a time (rin_).
@@ -834,11 +937,12 @@ void Gemma4::router_scores(const Layer& L, int n) { lin(L.gate_inp, rin_, rl_, n
 // The dense MLP of the layer's normed residual, into `out`.
 void Gemma4::mlp(const Layer& L, int il, int n, float* out) {
     const Block& B = blocks_[(size_t) il];
-    rms_norm(r_, fp(L.ffn_norm), cur_, n_embd_, n, rms_eps_, st_);
-    lin(B.ffn_gate, cur_, g_, n);
-    lin(B.ffn_up, cur_, u_, n);
-    geglu(g_, u_, h_, n * n_ff_, st_);
-    lin(B.ffn_down, h_, out, n);
+    SameX same(*this);
+    bool mlp_half = false;
+    // In MoE layers, xq_ holds pre_moe Q8_1 for routed experts (moe_card/moe); do not clobber xq_.
+    void* const xq_dst = L.moe ? nullptr : xq_;
+    const void* const mlp_xq = norm_proj_in(r_, nullptr, fp(L.ffn_norm), cur_, xq_dst, mlp_half, n);
+    dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, cur_, mlp_xq, mlp_half, out, n, /*gelu=*/true);
 }
 
 // No expert is shared: the routed experts' sum starts from nothing.  The MLP beside them goes here, after the
@@ -932,9 +1036,17 @@ float Gemma4::embed_scale() const { return std::sqrt((float) n_embd_); }
 
 bool Gemma4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f,
-               ids, w, st_);
+    route_rows_card(n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f, ids, w);
     return true;
+}
+
+const float* Gemma4::expert_route_scale(int il) const {
+    const Block& B = blocks_[(size_t) il];
+    return B.escale_dev.p ? B.escale.data() : nullptr;
+}
+
+const float* Gemma4::expert_route_scale_dev(int il) const {
+    return fp(blocks_[(size_t) il].escale_dev);
 }
 
 // What ggml's MoE graph does for this model: the router's scores over the root of the width, a softmax over every

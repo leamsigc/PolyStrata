@@ -11,9 +11,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strata::poly {
 namespace {
@@ -125,6 +127,7 @@ void gemv_set(const float* const* w, const float* const* x, float* const* y, con
 void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
                const ExpertScales* scales) {
     if (rows <= 0) return;
+    if (!out && !q8) throw std::invalid_argument("situ_rows: need out or q8");
     if (q8 && n % 32 != 0) throw std::invalid_argument("situ_rows: quantized rows of a multiple of 32");
     struct SituArgs {
         const void* p[6]{};
@@ -150,7 +153,7 @@ void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, fl
     a.lb = lb;
     const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R,
                                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), 4ULL * size_t(n) * size_t(rows), 0ULL, 0ULL,
+    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), out ? 4ULL * size_t(n) * size_t(rows) : 0ULL, 0ULL, 0ULL,
                              (scales && scales->ids) ? 4ULL * size_t(rows) : 0ULL,
                              q8 ? kernels::native_q8_1_bytes(n, rows) : 0ULL};
     run("ink_situ", a, stream, {blocks(n, 64), uint32_t(rows), 1}, 64, 0, {a.p, 6, true, nullptr, modes, sizes});
@@ -459,6 +462,23 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         const uint64_t b = uint64_t(count) * ((bf16 ? 4ULL : 8ULL) * uint64_t(n) * rank + 12ULL * uint64_t(n) * rows);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n * rank});
+    }
+    static const bool fast_ctrl = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_CTRL");
+        return !(v && std::string_view(v) == "0");
+    }();
+    bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank <= 128;
+    if (use_v4) {
+        const uintptr_t mask = bf16 ? 7u : 15u;
+        for (int j = 0; j < count; ++j)
+            if ((reinterpret_cast<uintptr_t>(gain_w[j]) & mask) != 0 ||
+                (reinterpret_cast<uintptr_t>(forget_w[j]) & mask) != 0)
+                use_v4 = false;
+    }
+    if (use_v4) {
+        run(bf16 ? "ink_control3_gate_bf16_v4" : "ink_control3_gate_f32_v4", a, stream,
+            {blocks((size_t) n, 32), uint32_t(rows), 1}, 256, 0, {refs, size_t(6 * count), true, nullptr, modes, sizes});
+        return;
     }
     run(bf16 ? "ink_control3_gate_bf16" : "ink_control3_gate_f32", a, stream, {blocks((size_t) n, 8), uint32_t(rows), 1},
         256, 0, {refs, size_t(6 * count), true, nullptr, modes, sizes});
@@ -1033,19 +1053,26 @@ void ink_attend(const InkAttn& c, void* stream) {
     if (c.rows <= 0) return;
     if (c.n_kv < 1 || c.n_head % c.n_kv != 0 || (c.dim != 64 && c.dim != 128) || c.n_rel < 1 || c.n_rel > 32)
         throw std::invalid_argument("ink_attend: heads of 64 or 128 values, up to 32 relative values");
-    if (c.at && c.room < 1) throw std::invalid_argument("ink_attend: positions on the card need the rows to size for");
+    if (c.hot_cap == 0 && c.at && c.room < 1)
+        throw std::invalid_argument("ink_attend: positions on the card need the rows to size for");
     const int fmt = c.kvq4 ? 3 : c.kvq8 ? 2 : c.kv8 ? 1 : 0;
+    if (c.hot_cap > 0) {
+        if (fmt != 0) throw std::invalid_argument("ink_attend: BasinKV hot slab requires FP16");
+        if ((c.hot_cap & 15) != 0) throw std::invalid_argument("ink_attend: BasinKV hot_cap must be a multiple of 16");
+    }
     Args a;
     const void* p[9] = {c.q, c.r, c.sink, c.keys, c.vals, c.rel_bias, c.gate, c.out, c.at};
     std::copy(p, p + 9, a.p);
     if (c.q8 && c.rows > kConvFew) throw std::invalid_argument("ink_attend: quantized output supports up to 8 rows");
     a.p[10] = c.q8;
+    a.p[11] = c.hot_eff_pos;
+    a.p[12] = c.hot_slot_blk;
     a.n[0] = c.rows, a.n[1] = c.n_head, a.n[2] = c.n_kv, a.n[3] = c.dim, a.n[4] = c.n_rel, a.n[5] = c.extent;
-    a.n[6] = c.window, a.n[7] = c.ring, a.n[10] = fmt;
+    a.n[6] = c.window, a.n[7] = c.ring, a.n[10] = fmt, a.n[11] = c.hot_cap;
     a.f[0] = c.scale;
     a.pos = c.pos;
-    int64_t keys = c.at ? std::max<int64_t>(c.room / 2, c.rows) : c.pos + c.rows;
-    if (c.window > 0) keys = std::min<int64_t>(keys, c.window);
+    int64_t keys = c.hot_cap > 0 ? (int64_t) c.hot_cap : (c.at ? std::max<int64_t>(c.room / 2, c.rows) : c.pos + c.rows);
+    if (c.hot_cap == 0 && c.window > 0) keys = std::min<int64_t>(keys, c.window);
     static void* scratch = nullptr;
     static bool tried = false;
     constexpr size_t kRunFloats = size_t(4) << 20;
@@ -1083,7 +1110,7 @@ void ink_attend(const InkAttn& c, void* stream) {
                                     : ("ink_attn_128_fused_g_" + std::to_string(g_fused) + fsuf);
     const std::string k_sgr = "ink_attn_128_sg_rows" + gsuf;
     const std::string k_sg8 = "ink_attn_128_sg8" + gsuf;
-    const std::string k_attn = (c.dim == 128 ? "ink_attn_128" : "ink_attn_64") + gsuf;
+    const std::string k_attn = (c.dim == 128 ? "ink_attn_128" : "ink_attn_64") + gsuf + (c.hot_cap > 0 ? "_hot" : "");
     const int most = (int) std::min<size_t>(16, size_t(32768) / ((size_t) nh_tile * (c.dim + 2) * 4));
     const int groups = std::max(nh_tile, std::min<int>(most, (int) ((keys + splits * 16 - 1) / (splits * 16))));
     const int most_f = (int) std::min<size_t>(16, size_t(32768) / ((size_t) nh_fused * (c.dim + 2) * 4));
@@ -1104,12 +1131,15 @@ void ink_attend(const InkAttn& c, void* stream) {
     const size_t r_b = 4ULL * size_t(c.rows) * size_t(c.n_head) * size_t(c.n_rel);
     const size_t at_b = c.at ? 16ULL * size_t(c.rows) : 0ULL;
     const size_t q8_b = c.q8 ? kernels::native_q8_1_bytes(c.n_head * c.dim, c.rows) : 0ULL;
-    const gpu::metal::Access mfused[11] = {
+    const size_t eff_b = c.hot_eff_pos ? sizeof(long long) : 0ULL;
+    const size_t blk_b = c.hot_slot_blk ? 4ULL * size_t(c.n_kv) * size_t(c.hot_cap >> 4) : 0ULL;
+    const gpu::metal::Access mfused[13] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sfused[11] = {q_b, r_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, q_b, at_b, 0ULL, q8_b};
-    if (c.rows <= 8 && c.dim == 128 && splits > 1 && splits * groups_f <= 32 && fused_shared <= 32768 &&
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R,
+        gpu::metal::Access::R};
+    const size_t sfused[13] = {q_b, r_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, q_b, at_b, 0ULL, q8_b, eff_b, blk_b};
+    if (c.hot_cap == 0 && c.rows <= 8 && c.dim == 128 && splits > 1 && splits * groups_f <= 32 && fused_shared <= 32768 &&
         fused_th <= pipe_max_threads(k_fused.c_str())) {
         a.n[9] = groups_f;
         a.p[9] = nullptr;
@@ -1118,20 +1148,22 @@ void ink_attend(const InkAttn& c, void* stream) {
             {a.p, 11, true, nullptr, mfused, sfused});
         return;
     }
-    const void* r_p1[10] = {c.q, c.r, c.sink, c.keys, c.vals, c.rel_bias, c.gate, nullptr, c.at, nullptr};
-    gpu::metal::Access m_p1[10] = {
+    const void* r_p1[12] = {c.q, c.r, c.sink, c.keys, c.vals, c.rel_bias, c.gate, nullptr, c.at, nullptr,
+                            c.hot_eff_pos, c.hot_slot_blk};
+    gpu::metal::Access m_p1[12] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::R, gpu::metal::Access::W};
-    size_t s_p1[10] = {q_b, r_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, at_b, 0ULL};
-    const void* r_p2[3] = {nullptr, c.out, c.q8};
-    const gpu::metal::Access m_p2[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-    size_t s_p2[3] = {0ULL, q_b, q8_b};
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::R};
+    size_t s_p1[12] = {q_b, r_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, at_b, 0ULL, eff_b, blk_b};
+    const void* r_p2[4] = {nullptr, c.gate, c.out, c.q8};
+    const gpu::metal::Access m_p2[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+    size_t s_p2[4] = {0ULL, 0ULL, q_b, q8_b};
     const bool sgr_1h = (fmt == 0 && !env_gqa && per * c.rows <= 32);
     const char* sgr_kernel = sgr_1h ? "ink_attn_128_sg_rows_1h_0" : k_sgr.c_str();
     const uint32_t sgr_th = uint32_t(32 * (sgr_1h ? per : 1) * c.rows), sgr_jth = uint32_t(32 * splits);
     const int sgr_groups = sgr_1h ? groups_f : groups;
-    if (c.rows >= 2 && c.rows <= 8 && keys > 2048 && c.dim == 128 && splits > 1 && splits <= 32 &&
+    if (c.hot_cap == 0 && c.rows >= 2 && c.rows <= 8 && keys > 2048 && c.dim == 128 && splits > 1 && splits <= 32 &&
         sgr_th <= pipe_max_threads(sgr_kernel) &&
         sgr_jth <= pipe_max_threads("ink_attn_join_sg_rows")) {
         static void* sgr_scratch = nullptr;
@@ -1155,7 +1187,7 @@ void ink_attend(const InkAttn& c, void* stream) {
                 run(sgr_kernel, a, stream, {uint32_t(sgr_1h ? c.n_kv : c.n_kv * n_gqa), uint32_t(splits), uint32_t(n_chunks)},
                     sgr_th, 0, {r_p1, 10, true, nullptr, m_p1, s_p1});
                 run("ink_attn_join_sg_rows", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, sgr_jth, jshared,
-                    {r_p2, 3, true, nullptr, m_p2, s_p2});
+                    {r_p2, 4, true, nullptr, m_p2, s_p2});
                 return;
             }
         }
@@ -1165,7 +1197,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     const uint32_t sg8_th = uint32_t(32 * (sg8_1h ? per : 1) * 8);
     const int sg8_groups = (keys >= splits * 256) ? 16 : 8;
     const size_t sg_shared = ((size_t) (sg8_1h ? per : nh_tile) * 8 * 132 * 4 + 15) / 16 * 16;
-    if (c.rows <= 8 && c.dim == 128 && splits > 1 && splits <= 32 && sg_shared <= 32768 &&
+    if (c.hot_cap == 0 && c.rows <= 8 && c.dim == 128 && splits > 1 && splits <= 32 && sg_shared <= 32768 &&
         sg8_th <= pipe_max_threads(sg8_kernel)) {
         static void* sg_scratch = nullptr;
         static bool sg_tried = false;
@@ -1187,7 +1219,7 @@ void ink_attend(const InkAttn& c, void* stream) {
                 run(sg8_kernel, a, stream, {uint32_t(sg8_1h ? c.n_kv : c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits * n_chunks)},
                     sg8_th, sg_shared, {r_p1, 10, true, nullptr, m_p1, s_p1});
                 run("ink_attn_join_sg8", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, 32, 0,
-                    {r_p2, 3, true, nullptr, m_p2, s_p2});
+                    {r_p2, 4, true, nullptr, m_p2, s_p2});
                 return;
             }
         }
@@ -1199,12 +1231,12 @@ void ink_attend(const InkAttn& c, void* stream) {
         r_p1[9] = scratch; s_p1[9] = scr_b;
         r_p2[0] = scratch; s_p2[0] = scr_b;
         run(k_attn.c_str(), a, stream, {uint32_t(c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits)},
-            uint32_t(32 * groups), shared, {r_p1, 10, true, nullptr, m_p1, s_p1});
+            uint32_t(32 * groups), shared, {r_p1, c.hot_cap > 0 ? size_t(12) : size_t(10), true, nullptr, m_p1, s_p1});
         run("ink_attn_join", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, 32, 0,
-            {r_p2, 3, true, nullptr, m_p2, s_p2});
+            {r_p2, 4, true, nullptr, m_p2, s_p2});
     } else {
         run(k_attn.c_str(), a, stream, {uint32_t(c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits)},
-            uint32_t(32 * groups), shared, {a.p, 11, true, nullptr, mfused, sfused});
+            uint32_t(32 * groups), shared, {a.p, c.hot_cap > 0 ? size_t(13) : size_t(11), true, nullptr, mfused, sfused});
     }
 }
 
@@ -1217,7 +1249,7 @@ bool ink_attend_batch(const InkAttn& c, void* stream) {
                gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
                gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_g_3_0", error) != nullptr;
     }();
-    if (!(ready && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && c.n_kv > 0 &&
+    if (!(ready && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
           c.n_head % c.n_kv == 0)) {
         ink_attend(c, stream);
         return true;

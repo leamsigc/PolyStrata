@@ -235,14 +235,19 @@ class Engine(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+    @staticmethod
+    def _write_zip(dst, meta):
+        # Fixed ZipInfo timestamps keep archive bytes and printed SHA-256 prefixes deterministic.
+        with zipfile.ZipFile(dst, "w") as z:
+            z.writestr(zipfile.ZipInfo("BUILD.json", date_time=(2026, 1, 1, 0, 0, 0)), json.dumps(meta))
+            z.writestr(zipfile.ZipInfo(setup.EXE, date_time=(2026, 1, 1, 0, 0, 0)), b"engine")
+
     def fake_download(self, got, wrote=None):
         def download(url, dst, what=None):
             got.append(url)
             if wrote is not None:
                 wrote.append(Path(dst))
-            with zipfile.ZipFile(dst, "w") as z:
-                z.writestr("BUILD.json", json.dumps({"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]}))
-                z.writestr(setup.EXE, b"engine")
+            self._write_zip(dst, {"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]})
         return download
 
     def fake_digest(self, wrote):
@@ -291,7 +296,8 @@ class Engine(unittest.TestCase):
         self.assertEqual(got, [setup.PREBUILT_URL + setup.PREBUILT_ASSET])
         # F5: a 404 on this checkout's own release is the normal fallback, with no error text
         self.assertNotIn("No ready-made engine", out)
-        self.assertNotIn("404", out)
+        non_checksum = "\n".join(line for line in out.splitlines() if "SHA-256 checksum verified" not in line)
+        self.assertNotIn("404", non_checksum)
 
     def test_f5_another_reason_gets_one_plain_line(self):
         out = io.StringIO()
@@ -313,9 +319,7 @@ class Engine(unittest.TestCase):
 
                 def download(url, dst, what=None):
                     wrote.append(Path(dst))
-                    with zipfile.ZipFile(dst, "w") as z:
-                        z.writestr("BUILD.json", json.dumps(meta))
-                        z.writestr(setup.EXE, b"engine")
+                    self._write_zip(dst, meta)
                     setup.mark(dst)
 
                 with mock.patch.object(setup.netpolicy, "urlopen", lambda req, timeout=None: Response()), \
@@ -335,9 +339,7 @@ class Engine(unittest.TestCase):
             asset.write_bytes(b"<html>not a zip</html>")
             with self.assertRaises(zipfile.BadZipFile):
                 quiet(setup.get_prebuilt, folder, {"arch": 89}, "gpu")
-            with zipfile.ZipFile(asset, "w") as z:
-                z.writestr("BUILD.json", json.dumps({"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]}))
-                z.writestr(setup.EXE, b"engine")
+            self._write_zip(asset, {"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]})
             eng, _ = quiet(setup.get_prebuilt, folder, {"arch": 89}, "gpu")
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"engine")

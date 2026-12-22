@@ -1,0 +1,8 @@
+2026-12-06T02:24:21.7075557-06:00 Windows Error Reporting 1001: Fault bucket 1795513079951319173, type 5
+ | Event Name: RADAR_PRE_LEAK_64
+ | Response: Not available
+
+2026-12-06T02:23:48.2129074-06:00 Windows Error Reporting 1001: Fault bucket , type 0
+ | Event Name: LiveKernelEvent
+ | Response: Not available
+

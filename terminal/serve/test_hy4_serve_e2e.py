@@ -46,6 +46,12 @@ def tokenizer_json() -> dict:
     return hf
 
 
+def _pick_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def clean_env(extra: dict | None = None) -> dict:
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -86,9 +92,7 @@ class Hy4Serve(unittest.TestCase):
             exe.chmod(0o700)
         model = d / "Hy4-Flash-SQ-64.strata"
         model.write_bytes(b"x")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            cls.port = s.getsockname()[1]
+        cls.port = _pick_port()
         cfg = {"exe": str(exe), "arch": "hy4flash", "model_name": "hy4-flash-sq-64", "tokenizer": str(tokdir), "cwd": str(d), "log": str(d / "engine.log"), "port": cls.port,
                "args": ["--native", str(model), "--engram", str(d / "e.strata"), "--vision", str(d / "v.strata"), "--max-context", "8192", "--script", str(cls.script), "--record", str(cls.record)]}
         cls.cfg_path = d / "strata-hy4-flash-sq-64.json"
@@ -122,25 +126,41 @@ class Hy4Serve(unittest.TestCase):
     def start(self, answers: list[list[int]], caps: str = ""):
         self.stop()
         self.script.write_text(json.dumps(answers), encoding="utf-8")
-        self.record.write_text("", encoding="utf-8")
-        type(self).proc = subprocess.Popen([sys.executable, str(SERVER), "--engine", "strata", "--config", str(self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port)],
-                                           cwd=str(self.dir), env=clean_env({"HY4_MOCK_CAPS": caps, "HY4_MOCK_PAD_ID": str(self.pad_id)}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-        t0 = time.time()
-        while time.time() - t0 < 90:
-            if self.proc.poll() is not None:
-                self.fail("serve exited with %s: %s" % (self.proc.returncode, (self.proc.stdout.read() or "")[-1500:]))
-            try:
-                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
-                c.request("GET", "/health")
-                r = c.getresponse()
-                r.read()
-                c.close()
-                if r.status == 200:
-                    return
-            except OSError:
-                pass
-            time.sleep(0.3)
-        self.fail("serve did not answer /health")
+        env = clean_env({"HY4_MOCK_CAPS": caps, "HY4_MOCK_PAD_ID": str(self.pad_id)})
+        max_retries = 5
+        for attempt in range(max_retries + 1):
+            self.record.write_text("", encoding="utf-8")
+            type(self).port = _pick_port()
+            type(self).proc = subprocess.Popen(
+                [sys.executable, str(SERVER), "--engine", "strata", "--config", str(self.cfg_path),
+                 "--host", "127.0.0.1", "--port", str(self.port)],
+                cwd=str(self.dir), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            t0 = time.time()
+            retry = False
+            while time.time() - t0 < 90:
+                if self.proc.poll() is not None:
+                    rc = self.proc.returncode
+                    self.stop()
+                    out = self.out
+                    if "already in use" in out.lower() and attempt < max_retries:
+                        retry = True
+                        break
+                    self.fail("serve exited with %s: %s" % (rc, out[-1500:]))
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    if r.status == 200:
+                        return
+                except OSError:
+                    pass
+                time.sleep(0.3)
+            if not retry:
+                self.fail("serve did not answer /health")
 
     def call(self, path: str, body: dict, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
@@ -283,7 +303,12 @@ class Hy4Serve(unittest.TestCase):
         self.assertEqual(ids.count(self.pad_id), 2)                          # one placeholder per picture; the engine expands them
         from serve import hy4_kind
         for p in images:
-            self.assertFalse(Path(hy4_kind.decode_path(p)).exists(), "the picture files are removed when the request is over")
+            img_path = Path(hy4_kind.decode_path(p))
+            # do_POST calls svc.drop_embeddings() in finally: after writing the HTTP 200 response
+            deadline = time.monotonic() + 5.0
+            while img_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(img_path.exists(), "the picture files are removed when the request is over")
         # /health, /v1/models, /props, and /v1/status must all advertise in-process vision when images=1
         st_h, body_h = self.get("/health")
         self.assertEqual(st_h, 200, body_h)

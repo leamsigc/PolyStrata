@@ -1,0 +1,14 @@
+--- load 1 (P12-pair1)
+2026-12-12T07:50:58+00:00 <host> run-groot-q4_k_m.sh[235304]: loading the model (the first start takes a minute or two) ...
+2026-12-12T07:50:58+00:00 <host> run-groot-q4_k_m.sh[235304]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T07:51:04+00:00 <host> run-groot-q4_k_m.sh[235304]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T07:51:04+00:00 <host> run-groot-q4_k_m.sh[235304]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T07:51:04+00:00 <host> run-groot-q4_k_m.sh[235304]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T07:51:06+00:00 <host> run-groot-q4_k_m.sh[235304]: [strata] done: 24 tokens in 1 s (103.6 tok/s) (length, cancel=False), expert cache 92.1% hit
+--- load 2 (P13-pair1)
+2026-12-12T07:53:43+00:00 <host> run-groot-q4_k_m.sh[236876]: loading the model (the first start takes a minute or two) ...
+2026-12-12T07:53:43+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T07:53:49+00:00 <host> run-groot-q4_k_m.sh[236876]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T07:53:51+00:00 <host> run-groot-q4_k_m.sh[236876]: [strata] done: 24 tokens in 1 s (64.8 tok/s) (length, cancel=False), expert cache 90.6% hit

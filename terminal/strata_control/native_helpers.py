@@ -27,6 +27,8 @@ import subprocess
 from pathlib import Path
 from typing import Callable
 
+from strata_control.childenv import windows_no_window_kwargs
+
 PROTOCOL = 1
 ENABLE_ENV = "STRATA_NATIVE_HELPERS"
 DIR_ENV = "STRATA_NATIVE_HELPER_DIR"
@@ -106,7 +108,7 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
     timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     try:
         done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              **windows_no_window_kwargs())
     except subprocess.TimeoutExpired:
         raise Unavailable("timeout") from None
     except OSError:

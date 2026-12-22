@@ -1,0 +1,5 @@
+asset: strata-poly-linux-x64-hip-rdna2-12b1aa6eb62bc3af.tar.gz (release v0.2.20-poly.12, published 2026-12-07T02:58:49Z)
+size: 178996373 bytes
+sha256 measured: c4e6cb0dc7e1299363eb6684ae94b6c97f4314582d3a23b48e7796541e8ef332
+sha256 expected (GitHub release asset digest field): c4e6cb0dc7e1299363eb6684ae94b6c97f4314582d3a23b48e7796541e8ef332
+MATCH

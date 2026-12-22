@@ -46,6 +46,7 @@ from typing import Callable
 from strata_control import acquisition, components, engine_component as ec, feed as feedmod, folder_use, longpath, preset_marks, signing, transfer
 from strata_control.targets import host_platform
 from strata_control import atomic as _atomic_mod
+from strata_control.childenv import windows_no_window_kwargs
 
 STATE_DIR = ".updates"
 STAGE_DIR = ".s"                 # staging is short on purpose: <components>\.s\<4 hex>\engine\<folder> (see longpath.py)
@@ -286,7 +287,7 @@ def _gfx_names() -> list[str]:
         if tool:
             try:
                 done = subprocess.run([tool], capture_output=True, text=True, errors="replace", timeout=10,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                      **windows_no_window_kwargs())
                 found = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", done.stdout)))
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -962,7 +963,7 @@ def hip_test_cards(component: ec.EngineComponent, env: dict, timeout: float = 60
         return None, []
     try:
         done = subprocess.run([str(probe), "--list-devices"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
-                              cwd=str(component.root), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              cwd=str(component.root), **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None, []
     if done.returncode != 0:
@@ -1015,7 +1016,7 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
     command = [str(component.exe), "--version"]
     try:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
-                              cwd=str(component.root), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              cwd=str(component.root), **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:
         _keep_text(ctx, component, f"$ {' '.join(command)}\n{type(exc).__name__}: {exc}\n")
         raise TestStartFailed(component.version, f"the engine could not run ({type(exc).__name__}: {exc})") from None
@@ -1879,7 +1880,7 @@ def _control_version(interpreter: str, entry: Path, stage: Path, ctx: Context, v
         try:
             done = subprocess.run([interpreter, str(entry), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(stage),
                                   env={**ctx.environ, "PYTHONNOUSERSITE": "1", "STRATA_NO_ACQUIRE": "1", "STRATA_HANDOVER": "1"},
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                  **windows_no_window_kwargs())
             last_error = None
             if done.returncode == 0 and version in done.stdout:
                 return done

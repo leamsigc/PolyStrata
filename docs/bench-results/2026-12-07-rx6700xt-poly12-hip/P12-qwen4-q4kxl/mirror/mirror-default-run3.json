@@ -1,0 +1,118 @@
+{
+ "url_kind": "llama-server",
+ "max_tokens": 256,
+ "mode": "bench",
+ "runs": [
+  {
+   "prompt": "short",
+   "ttft_s": 0.572,
+   "total_s": 4.664,
+   "vram_peak_gib_card": 11.82,
+   "usage": {
+    "prompt_tokens": 33,
+    "completion_tokens": 256,
+    "total_tokens": 289,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "answer_head": "",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 33,
+   "cached_tokens": 0,
+   "prefill_tok_s": 58.8,
+   "output_tokens": 256,
+   "decode_tok_s": 62.6,
+   "drafts_offered": 175,
+   "drafts_accepted": 121,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 33,
+    "prompt_ms": 561.6,
+    "prompt_per_token_ms": 17.018,
+    "prompt_per_second": 58.8,
+    "predicted_n": 256,
+    "predicted_ms": 4091.4,
+    "predicted_per_token_ms": 15.982,
+    "predicted_per_second": 62.6,
+    "draft_n": 175,
+    "draft_n_accepted": 121
+   },
+   "draft_acceptance": 0.691
+  },
+  {
+   "prompt": "long-2000",
+   "ttft_s": 0.274,
+   "total_s": 4.46,
+   "vram_peak_gib_card": 11.82,
+   "usage": {
+    "prompt_tokens": 2959,
+    "completion_tokens": 256,
+    "total_tokens": 3215,
+    "prompt_tokens_details": {
+     "cached_tokens": 2958
+    }
+   },
+   "answer_head": "PolyStrata is a local inference project that runs large language models on your own hardware, offering two interchangeable engines \u2014 `strata` for Qwen3.8-Flash-",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 1,
+   "cached_tokens": 2958,
+   "prefill_tok_s": 4.3,
+   "output_tokens": 256,
+   "decode_tok_s": 61.2,
+   "drafts_offered": 163,
+   "drafts_accepted": 128,
+   "timings": {
+    "cache_n": 2958,
+    "prompt_n": 1,
+    "prompt_ms": 234.2,
+    "prompt_per_token_ms": 234.2,
+    "prompt_per_second": 4.3,
+    "predicted_n": 256,
+    "predicted_ms": 4185.6,
+    "predicted_per_token_ms": 16.35,
+    "predicted_per_second": 61.2,
+    "draft_n": 163,
+    "draft_n_accepted": 128
+   },
+   "draft_acceptance": 0.785
+  },
+  {
+   "prompt": "long-8000",
+   "ttft_s": 0.304,
+   "total_s": 3.172,
+   "vram_peak_gib_card": 11.82,
+   "usage": {
+    "prompt_tokens": 10326,
+    "completion_tokens": 187,
+    "total_tokens": 10513,
+    "prompt_tokens_details": {
+     "cached_tokens": 10325
+    }
+   },
+   "answer_head": "PolyStrata lets you run large AI models \u2014 fourteen of them, from 9 GB to 114 GB files \u2014 on an ordinary PC instead of a server, so your conversations, code and d",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 1,
+   "cached_tokens": 10325,
+   "prefill_tok_s": 4.3,
+   "output_tokens": 187,
+   "decode_tok_s": 65.2,
+   "drafts_offered": 101,
+   "drafts_accepted": 86,
+   "timings": {
+    "cache_n": 10325,
+    "prompt_n": 1,
+    "prompt_ms": 235.2,
+    "prompt_per_token_ms": 235.2,
+    "prompt_per_second": 4.3,
+    "predicted_n": 187,
+    "predicted_ms": 2868.7,
+    "predicted_per_token_ms": 15.341,
+    "predicted_per_second": 65.2,
+    "draft_n": 101,
+    "draft_n_accepted": 86
+   },
+   "draft_acceptance": 0.851
+  }
+ ]
+}

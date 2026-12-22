@@ -13,6 +13,8 @@ import os
 import subprocess
 import threading
 
+from strata_control.childenv import merge_windows_no_window_kwargs
+
 _REAL_POPEN = subprocess.Popen   # the class itself, before any test replaces the name
 
 _job = None
@@ -95,30 +97,36 @@ def terminate() -> bool:
 CREATE_SUSPENDED = 0x00000004
 
 
-def start_contained(args, **kw):
+def start_contained(args, *, require_job: bool = False, **kw):
     """``subprocess.Popen(args, **kw)`` with the child in the kill-on-close job before it runs a single instruction.
     contain() after Popen leaves a window: a child that starts a process in its first milliseconds (the `npx` / `uvx`
     wrappers of MCP servers, serve/mcp.py) can do so before it is assigned, and that process stays outside the job and
-    survives a hard kill of the server.  So the child is created suspended, assigned, then resumed.  The resume
-    happens whatever the assignment did (a child that is not in the job still runs, as contain() would leave it); a
-    child that cannot be resumed is ended and the start fails, never left hanging.  Elsewhere: plain Popen."""
+    survives a hard kill of the server.  So the child is created suspended, assigned, then resumed.  By default the
+    resume happens whatever the assignment did (a child that is not in the job still runs, as contain() would leave
+    it); pass ``require_job=True`` for callers that have no other kill-with-parent backstop and must not leak an
+    uncontained windowless child.  Any error during assignment or resume, or a child that cannot be resumed, ends the
+    child and fails the start, never leaving it hanging.  Elsewhere: plain Popen."""
     if os.name != "nt":
         return subprocess.Popen(args, **kw)
-    # the caller's own flags (CREATE_NO_WINDOW, CREATE_NEW_PROCESS_GROUP, ...) are kept; every other argument passes as is
-    kw["creationflags"] = kw.get("creationflags", 0) | CREATE_SUSPENDED
+    # the caller's own flags (CREATE_NEW_PROCESS_GROUP, CREATE_BREAKAWAY_FROM_JOB, ...) are kept alongside
+    # CREATE_NO_WINDOW and CREATE_SUSPENDED; every other argument passes as is
+    kw = merge_windows_no_window_kwargs(kw, CREATE_SUSPENDED)
     proc = subprocess.Popen(args, **kw)
     real = isinstance(proc, _REAL_POPEN)              # (a test's stand-in object has no suspended process behind it)
+    program = args[0] if args else "?"
     try:
-        contain(proc)                                  # False when refused (the server's own job forbids it): it still runs
+        contained = contain(proc)                      # False when refused (the server's own job forbids it)
+        if require_job and not contained:
+            raise OSError(
+                f"Windows refused to assign {program} to the kill-on-close job, so PolyStrata stopped it."
+            )
+        pid = getattr(proc, "pid", None)
+        resumed = isinstance(pid, int) and pid > 0 and _resume(pid)   # (a stand-in wrapping a real process is resumed too)
     except BaseException:
-        if real:
-            _end(proc)                                 # the caller never gets it: not left suspended, not left running
+        _end(proc)                                     # the caller never gets it: not left suspended, not left running
         raise
-    pid = getattr(proc, "pid", None)
-    resumed = isinstance(pid, int) and pid > 0 and _resume(pid)   # (a stand-in wrapping a real process is resumed too)
     if real and not resumed:
         _end(proc)
-        program = args[0] if args else "?"
         raise OSError(f"Windows started {program} but did not let it run, so PolyStrata stopped it. "
                       "Start it again; if this keeps happening, restart the computer.")
     return proc
@@ -128,7 +136,7 @@ def _end(proc) -> None:
     try:
         proc.kill()
         proc.wait(10)
-    except (OSError, subprocess.TimeoutExpired):
+    except (AttributeError, OSError, subprocess.TimeoutExpired):
         pass
 
 

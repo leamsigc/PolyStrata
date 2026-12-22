@@ -8,6 +8,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "swa_ring_watermark.hpp"
 
 namespace strata::poly {
 
@@ -16,6 +17,7 @@ public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    int64_t live_trim_floor() const override;
 
 protected:
     void load_geometry() override;
@@ -35,10 +37,18 @@ protected:
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
+    void restore_extra_only(const uint8_t* src, int64_t pos) override;
+    void on_reset() override;
+    void on_copy_seq(int from, int to) override;
+    void on_seq_write(int seq, int64_t end_pos) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
         bool swa = false;    ///< attends a sliding window; its caches are rings
@@ -55,10 +65,11 @@ private:
         Dev probs_b_dev;
     };
 
-    void attn(Block& B, int64_t pos, int n);
-    void attn_rows(Block& B, int n);
+    void attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half);
     void store(const float* x, const Block& B, int64_t pos, int n, bool value);
-    void dense_ffn(Block& B, int il, int n);
+    void dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
+    void save_ring(const Block& B, int64_t pos, uint8_t*& dst);
     template <class F>
     void window_runs(int64_t pos, F&& f) const;
 
@@ -70,6 +81,8 @@ private:
     int window_ = 0;          ///< the tokens a window layer attends, the token itself among them
     int ring_ = 0;            ///< rows of a window layer's caches: the window and a call's tokens
     int keep_ = 0;            ///< rows of a window layer a sequence's state keeps
+    int n_swa_ = 0;           ///< window layers this card runs
+    SwaRingWatermark swa_wm_; ///< per-sequence earliest intact row in SWA rings
     int chunk_ = 1;           ///< tokens the attention takes at a time
 
     // device scratch

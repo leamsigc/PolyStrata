@@ -1,0 +1,102 @@
+== start 20:53:05
+GPU idle check: VRAM used 15 MiB 20:53:05
+######## P12-qwen4-q4kxl: <host>-poly12-update-20261207 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 20:53:05
+setup exit 0 20:53:10
+package check: IDENTICAL 20:53:16
+card check: chat answered 20:53:35
+== P12-qwen4-q4kxl strata_bench 20:53:35
+strata_bench exit 0 20:58:31
+== P12-qwen4-q4kxl mirror-default-run1 20:58:31
+mirror-default-run1 exit 0 20:58:57
+== P12-qwen4-q4kxl mirror-default-run2 20:58:57
+mirror-default-run2 exit 0 20:59:12
+== P12-qwen4-q4kxl mirror-default-run3 20:59:12
+mirror-default-run3 exit 0 20:59:24
+== P12-qwen4-q4kxl mirror-24000-run1 20:59:24
+mirror-24000-run1 exit 0 20:59:53
+== P12-qwen4-q4kxl mirror-24000-run2 20:59:53
+mirror-24000-run2 exit 0 21:00:02
+== P12-qwen4-q4kxl mirror-24000-run3 21:00:02
+mirror-24000-run3 exit 0 21:00:10
+== P12-qwen4-q4kxl needle 21:00:10
+needle exit 0 21:01:14
+== P12-qwen4-q4kxl demo 21:01:14
+demo exit 0 21:02:05
+== P12-qwen4-q4kxl needle-ladder 21:02:05
+needle-ladder exit 0 21:06:39
+== P12-qwen4-q4kxl done (stop=0) 21:06:40
+GPU idle check: VRAM used 15 MiB 21:06:40
+######## P12-qwen36-q4km: <host>-poly12-update-20261207 setup.py --family qwen36 --model UD-Q4_K_M --context 65536 21:06:40
+setup exit 0 21:06:41
+== P12-qwen36-q4km strata_bench 21:06:55
+strata_bench exit 0 21:11:29
+== P12-qwen36-q4km mirror-default-run1 21:11:29
+mirror-default-run1 exit 0 21:11:50
+== P12-qwen36-q4km mirror-default-run2 21:11:50
+mirror-default-run2 exit 0 21:12:00
+== P12-qwen36-q4km mirror-default-run3 21:12:00
+mirror-default-run3 exit 0 21:12:09
+== P12-qwen36-q4km mirror-24000-run1 21:12:09
+mirror-24000-run1 exit 0 21:12:46
+== P12-qwen36-q4km mirror-24000-run2 21:12:46
+mirror-24000-run2 exit 0 21:12:54
+== P12-qwen36-q4km mirror-24000-run3 21:12:54
+mirror-24000-run3 exit 0 21:13:00
+== P12-qwen36-q4km needle 21:13:00
+needle exit 0 21:14:26
+== P12-qwen36-q4km demo 21:14:26
+demo exit 0 21:16:12
+== P12-qwen36-q4km needle-ladder 21:16:12
+needle-ladder exit 0 21:23:22
+== P12-qwen36-q4km done (stop=0) 21:23:23
+GPU idle check: VRAM used 15 MiB 21:23:23
+######## P11-qwen4-q4kxl: <host>-poly11-update-20261206 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 21:23:23
+setup exit 0 21:23:24
+== P11-qwen4-q4kxl strata_bench 21:23:34
+strata_bench exit 0 21:27:58
+== P11-qwen4-q4kxl mirror-default-run1 21:27:58
+mirror-default-run1 exit 0 21:28:24
+== P11-qwen4-q4kxl mirror-default-run2 21:28:24
+mirror-default-run2 exit 0 21:28:37
+== P11-qwen4-q4kxl mirror-default-run3 21:28:38
+mirror-default-run3 exit 0 21:28:51
+== P11-qwen4-q4kxl mirror-24000-run1 21:28:51
+mirror-24000-run1 exit 0 21:29:20
+== P11-qwen4-q4kxl mirror-24000-run2 21:29:20
+mirror-24000-run2 exit 0 21:29:29
+== P11-qwen4-q4kxl mirror-24000-run3 21:29:29
+mirror-24000-run3 exit 0 21:29:38
+== P11-qwen4-q4kxl needle 21:29:38
+needle exit 0 21:30:43
+== P11-qwen4-q4kxl demo 21:30:43
+demo exit 0 21:31:33
+== P11-qwen4-q4kxl needle-ladder 21:31:33
+needle-ladder exit 0 21:36:13
+== P11-qwen4-q4kxl done (stop=0) 21:36:15
+GPU idle check: VRAM used 15 MiB 21:36:15
+######## P11-qwen36-q4km: <host>-poly11-update-20261206 setup.py --family qwen36 --model UD-Q4_K_M --context 65536 21:36:15
+setup exit 0 21:36:15
+== P11-qwen36-q4km strata_bench 21:36:25
+strata_bench exit 0 21:41:03
+== P11-qwen36-q4km mirror-default-run1 21:41:03
+mirror-default-run1 exit 0 21:41:24
+== P11-qwen36-q4km mirror-default-run2 21:41:24
+mirror-default-run2 exit 0 21:41:34
+== P11-qwen36-q4km mirror-default-run3 21:41:34
+mirror-default-run3 exit 0 21:41:43
+== P11-qwen36-q4km mirror-24000-run1 21:41:43
+mirror-24000-run1 exit 0 21:42:21
+== P11-qwen36-q4km mirror-24000-run2 21:42:21
+mirror-24000-run2 exit 0 21:42:29
+== P11-qwen36-q4km mirror-24000-run3 21:42:29
+mirror-24000-run3 exit 0 21:42:35
+== P11-qwen36-q4km needle 21:42:35
+needle exit 0 21:44:00
+== P11-qwen36-q4km demo 21:44:00
+demo exit 0 21:45:04
+== P11-qwen36-q4km needle-ladder 21:45:04
+needle-ladder exit 0 21:52:13
+== P11-qwen36-q4km done (stop=0) 21:52:14
+GPU idle check: VRAM used 15 MiB 21:52:14
+poly.11 pack expert profiles restored to their pre-job state 21:52:14
+== job finished (stop=0); production NOT restored (Bench mode) 21:52:14

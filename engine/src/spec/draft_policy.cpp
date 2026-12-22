@@ -17,6 +17,10 @@ namespace {
 // (sizes 9-16, above the measured curves: +0.4 a token)
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                    4.0, 4.4, 4.8, 5.2, 5.6, 6.0, 6.4, 6.8};
+// Flatter initial prior when every routed expert is resident in VRAM (all_cached): no per-token CPU offload cliff,
+// so wider speculative windows (MTP w=8, DFlash2 w=8) aren't throttled by partial-cache +35%/token heuristics.
+constexpr double kShapeAllCached[DraftPolicy::kMaxT + 1] = {0.0,  1.0,  1.08, 1.16, 1.24, 1.32, 1.40, 1.48, 1.56,
+                                                            1.66, 1.76, 1.86, 1.96, 2.06, 2.16, 2.26, 2.36};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -495,15 +499,16 @@ double DraftPolicy::lookup_rate(int match) const {
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
+    const double* shape = all_cached_ ? kShapeAllCached : kShape;
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
     for (int u = 1; u <= kMaxT; ++u)
         if (cost_n_[bk_][u] > 0) {
             const double w = std::min(cost_n_[bk_][u], 20.0);
-            num += w * cost_[bk_][u] * kShape[t] / kShape[u];
+            num += w * cost_[bk_][u] * shape[t] / shape[u];
             den += w;
         }
-    return den > 0 ? num / den : kShape[t];
+    return den > 0 ? num / den : shape[t];
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {

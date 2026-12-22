@@ -23,6 +23,11 @@
 // The activations (gemm_iq_i8_quantize): [rows][K] int8 codes, then [rows][K / 32] float scales, then [rows][K / 32]
 // floats scale * (sum of the block's codes).  A block of 32 values: scale = max|x| / 127, code = round(x / scale).
 constexpr int I8M_NT = 256;
+// gfx1010's dot4 body (v_pk_mad_i16): the products of int8 activation codes (within +-127) and a type's weight codes a
+// 16-bit lane can sum before it goes into an int (32,767): Q4_K (codes 0..15) 16, Q5_K and Q5_1 (GGUF type 7, codes
+// 0..31) 8, any other (within +-128) 2.  poly_mmq_paths_test's saturated codes check each.
+__host__ __device__ constexpr int i8m_chain(int t) { return t == 12 ? 16 : t == 13 || t == 7 ? 8 : 2; }
+static_assert(16 * 15 * 127 <= 32767 && 8 * 31 * 127 <= 32767 && 2 * 128 * 127 <= 32767, "i8m_chain(): a lane's sum fits");
 constexpr int I8M_LD = 68;   // words of a shared row of codes: 64 + 4, so the 8 rows a warp reads at once lie in 8 banks
 
 #define STRATA_I8M_TYPES(X) X(2) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(19) X(39) X(40) X(42)
@@ -192,7 +197,9 @@ __device__ __forceinline__ void i8m_cp_wait() {
 #define I8M_WMMA 0
 #define I8M_DOT4 1
 #elif defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
-                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1010__))
+// gfx1010 (RDNA1) has no dot instructions: its __dp4a is the SDWA sequence (hip_compat/intrinsics.hpp, change 1 of
+// STRATA_AMD_COMMUNITY_TUNING), and the host takes this body for it while that switch is on (i8m_card())
 #define I8M_DOT4 1
 #else
 #define I8M_DOT4 0
@@ -1042,6 +1049,64 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                         if constexpr (HAS_MIN) mn[i] = s_wm[r * LDB + kb];
                     }
                 }
+#if defined(__gfx1010__)
+                if constexpr (i8m_chain(T) >= 8) {
+                // gfx1010 (no dot instructions): the block's 32 products of a weight row and an activation row by
+                // v_pk_mad_i16, two a instruction, the bytes split once into signed 16-bit pairs (even bytes, odd
+                // bytes).  A 16-bit lane sums as many products as it can hold (i8m_chain(): the activation codes are
+                // within +-127, the weights' codes within the type's range), then goes into the int.  The block's sum
+                // is the same integer as dot8()'s, so the output is the same bits.
+                typedef short i8m_s2 __attribute__((ext_vector_type(2)));
+                constexpr int CH = i8m_chain(T);
+                const auto split = [](uint32_t v, i8m_s2& ev, i8m_s2& od) {
+                    typedef unsigned short i8m_u2 __attribute__((ext_vector_type(2)));
+                    const i8m_u2 u = __builtin_bit_cast(i8m_u2, v);
+                    ev = __builtin_bit_cast(i8m_s2, (i8m_u2) (u << 8)) >> 8;   // (the left shift unsigned: no signed overflow)
+                    od = __builtin_bit_cast(i8m_s2, u) >> 8;
+                };
+                i8m_s2 we[4][8], wo[4][8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t ww[8] = {wa[i].x, wa[i].y, wa[i].z, wa[i].w, wb[i].x, wb[i].y, wb[i].z, wb[i].w};
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) split(ww[q], we[i][q], wo[i][q]);
+                }
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) {
+                    const int m = ag + 16 * j;
+                    if (m >= ntok) break;
+                    const uint4 xa = *(const uint4*) (s_x + m * I8M_LD + 8 * kb), xb = *(const uint4*) (s_x + m * I8M_LD + 8 * kb + 4);
+                    const float xs = s_xq[kb * XSTR + m];
+                    float sm = 0.0f;
+                    if constexpr (HAS_MIN) sm = s_xq[kb * XSTR + MT + m];
+                    i8m_s2 xe[8], xo[8];
+                    {
+                        const uint32_t xx[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) split(xx[q], xe[q], xo[q]);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int c = 0, n = 0;
+                        i8m_s2 t = {0, 0};
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) {
+                            t = xe[q] * we[i][q] + t;
+                            t = xo[q] * wo[i][q] + t;
+                            n += 2;
+                            if (n >= CH || q == 7) {
+                                c += (int) t.x + (int) t.y;
+                                t = (i8m_s2) {0, 0};
+                                n = 0;
+                            }
+                        }
+                        acc[i][j] = fmaf((float) c, w[i] * xs, acc[i][j]);
+                        if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
+                    }
+                }
+                } else   // the types whose lanes would widen every 2 products: dot8() was faster (IQ4_XS: 7.97 against 8.77 ms)
+#endif
+                {
 #pragma unroll
                 for (int j = 0; j < TJ; ++j) {
                     const int m = ag + 16 * j;
@@ -1055,6 +1120,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                         acc[i][j] = fmaf((float) dot8(xa, xb, wa[i], wb[i]), w[i] * xs, acc[i][j]);
                         if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
                     }
+                }
                 }
             }
         }
@@ -1276,6 +1342,16 @@ std::atomic<bool> i8m_turing{false};
 
 // the current card: int8 tensor cores in the code it runs (Ampere's, or Turing's when asked), and the shared memory
 // it gives a block
+#if defined(__HIPCC__)
+// gfx1010 (RX 5700 / 5700 XT): a prompt's quantized products on RDNA2's dot4 body, in place of dequantizing each matrix
+// to halves for a rocBLAS product (a dequantize and a GEMM launch an expert).  RX 5700 XT, Windows 11, Qwen4-35B-A3B
+// UD-IQ4_XS, a 6,000-token prompt: 206 -> 451 tokens/s.  With STRATA_AMD_COMMUNITY_TUNING (whose change 1 is the SDWA
+// dot product this body runs on); STRATA_PF_I8MMA=0 keeps the halves, as on every card.
+static bool i8m_gfx1010(const char* gcn) {
+    return strata::amd_community::tuning_on() && strata::kernels::gfx_arch_is(gcn, "gfx1010");
+}
+#endif
+
 I8mCard i8m_card() {
     static I8mCard known[64];
     static std::mutex mu;
@@ -1284,15 +1360,15 @@ I8mCard i8m_card() {
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return I8mCard{};
     std::lock_guard<std::mutex> lock(mu);
 #if defined(__HIPCC__)
-    // HIP: RDNA3's and RDNA4's matrix cores (i8m_wmma), arch 1100 or 1200, and RDNA2's dot4 (I8M_DOT4), arch 1030; any
-    // other AMD card has no pass of the kernel
+    // HIP: RDNA3's and RDNA4's matrix cores (i8m_wmma), arch 1100 or 1200, and RDNA2's dot4 (I8M_DOT4), arch 1030, which
+    // gfx1010 takes too (i8m_gfx1010()); any other AMD card has no pass of the kernel
     if (!known[dev].read) {
         I8mCard c;
         c.read = true;
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             c.arch = gfx_arch_is_gfx12_wmma(p.gcnArchName) ? 1200 : gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 1100
-                   : gfx_arch_is_rdna2(p.gcnArchName) ? 1030 : 0;
+                   : gfx_arch_is_rdna2(p.gcnArchName) || i8m_gfx1010(p.gcnArchName) ? 1030 : 0;
             c.shared = (size_t) p.sharedMemPerBlock;
             c.shared_sm = (size_t) p.maxSharedMemoryPerMultiProcessor;
         }

@@ -236,6 +236,13 @@ void Spill::release() const {
     if (pinned_ram_) return;
     const bool used = used_;
     used_ = false;
+    if (readers_ > 0) {
+        if (heap_ && !filed_ && !queued_ && n_ > 0) {
+            queued_ = true;
+            writer().add([s = shared_from_this()] { s->write(); });
+        }
+        return;
+    }
     if (heap_) {
         if (filed_) {   // written out while a request used it
             delete[] heap_;
@@ -247,6 +254,34 @@ void Spill::release() const {
         return;
     }
     if (view_ && used) drop();
+}
+
+const uint8_t* Spill::pin_read() const {
+    std::lock_guard<std::mutex> l(m_);
+    if (heap_) {
+        ++readers_;
+        return heap_;
+    }
+    if (!filed_) return nullptr;   // null: no memory for it
+    if (!view_) map();
+    if (!view_) return nullptr;
+    if (cold_) bring_in(view_, n_);
+    cold_ = false;
+    ++readers_;
+    return view_;
+}
+
+void Spill::unpin_read() const {
+    std::lock_guard<std::mutex> l(m_);
+    if (readers_ > 0) --readers_;
+    if (readers_ == 0 && !used_ && !pinned_ram_) {
+        if (heap_ && filed_) {
+            delete[] heap_;
+            heap_ = nullptr;
+        } else if (view_ && !cold_) {
+            drop();
+        }
+    }
 }
 
 bool Spill::pin_ram() const {
@@ -300,7 +335,7 @@ void Spill::write() const {
     }
     file_ = f;
     filed_ = true;
-    if (!used_ && !pinned_ram_) {
+    if (!used_ && !pinned_ram_ && readers_ == 0) {
         delete[] heap_;
         heap_ = nullptr;
     }
@@ -312,7 +347,12 @@ void Spill::map() const {
     if (mapping_) view_ = (uint8_t*) MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, n_);
 #else
     void* p = mmap(nullptr, n_, PROT_READ, MAP_SHARED, (int) file_, 0);
-    if (p != MAP_FAILED) view_ = (uint8_t*) p;
+    if (p != MAP_FAILED) {
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+        (void) madvise(p, n_, MADV_NOHUGEPAGE);
+#endif
+        view_ = (uint8_t*) p;
+    }
 #endif
     if (!view_) throw std::runtime_error("the conversation cache could not map its temporary file");
     cold_ = true;

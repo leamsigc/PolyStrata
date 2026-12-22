@@ -1,0 +1,65 @@
+Using the PolyStrata server already running at http://127.0.0.1:8099.
+Note: the server runs 1 request(s) at a time (--batch), so 2 clients will partly wait their turn.
+Running the suite (about 3-10 minutes) ...
+warming up (not measured) ...
+  calibrated: about 1.42 tokens per word
+chat: 3 short questions x 3 runs, up to 100 new tokens
+  run 1 q1: decode 46.4 tok/s, first token 1.167 s, 100 tokens
+  run 1 q2: decode 44.5 tok/s, first token 1.188 s, 100 tokens
+  run 1 q3: decode 45.8 tok/s, first token 1.12 s, 100 tokens
+  run 2 q1: decode 43.2 tok/s, first token 1.13 s, 100 tokens
+  run 2 q2: decode 45.6 tok/s, first token 1.08 s, 100 tokens
+  run 2 q3: decode 46.1 tok/s, first token 1.193 s, 100 tokens
+  run 3 q1: decode 43.7 tok/s, first token 1.127 s, 100 tokens
+  run 3 q2: decode 45.7 tok/s, first token 1.093 s, 100 tokens
+  run 3 q3: decode 46.2 tok/s, first token 1.141 s, 100 tokens
+4K prompt: 3 fresh prompts of about 4096 tokens, 24 new tokens
+  run 1: 4075 tokens, prompt 599.7 tok/s (0 reused), first token 6.883 s
+  run 2: 4075 tokens, prompt 567.0 tok/s (0 reused), first token 7.248 s
+  run 3: 4075 tokens, prompt 584.7 tok/s (0 reused), first token 7.027 s
+16K prompt: 3 fresh prompts of about 16384 tokens, 24 new tokens
+  run 1: 16128 tokens, prompt 582.3 tok/s (0 reused), first token 27.758 s
+  run 2: 16128 tokens, prompt 576.6 tok/s (0 reused), first token 28.033 s
+  run 3: 16128 tokens, prompt 573.0 tok/s (0 reused), first token 28.213 s
+agent: a session of 6 turns with four tools, x 3 runs (corpus: repo_docs)
+  run 1 turn 0: prompt 555, reused 0, read 555, first token 2.377 s
+  run 1 turn 1: prompt 4239, reused 584, read 3655, first token 7.605 s
+  run 1 turn 2: prompt 6029, reused 4290, read 1739, first token 4.106 s
+  run 1 turn 3: prompt 9506, reused 6083, read 3423, first token 7.611 s
+  run 1 turn 4: prompt 12562, reused 9554, read 3008, first token 7.186 s
+  run 1 turn 5: prompt 15752, reused 12607, read 3145, first token 7.86 s
+  run 2 turn 0: prompt 555, reused 0, read 555, first token 2.292 s
+  run 2 turn 1: prompt 4236, reused 581, read 3655, first token 7.495 s
+  run 2 turn 2: prompt 6032, reused 4293, read 1739, first token 4.075 s
+  run 2 turn 3: prompt 9512, reused 6089, read 3423, first token 7.535 s
+  run 2 turn 4: prompt 12566, reused 9558, read 3008, first token 7.175 s
+  run 2 turn 5: prompt 15775, reused 12629, read 3146, first token 7.86 s
+  run 3 turn 0: prompt 555, reused 0, read 555, first token 2.187 s
+  run 3 turn 1: prompt 4236, reused 581, read 3655, first token 7.493 s
+  run 3 turn 2: prompt 6021, reused 4282, read 1739, first token 4.083 s
+  run 3 turn 3: prompt 9501, reused 6078, read 3423, first token 7.637 s
+  run 3 turn 4: prompt 12552, reused 9544, read 3008, first token 7.232 s
+  run 3 turn 5: prompt 15751, reused 12606, read 3145, first token 7.819 s
+concurrency: 2 requests at once x 3 rounds, 128 new tokens each
+  round 1: 256 tokens in 8.3 s = 30.9 tok/s total
+  round 2: 256 tokens in 7.7 s = 33.4 tok/s total
+  round 3: 256 tokens in 7.6 s = 33.5 tok/s total
+32K prompt: skipped (the context is 32768 tokens)
+
+Results (median, range over the runs):
+  chat decode tok/s                     45.70   (43.20 - 46.40, n=9)
+  chat first token (s)                   1.13   (1.08 - 1.19, n=9)
+  4K prompt tok/s                      584.70   (567.00 - 599.70, n=3)
+  4K first token (s)                     7.03   (6.88 - 7.25, n=3)
+  16K prompt tok/s                     576.60   (573.00 - 582.30, n=3)
+  16K first token (s)                   28.03   (27.76 - 28.21, n=3)
+  agent cache hit %                     68.87   (68.85 - 68.89, n=3)
+  agent re-read tokens/session           5.00   (5.00 - 5.00, n=3)
+  agent turn first token (s)             7.50   (4.08 - 7.86, n=15)
+  agent decode tok/s                    43.90   (41.30 - 44.70, n=15)
+  2 clients total tok/s                 33.35   (30.92 - 33.53, n=3)
+  (0 failed request(s), 1 skipped test(s): see the report)
+
+Report: <job-dir>/results/inkling-ud-q4_k_xl-compare/B/P13-pair1/run/README.md
+Share it: open a pull request that adds the folder <job-dir>/results/inkling-ud-q4_k_xl-compare/B/P13-pair1/run (see docs/COMMUNITY_BENCHMARKS.md), or paste README.md into a GitHub issue. Home folders, user and host names and IP addresses are already replaced; read it once before you share it.
+For results other people can compare with, run the standard benchmark: strata bench run (docs/BENCHMARK_PROTOCOL.md).

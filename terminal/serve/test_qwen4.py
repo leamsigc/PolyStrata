@@ -7,6 +7,8 @@ and Issue #415 cross-model prompt-cache isolation on model switch.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -266,6 +268,14 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.svc.shared = {}
         self.svc.set_family("qwen4")
         self.set_reply("thinking step</think>Final answer.")
+
+    def get(self, path: str):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
 
     def post(self, path: str, body: dict):
         req = urllib.request.Request(
@@ -619,6 +629,115 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.assertEqual(got_tc, want_tc)
         self.assertLess(got_tc.index("Paris"), got_tc.index("Tokyo"))
 
+    def test_v1_models_advertises_supported_reasoning_efforts(self):
+        """GET /v1/models advertises `supported_reasoning_efforts` for known families (Qwen4, Inkling, Hy4) and omits
+        it when unknown so legacy /v1/models shapes stay unchanged."""
+        st, raw = self.get("/v1/models")
+        self.assertEqual(st, 200, raw)
+        data = json.loads(raw)["data"]
+        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "medium", "high", "xhigh"])
+
+        # Aliases inherit the advertised efforts cleanly
+        prev_aliases = list(self.svc.aliases)
+        try:
+            self.svc.set_aliases(["q4"])
+            st_a, raw_a = self.get("/v1/models")
+            self.assertEqual(st_a, 200, raw_a)
+            entries = json.loads(raw_a)["data"]
+            self.assertEqual([e["supported_reasoning_efforts"] for e in entries],
+                             [["none", "low", "medium", "high", "xhigh"],
+                              ["none", "low", "medium", "high", "xhigh"]])
+        finally:
+            self.svc.set_aliases(prev_aliases)
+
+        # Advertised "medium" effort works end-to-end across effort_end=False and effort_end=True on all 3 APIs
+        prev_end = self.svc.effort_end
+        try:
+            for effort_end in (False, True):
+                self.svc.effort_end = effort_end
+                for path, body in (
+                    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
+                    ("/v1/responses", {"input": "hi", "reasoning": {"effort": "medium"}}),
+                    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+                                      "output_config": {"effort": "medium"}}),
+                ):
+                    with self.subTest(effort_end=effort_end, path=path):
+                        self.set_reply("plan</think>Final answer.")
+                        st_m, raw_m = self.post(path, body)
+                        self.assertEqual(st_m, 200, raw_m)
+                        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+        finally:
+            self.svc.effort_end = prev_end
+
+        # Family helper consistency across Inkling, Hy4, and generic templates
+        try:
+            other = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, ChatTemplate(QWEN38_TPL),
+                            model_name="generic")
+            self.assertIsNone(other.supported_reasoning_efforts())
+            self.assertNotIn("supported_reasoning_efforts", other.v1_models()[0])
+            other.call_format = "inkling"
+            self.assertEqual(other.supported_reasoning_efforts(),
+                             ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+            other.hy4 = True
+            self.assertEqual(other.supported_reasoning_efforts(), ["none", "high", "max"])
+        finally:
+            self.svc.set_family("qwen4")
+
+    def test_max_tokens_one_probe_suppresses_still_thinking_warning(self):
+        """A 1-token cache-warmer / probe request that did not explicitly request thinking suppresses the noisy
+        `reached max tokens while still thinking` warning while keeping the normal prompt prefix intact."""
+        hint = "reached max tokens while still thinking"
+        msg = [{"role": "user", "content": "warmup probe"}]
+        self.set_reply("still thinking through the problem without closing")
+
+        # 1) Omitted effort + max_tokens=1 -> no warning, and prompt keeps default thinking prefix for KV reuse
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["choices"][0]["finish_reason"], "length")
+        self.assertNotIn(hint, out.getvalue())
+        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+
+        # 2) Server config_effort set + client omits effort + max_tokens=1 -> still no warning
+        self.svc.config_effort = "high"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertNotIn(hint, out.getvalue())
+        self.svc.config_effort = None
+
+        # 3) Explicit reasoning_effort or enable_thinking=True + max_tokens=1 -> warning still emitted
+        for extra in ({"reasoning_effort": "high"}, {"chat_template_kwargs": {"enable_thinking": True}}):
+            with self.subTest(extra=extra):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1, **extra})
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 4) Client-spoofed `_strata_effort_defaulted` must be stripped even with empty shared/config defaults
+        for path, body in (
+            ("/v1/chat/completions", {"messages": msg, "max_tokens": 1, "reasoning_effort": "high",
+                                      "_strata_effort_defaulted": True}),
+            ("/v1/responses", {"input": "warmup probe", "max_output_tokens": 1, "reasoning": {"effort": "high"},
+                               "_strata_effort_defaulted": True}),
+        ):
+            with self.subTest(spoof=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post(path, body)
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 5) Larger cap (max_tokens=10) with omitted effort -> warning still emitted
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 10})
+        self.assertEqual(st, 200, raw)
+        self.assertIn(hint, out.getvalue())
+
 
 class Issue415PromptCacheIsolation(unittest.TestCase):
     """Issue #415: incremental / exact prompt cache keys must include model/template/tokenizer identity and clear on
@@ -850,6 +969,276 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         off_args = S.engine_args({**dflash_cfg, "drafting": "off"}, announce=False)
         self.assertNotIn("--draft-model", off_args)
         self.assertIn("--no-draft", off_args)
+
+    def test_prefix_at_emitted_only_when_shared_prefix_enabled_and_spoof_stripped(self):
+        """Service emits PREFIX_AT_KEY ONLY when INFO has both `prefix_at=1` and `shared_prefix_mib > 0`,
+        never when default `shared_prefix_mib=0` / legacy INFO / Hy4 / images / user-only / short system prompt,
+        strips client-spoofed keys without mutating caller dicts, and StrataEngine emits `prefix_at=<POS>` on
+        both solo GEN and batch BGEN."""
+        import threading
+        from serve.server import PREFIX_AT_KEY, StrataEngine
+
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=8192)
+        seen: list[dict] = []
+        orig_gen = eng.generate
+
+        def spy_gen(ids, max_new, sampling, cancel, embeddings=None):
+            seen.append(dict(sampling or {}))
+            return orig_gen(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng.generate = spy_gen
+        svc = Service(eng, tok, ChatTemplate(QWEN4_TPL), model_name="qwen4-35b-a3b")
+
+        long_sys = "System rules: " + ("alpha beta gamma " * 30)   # > 256 tokens
+        long_msgs = [{"role": "system", "content": long_sys}, {"role": "user", "content": "Hello?"}]
+        long_ids = svc.encode_prompt(long_msgs, None, {"reasoning_effort": "off"})
+        want_end = svc._system_turn_end(long_ids)
+        self.assertIsNotNone(want_end)
+        self.assertGreaterEqual(want_end, 256)
+        self.assertLess(want_end, len(long_ids) - 1)
+        self.assertTrue(tok.decode(long_ids[want_end:]).startswith("<|im_start|>user\nHello?"))
+
+        short_msgs = [{"role": "system", "content": "Short"}, {"role": "user", "content": "Hello?"}]
+        short_ids = svc.encode_prompt(short_msgs, None, {"reasoning_effort": "off"})
+        self.assertLess(svc._system_turn_end(short_ids), 256)
+
+        # User-only Qwen4 prompt without leading system turn returns None
+        raw_user_only = tok.encode("<|im_start|>user\n" + ("u" * 300) + "<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        self.assertIsNone(svc._system_turn_end(raw_user_only))
+
+        # 1) Default INFO (shared_prefix_mib=0, prefix_at=0) AND (prefix_at=1, shared_prefix_mib=0) -> NEVER sent
+        for info in ({"sessions": 1}, {"sessions": 1, "shared_prefix_mib": 0, "prefix_at": 0},
+                     {"sessions": 1, "shared_prefix_mib": 0, "prefix_at": 1}):
+            eng.info = info
+            seen.clear()
+            caller = {"temperature": 0.0, PREFIX_AT_KEY: 999}
+            list(svc.run(long_ids, False, None, 16, caller, threading.Event()))
+            self.assertNotIn(PREFIX_AT_KEY, seen[-1], info)
+            self.assertEqual(caller[PREFIX_AT_KEY], 999)
+
+        # 2) Opt-in INFO (shared_prefix_mib=64, prefix_at=1) -> attaches exact multi-turn system boundary
+        eng.info = {"sessions": 1, "shared_prefix_mib": 64, "prefix_at": 1}
+        seen.clear()
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0}, threading.Event()))
+        self.assertEqual(seen[-1].get(PREFIX_AT_KEY), want_end)
+
+        # 3) Short system prefix (< 256 tokens) -> omitted even with spoofed key
+        seen.clear()
+        spoof = {"temperature": 0.0, PREFIX_AT_KEY: 400}
+        list(svc.run(short_ids, False, None, 16, spoof, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+        self.assertEqual(spoof[PREFIX_AT_KEY], 400)
+
+        # 4) Hy4 engine -> omitted
+        eng.hy4_engine = True
+        seen.clear()
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0}, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+        eng.hy4_engine = False
+
+        # 5) Image request -> omitted
+        seen.clear()
+        svc.embeddings.path = "/tmp/fake.emb"
+        svc.embeddings.pad = 1
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0, PREFIX_AT_KEY: want_end}, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+
+        # 6) Real StrataEngine wire lines for solo GEN and batch BGEN (+ strict default-off omission)
+        stub = (
+            "import sys\n"
+            "info = sys.argv[1]\n"
+            "log = open(sys.argv[2], 'w', encoding='utf-8')\n"
+            "print('INFO ' + info, flush=True)\n"
+            "print('READY 4096 stop', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line or line == 'QUIT': break\n"
+            "    log.write(line + '\\n'); log.flush()\n"
+            "    f = line.split()\n"
+            "    if f[0] in ('GEN', 'GENI'):\n"
+            "        print('RESUME 0', flush=True)\n"
+            "        print('T 42', flush=True)\n"
+            "        print('DONE 1 10 1.0 1.0 stop 0 0 0 0 0 0 0 0.0 10 0', flush=True)\n"
+            "    elif f[0] in ('BGEN', 'BGENI'):\n"
+            "        slot = f[1]\n"
+            "        print('RESUME 0', flush=True)\n"
+            "        print('T 42', flush=True)\n"
+            "        print('DONE 1 10 1.0 1.0 length 0 0 0 0 0 0 0 0.0 10 0', flush=True)\n"
+            "        print(f'BADM {slot} 0', flush=True)\n"
+            "log.close()\n"
+        )
+
+        def run_wire(info_str: str, max_new: int, emb_path: str | None = None) -> str:
+            with tempfile.TemporaryDirectory() as td:
+                script = Path(td) / "stub.py"
+                log_path = Path(td) / "wire.log"
+                script.write_text(stub, encoding="utf-8")
+                real_popen = S.subprocess.Popen
+                with mock.patch.object(
+                    S.subprocess, "Popen",
+                    lambda cmd, **kw: real_popen([sys.executable, "-u", str(script), info_str, str(log_path)], **kw),
+                ):
+                    se = StrataEngine("strata-poly", [])
+                se.turn_ids = set(svc.turn_ids)
+                try:
+                    sampling = {PREFIX_AT_KEY: want_end}
+                    if emb_path:
+                        sampling["image_pad"] = 1
+                    toks = [t for t in se.generate(long_ids, max_new, sampling, threading.Event(), embeddings=emb_path)
+                            if t is not None]
+                    self.assertEqual(toks, [42])
+                finally:
+                    se.close()
+                return log_path.read_text(encoding="utf-8").strip()
+
+        # Solo GEN: opt-in emits prefix_at; default shared_prefix_mib=0 omits; images omit
+        line = run_wire("batch_slots=0 shared_prefix_mib=64 prefix_at=1", 4)
+        self.assertTrue(line.startswith("GEN 4 "), line)
+        self.assertIn(f" prefix_at={want_end} ", line)
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=0 prefix_at=0", 4))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=0 prefix_at=1", 4))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=64 prefix_at=1", 4, emb_path="/tmp/e"))
+
+        # Batch BGEN: opt-in emits prefix_at; default shared_prefix_mib=0 omits; images omit
+        line = run_wire("batch_slots=2 shared_prefix_mib=64 prefix_at=1", 1)
+        self.assertTrue(line.startswith("BGEN 0 1 "), line)
+        self.assertIn(f" prefix_at={want_end} ", line)
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=0 prefix_at=0", 1))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=0 prefix_at=1", 1))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=64 prefix_at=1", 1, emb_path="/tmp/e"))
+
+    def test_reasoning_loop_recovery_recomputes_prefix_at_on_retry(self):
+        """Finding 6: when reasoning_loop_recovery='recover' splices focused_recovery_prompt(), the retry pass
+        recomputes PREFIX_AT_KEY from the rebuilt prompt instead of reusing the stale pass-1 index."""
+        import threading
+        from serve.server import HIGH_EFFORT, LOW_EFFORT, PREFIX_AT_KEY
+
+        class ByteTokWithBytes(ByteTokenizer):
+            def token_bytes(self, token):
+                return self.SPECIALS[token - 256].encode() if token >= 256 else bytes([token])
+
+        tok = ByteTokWithBytes()
+        self.assertNotEqual(len(tok.encode(HIGH_EFFORT)), len(tok.encode(LOW_EFFORT)))
+        loop_text = "Need maybe Agent support agent seven b. " * 700
+        seen: list[tuple[list[int], dict]] = []
+
+        class SpyEngine(MockEngine):
+            def __init__(self):
+                super().__init__(tok, [loop_text, "Done.\n</think>\nFinal answer."], max_context=100000)
+                self.info = {"sessions": 1, "shared_prefix_mib": 64, "prefix_at": 1}
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                seen.append((list(ids), dict(sampling or {})))
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng = SpyEngine()
+        svc = Service(eng, tok, None)
+        svc.answer_room = False
+        svc.reasoning_loop_recovery = "recover"
+        pad_sys = "Static system instructions padding. " * 10
+        ids = tok.encode(
+            "<|im_start|>system\n" + pad_sys + HIGH_EFFORT
+            + "<|im_end|>\n<|im_start|>user\nSolve this task<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            parse_special=True,
+        )
+        list(svc.run(ids, True, [], 40000, {"temperature": 0.2}, threading.Event()))
+        self.assertEqual(len(seen), 2)
+        p1, s1 = seen[0]
+        p2, s2 = seen[1]
+        end1, end2 = svc._system_turn_end(p1), svc._system_turn_end(p2)
+        self.assertIsNotNone(end1)
+        self.assertIsNotNone(end2)
+        self.assertNotEqual(end1, end2)
+        self.assertEqual(s1.get(PREFIX_AT_KEY), end1)
+        self.assertEqual(s2.get(PREFIX_AT_KEY), end2)
+
+    def test_system_turn_end_stops_at_first_non_system_turn_on_128k_prompt(self):
+        """_system_turn_end() scans only up to the first non-system turn (+16-token role header) instead of
+        walking a 128K token list."""
+        svc = self._make_qwen4_svc()
+        sys_msgs = [{"role": "system", "content": "Policy " * 30}, {"role": "user", "content": "Hello"}]
+        base_ids = svc.encode_prompt(sys_msgs, None, {"reasoning_effort": "high"})
+        want_end = svc._system_turn_end(base_ids)
+        self.assertIsNotNone(want_end)
+        # Append 128K plain user body tokens after the user turn opener (no further turn tokens needed)
+        huge_plain = base_ids[:want_end + 32] + ([ord("a")] * 131072) + base_ids[want_end + 32:]
+        self.assertEqual(svc._system_turn_end(huge_plain), want_end)
+
+        # Custom sequence verifies no element past want_end + 32 is ever touched (even without list.index C path)
+        class BoundedSeq:
+            def __init__(self, data, limit):
+                self._data = data
+                self._limit = limit
+                self.max_idx = -1
+
+            def __len__(self):
+                return len(self._data)
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    stop = key.stop if key.stop is not None else len(self._data)
+                    if stop > self._limit:
+                        raise AssertionError(f"scanned past limit {self._limit}: slice {key}")
+                    self.max_idx = max(self.max_idx, stop - 1)
+                    return self._data[key]
+                if key >= self._limit:
+                    raise AssertionError(f"scanned past limit {self._limit}: index {key}")
+                self.max_idx = max(self.max_idx, key)
+                return self._data[key]
+
+        seq = BoundedSeq(huge_plain, limit=want_end + 32)
+        self.assertEqual(svc._system_turn_end(seq), want_end)
+        self.assertLess(seq.max_idx, want_end + 32)
+
+    def test_system_turn_end_same_splits_as_the_full_scan(self):
+        """The early-stopping _system_turn_end() gives exactly the split the former full scan of every turn opener
+        gave: Qwen4 and generic paths, one turn id (list.index) and several (the loop), lists and tuples."""
+
+        def full_scan(svc, ids):   # the former implementation (origin/main before the early stop), minus inkling
+            opens = [i for i, t in enumerate(ids) if t in svc.turn_ids]
+            if not opens:
+                return None
+            if svc.qwen4:
+                def is_sys(pos, nxt):
+                    return svc.tok.decode(ids[pos + 1:min(nxt, pos + 16)]).startswith("system\n")
+                if len(opens) < 2 or not is_sys(opens[0], opens[1]):
+                    return None
+                for idx in range(1, len(opens)):
+                    p = opens[idx]
+                    nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                    if not is_sys(p, nxt):
+                        return p
+                return None
+            if len(opens) < 2:
+                return None
+            head = svc.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+            line = head.split("\n", 1)[0].lower()
+            if "system" not in line and "developer" not in line:
+                return None
+            return opens[1]
+
+        svc = self._make_qwen4_svc()
+        tid = next(iter(svc.turn_ids))
+        convs = [
+            [{"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "A"}, {"role": "developer", "content": "B"},
+             {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}],
+            [{"role": "system", "content": "x" * 40}, {"role": "system", "content": "y"}],
+        ]
+        prompts = [svc.encode_prompt(m, None, {"reasoning_effort": e}) for m in convs for e in ("high", "none")]
+        base = prompts[1]
+        prompts += [[], [tid], [tid, tid], base[:5], base + [tid], [tid] + base, base[:3] + [tid] * 3 + base[3:],
+                    [ord("a")] * 40 + [tid] + [ord("b")] * 3]
+        other = ord("\n")   # a second "turn id" that occurs often: the generic multi-id loop
+        for qwen4 in (True, False):
+            for turn_ids in (frozenset({tid}), frozenset({tid, other})):
+                with mock.patch.object(svc, "qwen4", qwen4), mock.patch.object(svc, "turn_ids", turn_ids):
+                    for ids in prompts:
+                        for seq in (list(ids), tuple(ids)):
+                            with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
+                                self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
 
 
 if __name__ == "__main__":

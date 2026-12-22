@@ -144,5 +144,15 @@ void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t col
 void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                   const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                   int64_t ld_dst, void* stream, const int32_t* from);
+/// Mmq::mul_at()'s product for NVFP4 matrices at arbitrary 64-bit byte offsets `at[0..n-1]` from `w` (on device,
+/// 8-byte aligned; >4 GiB safe). Each row's product is nvfp4_x2_mul()'s to the bit.
+void nvfp4_x2_mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+                     int64_t ld_dst, void* stream, const int32_t* from);
+/// Opt-in STRATA_POLY_NVFP4_FAST=1 (default OFF): 32-byte sector-coalesced activation cp.async producer and
+/// Mmq::mul_at() pointer-table dispatch on Blackwell sm_120.
+bool nvfp4_x2_fast_enabled();
+/// For tests: override fast producer selection (-1 = follow STRATA_POLY_NVFP4_FAST env, 0 = stock, 1 = fast).
+void nvfp4_x2_set_fast_override(int mode);
 
 }  // namespace strata::poly

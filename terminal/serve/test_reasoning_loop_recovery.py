@@ -1,8 +1,23 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
+import tempfile
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+from itertools import islice
+from pathlib import Path
+
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOOP_HESITATION_THRESHOLD,
+                          LOOP_WRAP_CHECK_EVERY, REASONING_WRAP_UP, focused_recovery_prompt, model_settings,
+                          reasoning_hesitation_score, reasoning_repeat_coverage, run_config)
+
+
+ACTION_STUBS = "\n\n".join([
+    "Let me run.", "Let me write it.", "Executing now.", "Let me do it.",
+    "I'll run the debug command.", "Let me write it.", "OK.", "Let me execute.",
+    "Let me do it.", "I'll run.", "Writing the command.", "Let me execute.",
+    "OK.", "Let me do it.", "I'll run the debug.", "Let me write it.",
+    "Executing.", "Let me do it.", "OK.", "Let me run the command.",
+])
+HESITATION_LOOP = (ACTION_STUBS + "\n\n") * 32
 
 
 class Tokenizer(ByteTokenizer):
@@ -11,8 +26,9 @@ class Tokenizer(ByteTokenizer):
 
 
 class RecordingEngine(MockEngine):
-    def __init__(self, tokenizer, scripts):
+    def __init__(self, tokenizer, scripts, *, burst_size=1):
         super().__init__(tokenizer, scripts, max_context=100000)
+        self.burst_size = burst_size
         self.calls = []
         self.sampling_calls = []
         self.sampling_objects = []
@@ -21,7 +37,12 @@ class RecordingEngine(MockEngine):
         self.calls.append((list(ids), max_new))
         self.sampling_calls.append(dict(sampling or {}))
         self.sampling_objects.append(sampling)
-        yield from super().generate(ids, max_new, sampling, cancel, **kwargs)
+        tokens = super().generate(ids, max_new, sampling, cancel, **kwargs)
+        if self.burst_size == 1:
+            yield from tokens
+        else:
+            while burst := tuple(islice(tokens, self.burst_size)):
+                yield burst
 
 
 class ReasoningLoopRecovery(unittest.TestCase):
@@ -219,6 +240,125 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def test_wrap_config_and_legacy_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'strata-test.json'
+            path.write_text('{"reasoning_loop_recovery": "wrap"}', encoding='utf-8')
+            self.assertEqual(model_settings(run_config(path))['reasoning_loop_recovery'], 'wrap')
+        self.assertIs(model_settings({})['reasoning_loop_recovery'], False)
+        for value, expected in ((False, False), ('stop', 'stop'), ('recover', 'recover'), (True, 'recover')):
+            with self.subTest(value=value):
+                self.assertEqual(model_settings({'reasoning_loop_recovery': value})['reasoning_loop_recovery'], expected)
+        for value in (None, 0, 'retry', 'WRAP'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'reasoning_loop_recovery'):
+                model_settings({'reasoning_loop_recovery': value})
+
+    def test_hesitation_score_detects_varied_and_single_word_stubs(self):
+        for text in (ACTION_STUBS, 'Wait.\n' * 16, 'OK.\nWait.\nHmm.\n' * 8):
+            with self.subTest(text=text[:32]):
+                self.assertGreaterEqual(reasoning_hesitation_score(text), LOOP_HESITATION_THRESHOLD)
+
+    def test_hesitation_score_ignores_structured_lines(self):
+        cases = {
+            'numbered': '\n'.join(f'{i}. Check the build' for i in range(1, 25)),
+            'plus bullets': '+ Repeat the baseline test\n+ Record the baseline results\n' * 9,
+            'JSON strings': '[\n' + '"Wait.",\n' * 24 + '"OK."\n]',
+            'JSON literals': '[\n' + 'true,\nfalse,\nnull,\n' * 9 + 'true\n]',
+            'source code': 'x = compute(val[0])\n' * 24,
+            'closed fence': '```sh\n' + 'git status\ngit diff\n' * 9 + '```',
+            'open fence': '~~~sh\n' + 'git status\ngit diff\n' * 9,
+            'indented code': '    git status\n    git diff\n' * 9,
+            'only 14 short prose lines': 'Let me run.\n' * 14 + '+ Check the build\n1. Record the result',
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(reasoning_hesitation_score(text), 0.0)
+        self.assertEqual(reasoning_hesitation_score('Let me run.\n' * 15 + '+ Check the build'), 1.0)
+
+    def test_hesitation_score_looks_for_repeats_only_in_recent_prose(self):
+        topics = ('logs', 'build', 'tests', 'output')
+        prose = '\n'.join(f'Check {first} and then review {second}.' for first in topics for second in topics)
+        self.assertEqual(reasoning_hesitation_score(prose), 0.0)
+        self.assertEqual(reasoning_hesitation_score(prose + '\n\n' + prose), 0.0)
+
+    def wrap_service(self, scripts, *, batch=0, burst_size=1):
+        engine = RecordingEngine(self.tok, scripts, burst_size=burst_size)
+        engine.batch = batch
+        service = Service(engine, self.tok, None)
+        service.apply_settings(model_settings({'reasoning_loop_recovery': 'wrap', 'answer_room': False}))
+        return service, engine
+
+    def test_wrap_cuts_the_engine_at_the_first_match_and_reports_both_scores(self):
+        # A Qwen4-style prompt without the Qwen3.8 high-effort string. The first pass alone would hit the cap.
+        ids = self.tok.encode('<|im_start|>user\nDebug the parser<|im_end|>\n<|im_start|>assistant\n<think>\n',
+                              parse_special=True)
+        sampler = {'temperature': 0.6, 'presence_penalty': 0.0}
+        original_sampler = sampler.copy()
+        cap, cut_at = 2048, 2 * LOOP_WRAP_CHECK_EVERY
+        prefix = self.tok.encode(HESITATION_LOOP)[:cut_at]
+        closing = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        for batch, burst_size in ((0, 1), (2, 37)):
+            with self.subTest(batch=batch):
+                service, engine = self.wrap_service([HESITATION_LOOP, 'Final answer after wrap.',
+                                                     'Thinking.\n</think>\nAnother answer.'],
+                                                    batch=batch, burst_size=burst_size)
+                service.api_monitor = bool(batch)  # status must also work without the trace
+                trace = service.begin_request('/v1/chat/completions', {})
+                events = list(service.run(ids, True, [], cap, sampler, threading.Event()))
+                self.assertEqual(engine.calls, [(ids, cap), (ids + prefix + closing, cap - cut_at - len(closing))])
+                self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+                self.assertEqual(events[-1][1]['finish'], 'stop')
+                self.assertIs(engine.sampling_objects[0], engine.sampling_objects[1])
+                self.assertEqual(engine.sampling_calls[0], engine.sampling_calls[1])
+                self.assertEqual(sampler, original_sampler)
+                content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+                self.assertEqual(content, 'Final answer after wrap.')
+                score = service.status['reasoning_hesitation_score']
+                self.assertGreaterEqual(score, LOOP_HESITATION_THRESHOLD)
+                records = [service.status, service.history[-1]]
+                if trace is not None:
+                    records.append(trace)
+                for record in records:
+                    self.assertEqual(record['reasoning_recoveries'], 1)
+                    self.assertEqual(record['reasoning_repeat_coverage'], 0.0)
+                    self.assertEqual(record['reasoning_hesitation_score'], score)
+                service.begin_request('/v1/chat/completions', {})
+                list(service.run(ids, True, [], cap, sampler, threading.Event()))
+                self.assertEqual(service.status['reasoning_recoveries'], 0)
+                self.assertIsNone(service.status.get('reasoning_hesitation_score'))
+                service.apply_settings(model_settings({'answer_room': False}))
+                service.begin_request('/v1/chat/completions', {})
+                list(service.run(ids, True, [], cap, sampler, threading.Event()))
+                self.assertNotIn('reasoning_hesitation_score', service.status)
+                self.assertNotIn('reasoning_repeat_coverage', service.status)
+
+    def test_wrap_prevents_a_later_natural_answer_from_the_first_pass(self):
+        service, _ = self.wrap_service([HESITATION_LOOP[:512] + '\n</think>\nOld answer.', 'New answer.'])
+        events = list(service.run(self.ids, True, [], 2048, {}, threading.Event()))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'New answer.')
+
+    def test_wrap_uses_passage_repetition_to_transition_to_a_tool_call(self):
+        call = '<tool_call>\n<function=lookup>\n<parameter=query>\nparser\n</parameter>\n</function>\n</tool_call>'
+        tools = [{'name': 'lookup', 'input_schema': {'type': 'object', 'properties': {'query': {'type': 'string'}}}}]
+        service, engine = self.wrap_service([self.loop, call])
+        events = list(service.run(self.ids, True, tools, 8192, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        calls = [ev.call for kind, ev in events if kind == 'event' and ev.kind == 'tool_call']
+        self.assertEqual([call.name for call in calls], ['lookup'])
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertGreaterEqual(service.status['reasoning_repeat_coverage'], 0.25)
+        self.assertEqual(service.status['reasoning_hesitation_score'], 0.0)
+
+    def test_wrap_does_not_report_recovery_when_there_is_no_room_to_continue(self):
+        service, engine = self.wrap_service([HESITATION_LOOP])
+        cap = 2 * LOOP_WRAP_CHECK_EVERY
+        events = list(service.run(self.ids, True, [], cap, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertIsNone(service.status.get('reasoning_hesitation_score'))
 
 
 if __name__ == '__main__':

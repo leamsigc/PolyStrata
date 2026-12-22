@@ -1,0 +1,34 @@
+PROMPT (short logic puzzle):
+There are three boxes. One is labelled 'Apples', one 'Oranges', and one 'Apples and Oranges'. Every label is wrong. You may take out one fruit from one box, without looking inside. Which box should you pick from, and how do you then relabel all three boxes correctly? Explain your reasoning briefly.
+
+--- REASONING (None tokens per server, 396 chars) ---
+Classic puzzle. Pick from the box labelled "Apples and Oranges". Since all labels are wrong, that box contains only apples or only oranges. Suppose you draw an apple → it's the Apples box. Then the box labelled "Oranges" cannot be oranges (label wrong) and cannot be apples (already identified), so it's Apples and Oranges. The remaining box labelled "Apples" must be Oranges.
+
+Explain reasoning.
+
+--- ANSWER (1227 chars) ---
+## Pick from the box labelled "Apples and Oranges"
+
+**Why that box?**
+
+Because every label is wrong, the box marked "Apples and Oranges" cannot be a mixed box — it must be pure apples or pure oranges. So a single fruit drawn from it tells you *definitively* what the whole box contains.
+
+By contrast, if you drew from the box labelled "Apples," you might get an apple or an orange (it's either the Oranges box or the Mixed box), and one fruit wouldn't settle it.
+
+**Working it out**
+
+Say you pull out an **apple** from the "Apples and Oranges" box:
+
+1. That box is **Apples** (it can't be mixed, and it contains an apple).
+2. The box labelled "Oranges" can't be oranges (wrong label), and it can't be apples (already found). So it's **Apples and Oranges**.
+3. The box labelled "Apples" must then be **Oranges** by elimination.
+
+If you had pulled out an **orange**, the reasoning mirrors exactly: that box is Oranges, the box labelled "Apples" must be Apples and Oranges (it can't be apples), and the box labelled "Oranges" is Apples.
+
+**Key insight:** the "wrong labels" condition means the mixed box is the only one whose contents are *guaranteed* to be uniform — it's the only box where one sample gives complete information.
+
+--- TOOL CALLS ---
+[]
+
+--- STATS ---
+prompt_tokens 91  completion_tokens 414  first_token 0.78 s  total 6.42 s  decode 73.37 tok/s  finish stop  error 

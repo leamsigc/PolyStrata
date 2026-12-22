@@ -1,0 +1,19 @@
+{
+ "source": "release-hip",
+ "backend": "hip",
+ "platform": "windows-x64",
+ "family": "rdna1",
+ "version": "0.1.66",
+ "archs": [
+  "gfx1010",
+  "gfx1012"
+ ],
+ "rocm": "10.2.0a20260930",
+ "hipblaslt_version": 100500,
+ "vision": "none",
+ "lib_dirs": [
+  "rocm/bin"
+ ],
+ "src": "e46c569f3d3b738d",
+ "portable": true
+}

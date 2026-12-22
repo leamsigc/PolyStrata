@@ -118,7 +118,20 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
     return true;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
+
+// zero-copy indexed head (qwen4.cu): CUDA and Wave32 HIP (SYCL gathers the curated rows instead)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
+inline bool q4_draft_head_indexed_supported(uint32_t type) {
+    return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
+}
+
+// xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
+void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                const void* xq, float* y, int width, int count, int cols, void* stream);
+void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                 float* y, int width, int count, int cols, void* stream);
+#endif
 
 /// Bytes required for planar Q4_0 draft head of `n_rows` rows of `n_in` elements (`n_in % 32 == 0`).
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows);
@@ -137,6 +150,12 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream);
 
+/// Fused planar Q4_0 draft head GEMV + per-CTA top-16 extraction (eliminates writing/reading full `[ncols][n_rows]`
+/// FP32 logits to/from DRAM). Requires `1 <= ncols <= 8`, `n_in <= 2048` (`n_in % 32 == 0`), and `n_blocks >= 1`.
+/// Writes `cval[ncols][n_blocks][16]` and `cidx[ncols][n_blocks][16]` (exact match to `q4_draft_head_gemv` + `topk_part`).
+void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf, float* cval, int32_t* cidx, int n_in,
+                             int64_t n_rows, int ncols, int n_blocks, float scale, void* stream);
+
 /// Gathers `out_rows` raw rows of `row_bytes` bytes each from `src` indexed by `vocab_dev[0..out_rows-1]` into `dst`.
 void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t* vocab_dev, int64_t out_rows,
                                void* dst, void* stream);
@@ -145,6 +164,15 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
 
-#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
+#endif  // !STRATA_GPU_METAL
+
+#if defined(STRATA_GPU_METAL)
+/// Metal curated MTP draft head, zero-copy: y[t][o] = weights[row_ids[o]] . x[t] for `rows` (1..8) q8_1 input rows,
+/// reading the target head in place (a native_mmvq GGUF type).
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream);
+/// out[r].token = vocab_dev[out[r].token] for `rows` results of likeliest() / likeliest_rows() over remapped rows.
+void likeliest_remap_ids(Likeliest* out, int rows, const int32_t* vocab_dev, int n, void* stream);
+#endif
 
 }  // namespace strata::poly

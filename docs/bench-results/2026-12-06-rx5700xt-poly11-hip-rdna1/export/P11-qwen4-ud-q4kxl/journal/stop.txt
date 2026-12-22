@@ -1,0 +1,6 @@
+SUCCESS: The process with PID 4836 (child process of PID 13928) has been terminated.
+SUCCESS: The process with PID 13928 (child process of PID 6400) has been terminated.
+SUCCESS: The process with PID 6400 (child process of PID 12932) has been terminated.
+SUCCESS: The process with PID 11756 (child process of PID 7108) has been terminated.
+SUCCESS: The process with PID 12932 (child process of PID 7108) has been terminated.
+SUCCESS: The process with PID 7108 (child process of PID 21204) has been terminated.

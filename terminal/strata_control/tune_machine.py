@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from strata_control import sysinfo
+from strata_control.childenv import windows_no_window_kwargs
 import re
 import shutil
 import subprocess
@@ -69,7 +70,8 @@ def memory() -> dict[str, int | None]:
 
 def _run(argv: list[str], timeout: float = 10.0) -> str | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
+        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              **windows_no_window_kwargs()).stdout
     except Exception:  # noqa: BLE001
         return None
 

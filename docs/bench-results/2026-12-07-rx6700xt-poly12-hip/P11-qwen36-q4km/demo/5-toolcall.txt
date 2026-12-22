@@ -1,0 +1,30 @@
+PROMPT (tool-call request):
+What's the weather in Lisbon right now? Please give it to me in Celsius.
+
+--- REASONING (None tokens per server, 506 chars) ---
+Thinking Process:
+1.  **Identify User Intent**: The user wants to know the current weather in Lisbon.
+2.  **Identify Required Parameters**:
+   - City: "Lisbon"
+   - Unit: "Celsius" (explicitly requested)
+3.  **Select Tool**: `get_weather`
+4.  **Construct Tool Call**:
+   - `city`: "Lisbon"
+   - `unit`: "celsius"
+5.  **Execute Tool Call**: Call the function with the specified parameters.
+6.  **Process Response**: (Wait for tool output, then format it for the user) -> I will generate the tool call now.✅
+
+
+--- ANSWER (0 chars) ---
+
+
+--- TOOL CALLS ---
+[
+ {
+  "name": "get_weather",
+  "arguments": "{\"city\":\"Lisbon\",\"unit\":\"celsius\"}"
+ }
+]
+
+--- STATS ---
+prompt_tokens 304  completion_tokens 192  first_token 1.15 s  total 3.12 s  decode 97.64 tok/s  finish tool_calls  error 

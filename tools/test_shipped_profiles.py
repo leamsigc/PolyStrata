@@ -1,51 +1,52 @@
-"""The expert profiles that setup copies into a model's pack must exist, and Inkling 2 Mini's must fit the model.
+"""Check setup's shipped expert profiles and the dense Inkling and Qwen4 seed files.
 
-setup.py names each profile as "profile": "<file>" in terminal/data/.  Setup copies the file with shutil.copyfile() the
-first time it prepares a pack, so a name with no file stops that model's install; the engine reads the copy as
---expert-profile (lines of "layer expert count").
-
-Fails when
-  * a "profile" name in terminal/setup.py has no file in terminal/data/;
-  * Inkling 2 Mini's profile is not 24 layers of 128 experts, a line a (layer, expert), counts of whole numbers.
-
-Run:  python -m unittest tools.test_shipped_profiles   (or pytest tools/test_shipped_profiles.py)
+Run with python -m unittest tools.test_shipped_profiles.
 """
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "terminal" / "data"
 SETUP = ROOT / "terminal" / "setup.py"
 
-INKLING_PROFILE = "expert-profile-inkling-mini.txt"
-INKLING_LAYERS, INKLING_EXPERTS = 24, 128   # inkling2_loop.block_count and .expert_count of Inkling 2 Mini
+PROFILE_SHAPES = {
+    "expert-profile-inkling-mini.txt": (24, 128),
+    "expert-profile-qwen4.txt": (41, 256),  # 40 trunk layers and one MTP draft layer
+}
 
 
 class ShippedProfiles(unittest.TestCase):
+    def test_qwen4_families_share_shipped_profile(self):
+        with patch.object(sys, "path", [str(SETUP.parent), *sys.path]):
+            from setup import QWEN4_FAMILIES
+        for family in ("qwen4", "qwen4-gsq"):
+            with self.subTest(family=family):
+                self.assertEqual(QWEN4_FAMILIES[family]["profile"], "expert-profile-qwen4.txt")
+
     def test_every_named_profile_exists(self):
-        names = sorted(set(re.findall(r'"profile":\s*"([^"]+)"', SETUP.read_text(encoding="utf-8"))))
-        self.assertTrue(names, "no \"profile\" entry found in terminal/setup.py: has its layout changed?")
-        missing = [n for n in names if not (DATA / n).is_file()]
-        self.assertEqual(missing, [], "setup.py names expert profiles that terminal/data/ does not have")
+        names = set(re.findall(r'"profile":\s*"([^"]+)"', SETUP.read_text(encoding="utf-8")))
+        self.assertFalse(PROFILE_SHAPES.keys() - names, "setup must name both Inkling and Qwen4 profiles")
+        for name in sorted(names):
+            with self.subTest(name=name):
+                self.assertTrue((DATA / name).is_file())
 
-    def test_inkling_profile_is_named_by_setup(self):
-        self.assertIn(f'"profile": "{INKLING_PROFILE}"', SETUP.read_text(encoding="utf-8"))
-
-    def test_inkling_profile_covers_every_expert_once(self):
-        seen = set()
-        for n, line in enumerate((DATA / INKLING_PROFILE).read_text(encoding="utf-8").splitlines(), 1):
-            parts = line.split()
-            self.assertEqual(len(parts), 3, f"line {n}: not 'layer expert count'")
-            layer, expert, count = (int(p) for p in parts)   # (a non-integer fails here)
-            self.assertTrue(0 <= layer < INKLING_LAYERS, f"line {n}: layer {layer}")
-            self.assertTrue(0 <= expert < INKLING_EXPERTS, f"line {n}: expert {expert}")
-            self.assertGreaterEqual(count, 0, f"line {n}: a negative count")
-            self.assertNotIn((layer, expert), seen, f"line {n}: ({layer}, {expert}) twice")
-            seen.add((layer, expert))
-        self.assertEqual(len(seen), INKLING_LAYERS * INKLING_EXPERTS, "an expert has no line")
+    def test_dense_profiles_cover_every_expert_in_order(self):
+        for name, (layers, experts) in PROFILE_SHAPES.items():
+            with self.subTest(name=name):
+                lines = (DATA / name).read_text(encoding="ascii").splitlines()
+                self.assertEqual(len(lines), layers * experts)
+                total = 0
+                for i, line in enumerate(lines):
+                    layer, expert, count = map(int, line.split())
+                    self.assertEqual((layer, expert), divmod(i, experts), f"line {i + 1}")
+                    self.assertGreaterEqual(count, 0, f"line {i + 1}")
+                    total += count
+                self.assertGreater(total, 0)
 
 
 if __name__ == "__main__":

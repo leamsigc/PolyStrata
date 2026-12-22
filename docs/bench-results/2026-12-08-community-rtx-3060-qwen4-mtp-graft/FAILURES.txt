@@ -1,0 +1,19 @@
+FAILURES and incidents, MTP-graft RERUN (UNOFFICIAL), PolyStrata main d7b01bb, RTX 3060, 2026-12-08 10:23-12:34
+
+No stop rule triggered. Six fresh loads (A1 B1 A2 B2 A3 B3). Every tool exited 0 in every load (outcmp, chatlong, strata_bench, needle,
+needle-ladder). The card check replied "ready" in every load. The error scans found no OOM, CUDA or crash lines, so no error-scan.txt was written,
+and no FAILURES-raw.txt was written. Needle 3/3 and ladder 9/9 in every load. GPU max 48 C; free RAM never below 44 GiB; no engine was left
+running after any load. Nobody used the console during the run: the last console input was before 08:55, and the idle monitor read
+13209 s at 12:34.
+
+Notes (not failures):
+- Re-hashing both 24.7 GB shard 1 files took 32 min before A1 (10:23-10:55). Both matched: original c70ce391...7cb8, grafted df7f699d...21e6.
+- Each load's log has a "+ if(-not $srv.HasExited) ..." line. This is PowerShell 5.1 echoing taskkill's stderr as an error record when the
+  owned server tree is stopped. It was present in attempt 5 too, and in every load the engine-leftover check is empty.
+- chatlong decode depends strongly on the request's position: in every load, requests 1-5 run at about 23-54 tok/s and requests 6-12 at
+  about 50-64 tok/s. That is consistent with the engine's expert placement warming up after a fresh load (the profile is restored to the same
+  snapshot before each load). Both arms start from the same state, so the comparison is paired by prompt (README).
+- strata_bench's own 100-token chat decode is 65.6-70.4 tok/s here, against 42.9-53.6 in attempt 5. In this rerun it runs after outcmp and
+  chatlong (about 4.5 min of generation), so the expert placement is warmer. Its numbers are not comparable with attempt 5's.
+
+--- FAILURES-raw.txt: none written (no failure lines)

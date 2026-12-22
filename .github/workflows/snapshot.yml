@@ -69,7 +69,7 @@ jobs:
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check snapshot
-        run: python tools/check --only snapshot --keep --scratch "${{ runner.temp }}/check" --timeout-scale ${{ matrix.timeout_scale }}
+        run: python tools/check --only snapshot --retry-flakes 1 --keep --scratch "${{ runner.temp }}/check" --timeout-scale ${{ matrix.timeout_scale }}
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

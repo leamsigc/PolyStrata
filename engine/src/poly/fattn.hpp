@@ -59,11 +59,74 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
 /// with ml_out (n_head floats a token pair) each token's (max, sum) of its softmax is written there for merging.
 bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long long* at, int room, float* out,
              int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream,
-             bool whole = false, float* ml_out = nullptr);
+             bool whole = false, float* ml_out = nullptr, const uint16_t* tree_mask = nullptr);
 
 /// fdec_q8() over an fp16 cache (keys and vals, kv_heads * dim halves a row), read where it lies.
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
-              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
+              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr,
+              const uint16_t* tree_mask = nullptr);
+
+/// Parameters for ring-buffered / sliding-window HD=256 GQA decode attention with on-device `pos_dev`
+/// start-chunk derivation (Basalt 230c9405). Used by captured DMTP / DFlash2 draft graphs.
+struct FdecRingParams {
+    const int32_t* pos_dev = nullptr;   ///< device anchor pos0 (captured graphs); nullptr => host pos0
+    int64_t pos0 = 0;                   ///< host anchor pos0 when pos_dev == nullptr
+    int64_t window = 0;                 ///< > 0: sliding window length; <= 0: full history [min_pos, hi)
+    int64_t min_pos = 0;                ///< lower bound on visible positions
+    int64_t cap = 0;                    ///< ring capacity in cells (position p stored at slot p % cap)
+    int max_chunks = 0;                 ///< chunk budget (0 => derive from window/cap)
+    bool causal = false;                ///< false: bidirectional block; true: causal row t sees <= pos0 + t
+    bool block = true;                  ///< when !causal && window > 0: all rows share anchor's lo = max(min_pos, pos0 - window + 1)
+};
+
+/// Opt-in XOR-swizzled HD=256 NTL=2 decode kernel switch (`STRATA_POLY_FDEC_XOR=1`, default ON on SM80+).
+#if defined(STRATA_GPU_METAL)
+inline bool fdec_xor_enabled() { return false; }
+inline void fdec_xor_override(int) {}
+inline void fdec_xor_warmup(int = -1) {}
+inline size_t fdec_xor_ring_scratch_floats(int, int, int = 64) { return 0; }
+inline bool fdec_xor_ring_f16(const float*, const uint16_t*, const uint16_t*, const FdecRingParams&, int, int, int,
+                              int, float, float*, size_t, float*, const float*, void*) {
+    return false;
+}
+inline bool fdec_xor_ring_q8(const float*, Kvq8, Kvq8, const FdecRingParams&, int, int, int, int, float, float*,
+                             size_t, float*, const float*, void*) {
+    return false;
+}
+inline bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int,
+                       int, int, float, float*, size_t, void*, bool = false, float* = nullptr,
+                       const uint16_t* = nullptr) {
+    return false;
+}
+#else
+bool fdec_xor_enabled();
+void fdec_xor_override(int mode);   // -1 = read env, 0 = force off, 1 = force on (tests)
+
+/// Pre-capture dynamic SMEM opt-in warmup for all HD=256 NTL=2 XOR-swizzled decode kernels (Basalt #2019).
+/// Must be called outside cudaStreamBeginCapture so 49,664 B dynamic SMEM never silently falls back to NTL=1.
+void fdec_xor_warmup(int dev = -1);
+
+/// Scratch floats required by fdec_xor_ring_f16 / fdec_xor_ring_q8 for `n_head` query heads and `n` rows.
+size_t fdec_xor_ring_scratch_floats(int n_head, int n, int max_splits = 64);
+
+/// XOR-swizzled HD=256 NTL=2 GQA decode over a ring-buffered FP16 KV cache with on-device `pos_dev`
+/// sliding-window start-chunk derivation (`row_base_from`, Basalt 230c9405) and optional fused output gating
+/// (`gate_q` interleaved `[n, n_head, 2, 256]`, reading gate at head offset `+256`).
+bool fdec_xor_ring_f16(const float* q, const uint16_t* k_ring, const uint16_t* v_ring, const FdecRingParams& p, int n,
+                       int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats,
+                       float* out, const float* gate_q, void* stream);
+
+/// Same as fdec_xor_ring_f16 over a ring-buffered PolyStrata Kvq8 cache (8 FP16 scales per 256-dim head).
+bool fdec_xor_ring_q8(const float* q, Kvq8 k_ring, Kvq8 v_ring, const FdecRingParams& p, int n, int dim, int n_head,
+                      int kv_heads, float scale, float* scratch, size_t scratch_floats, float* out,
+                      const float* gate_q, void* stream);
+
+/// Opt-in XOR-swizzled Tensor Core decode over native unrotated NVFP4-G16 caches (`STRATA_POLY_FDEC_XOR=1`).
+bool fdec_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
+                const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale,
+                float* scratch, size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr,
+                const uint16_t* tree_mask = nullptr);
+#endif
 
 }  // namespace strata::poly

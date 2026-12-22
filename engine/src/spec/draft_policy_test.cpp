@@ -952,6 +952,69 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+    {
+        // Full-VRAM prior shape (set_all_cached): default stays byte-identical (partial-cache kShape),
+        // while set_all_cached(true) uses the flatter +8%/token prior so wide w=8 windows are not throttled.
+        DraftPolicy partial(8);
+        check(!partial.all_cached(), "set_all_cached: defaults to false");
+        check(std::fabs(partial.cost_ms(1) - 1.0) < 1e-9 && std::fabs(partial.cost_ms(2) - 1.35) < 1e-9 &&
+                  std::fabs(partial.cost_ms(8) - 3.6) < 1e-9,
+              "set_all_cached(false): preserves partial-cache kShape prior");
+
+        DraftPolicy full(8);
+        full.set_all_cached(true);
+        check(full.all_cached(), "set_all_cached(true): getter reflects enabled state");
+        check(std::fabs(full.cost_ms(1) - 1.0) < 1e-9 && std::fabs(full.cost_ms(2) - 1.08) < 1e-9 &&
+                  std::fabs(full.cost_ms(8) - 1.56) < 1e-9 && std::fabs(full.cost_ms(16) - 2.36) < 1e-9,
+              "set_all_cached(true): uses flatter kShapeAllCached prior");
+
+        // Toggling back off reverts unmeasured prior cleanly to kShape.
+        full.set_all_cached(false);
+        check(!full.all_cached(), "set_all_cached(false): getter reflects disabled state after toggle");
+        check(std::fabs(full.cost_ms(2) - 1.35) < 1e-9 && std::fabs(full.cost_ms(8) - 3.6) < 1e-9 &&
+                  std::fabs(full.cost_ms(16) - 6.8) < 1e-9,
+              "set_all_cached(false): toggling back restores partial-cache kShape prior");
+        full.set_all_cached(true);
+
+        // After observing T1 = 10 ms, unmeasured T8 scales to 15.6 ms (full VRAM) vs 36.0 ms (partial cache).
+        partial.observe(false, 1, 0, 0, 10.0);
+        full.observe(false, 1, 0, 0, 10.0);
+        check(std::fabs(partial.cost_ms(8) - 36.0) < 1e-6, "partial-cache scales T8 from T1 using kShape");
+        check(std::fabs(full.cost_ms(8) - 15.6) < 1e-6, "all_cached scales T8 from T1 using kShapeAllCached");
+
+        // Toggling off after measuring T1 reverts scaled unmeasured T8 cleanly to kShape.
+        full.set_all_cached(false);
+        check(std::fabs(full.cost_ms(8) - 36.0) < 1e-6,
+              "set_all_cached(false): scaled T8 from T1 reverts cleanly to kShape");
+        full.set_all_cached(true);
+        check(std::fabs(full.cost_ms(8) - 15.6) < 1e-6,
+              "set_all_cached(true): re-enabling restores scaled kShapeAllCached prior");
+
+        // Measured cost overrides the prior identically on both paths.
+        full.observe(false, 8, 5, 0, 14.0);
+        check(std::fabs(full.cost_ms(8) - 14.0) < 1e-6, "all_cached: measured cost overrides prior");
+
+        // On a typical p=0.75 chain with prior shape alone (fixed at built-in shape so probes do not mask the curve),
+        // partial-cache +35%/tok throttles at kept<=2 (w=3), whereas full-VRAM +8%/tok keeps >=5 drafts (w>=6).
+        DraftPolicy p_part(8), p_full(8);
+        p_full.set_all_cached(true);
+        p_part.set_fixed_costs(nullptr, 0);
+        p_full.set_fixed_costs(nullptr, 0);
+        DraftPolicy::ChainState st_part{}, st_full{};
+        int kept_part = 0, kept_full = 0;
+        for (int j = 0; j < 7; ++j) {
+            const bool cont = p_part.keep_draft(st_part, j, 0.75f, 8);
+            kept_part = st_part.kept;
+            if (!cont) break;
+        }
+        for (int j = 0; j < 7; ++j) {
+            const bool cont = p_full.keep_draft(st_full, j, 0.75f, 8);
+            kept_full = st_full.kept;
+            if (!cont) break;
+        }
+        check(kept_part <= 2 && kept_full >= 5 && kept_full > kept_part,
+              "all_cached: flatter prior unlocks wider speculative chains (w>=6 vs w<=3)");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

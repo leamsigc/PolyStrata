@@ -1,0 +1,63 @@
+# no LUT (default mapping)
+strata serve: prompt 7344 tokens = 0 reused + 7344 read in 10324 ms (711.3 tok/s), 83 generated in 4592 ms (18.1 tok/s), drafts accepted 27 of 42
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 68 ms (14.8 tok/s), 83 generated in 1848 ms (44.9 tok/s), drafts accepted 28 of 43
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 37 ms (27.0 tok/s), 48 generated in 1040 ms (46.2 tok/s), drafts accepted 22 of 30
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 39 ms (25.5 tok/s), 43 generated in 948 ms (45.4 tok/s), drafts accepted 20 of 29
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 38 ms (26.6 tok/s), 43 generated in 812 ms (53.0 tok/s), drafts accepted 20 of 26
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 35 ms (28.9 tok/s), 46 generated in 922 ms (49.9 tok/s), drafts accepted 18 of 29
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 37 ms (26.7 tok/s), 46 generated in 817 ms (56.3 tok/s), drafts accepted 21 of 28
+strata serve: prompt 29326 tokens = 6144 reused + 23182 read in 22330 ms (1038.1 tok/s), 124 generated in 4265 ms (29.1 tok/s), drafts accepted 40 of 53
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 62 ms (16.1 tok/s), 66 generated in 2062 ms (32.0 tok/s), drafts accepted 31 of 40
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 55 ms (18.2 tok/s), 85 generated in 1788 ms (47.5 tok/s), drafts accepted 37 of 45
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 50 ms (20.1 tok/s), 44 generated in 885 ms (49.7 tok/s), drafts accepted 18 of 22
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 39 ms (25.9 tok/s), 44 generated in 844 ms (52.1 tok/s), drafts accepted 19 of 26
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 39 ms (25.7 tok/s), 46 generated in 976 ms (47.1 tok/s), drafts accepted 19 of 22
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 42 ms (23.6 tok/s), 46 generated in 851 ms (54.1 tok/s), drafts accepted 19 of 22
+
+# --cold-q2-lut (default mapping)
+strata serve: prompt 7344 tokens = 0 reused + 7344 read in 20464 ms (358.9 tok/s), 93 generated in 6124 ms (15.2 tok/s), drafts accepted 38 of 51
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 81 ms (12.3 tok/s), 42 generated in 918 ms (45.8 tok/s), drafts accepted 10 of 15
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 27 ms (36.7 tok/s), 42 generated in 730 ms (57.6 tok/s), drafts accepted 16 of 27
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 27 ms (36.5 tok/s), 41 generated in 682 ms (60.1 tok/s), drafts accepted 17 of 29
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 37 ms (27.1 tok/s), 42 generated in 639 ms (65.8 tok/s), drafts accepted 17 of 22
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 26 ms (38.3 tok/s), 43 generated in 614 ms (70.0 tok/s), drafts accepted 19 of 24
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 25 ms (39.9 tok/s), 44 generated in 640 ms (68.7 tok/s), drafts accepted 20 of 26
+strata serve: prompt 29326 tokens = 6144 reused + 23182 read in 23248 ms (997.2 tok/s), 64 generated in 1870 ms (34.2 tok/s), drafts accepted 24 of 41
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 30 ms (33.2 tok/s), 36 generated in 532 ms (67.7 tok/s), drafts accepted 15 of 20
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 28 ms (35.2 tok/s), 93 generated in 1535 ms (60.6 tok/s), drafts accepted 38 of 56
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 29 ms (34.3 tok/s), 108 generated in 1619 ms (66.7 tok/s), drafts accepted 47 of 72
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 27 ms (37.0 tok/s), 75 generated in 1108 ms (67.7 tok/s), drafts accepted 30 of 40
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 29 ms (34.5 tok/s), 89 generated in 1354 ms (65.7 tok/s), drafts accepted 35 of 56
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 33 ms (30.7 tok/s), 128 generated in 1993 ms (64.2 tok/s), drafts accepted 50 of 72
+
+# no LUT (--ram-experts-mib 2048)
+strata serve: prompt 7344 tokens = 0 reused + 7344 read in 12230 ms (600.5 tok/s), 46 generated in 3796 ms (12.1 tok/s), drafts accepted 23 of 27
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 94 ms (10.6 tok/s), 46 generated in 1544 ms (29.8 tok/s), drafts accepted 15 of 18
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 37 ms (27.1 tok/s), 46 generated in 1167 ms (39.4 tok/s), drafts accepted 13 of 14
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 34 ms (29.2 tok/s), 46 generated in 1092 ms (42.1 tok/s), drafts accepted 21 of 23
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 33 ms (30.1 tok/s), 46 generated in 1217 ms (37.8 tok/s), drafts accepted 21 of 29
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 38 ms (26.5 tok/s), 46 generated in 1196 ms (38.4 tok/s), drafts accepted 18 of 22
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 42 ms (24.0 tok/s), 45 generated in 1118 ms (40.2 tok/s), drafts accepted 17 of 19
+strata serve: prompt 29326 tokens = 6144 reused + 23182 read in 23104 ms (1003.4 tok/s), 85 generated in 5602 ms (15.2 tok/s), drafts accepted 30 of 41
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 67 ms (14.8 tok/s), 74 generated in 3158 ms (23.4 tok/s), drafts accepted 31 of 37
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 54 ms (18.7 tok/s), 86 generated in 3077 ms (27.9 tok/s), drafts accepted 29 of 31
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 75 ms (13.3 tok/s), 122 generated in 5017 ms (24.3 tok/s), drafts accepted 48 of 62
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 60 ms (16.6 tok/s), 46 generated in 1924 ms (23.9 tok/s), drafts accepted 20 of 25
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 72 ms (13.8 tok/s), 41 generated in 1409 ms (29.1 tok/s), drafts accepted 15 of 18
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 58 ms (17.2 tok/s), 41 generated in 1294 ms (31.7 tok/s), drafts accepted 17 of 24
+
+# --cold-q2-lut (--ram-experts-mib 2048)
+strata serve: prompt 7344 tokens = 0 reused + 7344 read in 13686 ms (536.6 tok/s), 51 generated in 2449 ms (20.8 tok/s), drafts accepted 22 of 35
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 33 ms (30.7 tok/s), 47 generated in 868 ms (54.1 tok/s), drafts accepted 12 of 12
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 30 ms (33.3 tok/s), 42 generated in 567 ms (74.0 tok/s), drafts accepted 13 of 15
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 28 ms (35.2 tok/s), 43 generated in 538 ms (80.0 tok/s), drafts accepted 19 of 21
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 24 ms (41.3 tok/s), 45 generated in 555 ms (81.1 tok/s), drafts accepted 21 of 28
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 27 ms (37.5 tok/s), 47 generated in 592 ms (79.4 tok/s), drafts accepted 20 of 27
+strata serve: prompt 7344 tokens = 7343 reused + 1 read in 28 ms (35.4 tok/s), 56 generated in 711 ms (78.7 tok/s), drafts accepted 24 of 33
+strata serve: prompt 29326 tokens = 6144 reused + 23182 read in 24852 ms (932.8 tok/s), 50 generated in 1677 ms (29.8 tok/s), drafts accepted 21 of 31
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 28 ms (36.4 tok/s), 42 generated in 570 ms (73.7 tok/s), drafts accepted 19 of 26
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 26 ms (38.4 tok/s), 46 generated in 630 ms (73.0 tok/s), drafts accepted 19 of 30
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 33 ms (30.6 tok/s), 112 generated in 1808 ms (61.9 tok/s), drafts accepted 46 of 70
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 38 ms (26.4 tok/s), 79 generated in 1254 ms (63.0 tok/s), drafts accepted 33 of 46
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 31 ms (31.9 tok/s), 46 generated in 649 ms (70.9 tok/s), drafts accepted 19 of 28
+strata serve: prompt 29326 tokens = 29325 reused + 1 read in 30 ms (33.4 tok/s), 100 generated in 1419 ms (70.5 tok/s), drafts accepted 42 of 57

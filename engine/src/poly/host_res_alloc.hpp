@@ -42,14 +42,15 @@ struct HostResBuffer {
     template <class AllocPinned, class FreePinned, class AllocPageable, class FreePageable, class OnFallback>
     float* ensure(int need_rows, int max_rows, size_t row_bytes, AllocPinned&& alloc_pinned,
                   FreePinned&& free_pinned, AllocPageable&& alloc_pageable, FreePageable&& free_pageable,
-                  OnFallback&& on_fallback) {
+                  OnFallback&& on_fallback, int gran = 4096) {
         if (need_rows <= 0 || max_rows < need_rows || row_bytes == 0)
             throw std::invalid_argument("invalid host residual buffer geometry");
         if (ptr && rows >= need_rows) return ptr;
 
         release(free_pinned, free_pageable);
 
-        const int64_t rounded = ((int64_t(need_rows) + 4095) / 4096) * 4096;
+        const int64_t g = gran > 0 ? gran : 4096;
+        const int64_t rounded = ((int64_t(need_rows) + g - 1) / g) * g;
         const int want_rows = (int) std::min<int64_t>(max_rows, rounded);
 
         auto calc_bytes = [&](int r) -> size_t {

@@ -1,0 +1,398 @@
+{
+ "summary": {
+  "max_tokens": 512,
+  "requests": 12,
+  "counted": 12,
+  "decode_median": 50.65,
+  "decode_min": 28.2,
+  "decode_max": 63.2,
+  "ttft_median": 1.5725,
+  "tokens_total": 6144
+ },
+ "requests": [
+  {
+   "prompt": "[B3-0] Write a detailed 1500-word essay on the history of the printing press and its effects on European society.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 2.264,
+   "wall_s": 19.596,
+   "decode_tps": 29.5,
+   "draft_n": 408,
+   "draft_n_accepted": 223,
+   "usage": {
+    "prompt_tokens": 52,
+    "completion_tokens": 512,
+    "total_tokens": 564,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 52,
+    "prompt_ms": 2222.8,
+    "prompt_per_token_ms": 42.746,
+    "prompt_per_second": 23.4,
+    "predicted_n": 512,
+    "predicted_ms": 17333.0,
+    "predicted_per_token_ms": 33.854,
+    "predicted_per_second": 29.5,
+    "draft_n": 408,
+    "draft_n_accepted": 223
+   },
+   "text": "# The Printing Press and Its Transformative Impact on European Society\n\n## The Pre-Gutenberg Landscape\n\nLong before Johannes Gutenberg's workshop in Mainz began producing the first mechanically printed books in the 1440s, Europe had a long and complex relationship with written reproduction. Monastic scribes had preserved classical texts and religious manuscripts for centuries, laboring over individual pages with painstaking precision. A single Bible could consume years of a monk's life. By the early fifteenth century, however, the demand for books was outpacing what hand-copying could supply. The rise of universities, a growing merchant class, and an expanding appetite for literacy created pressure for a more efficient solution.\n\nBlock printing, a technique already in use across Asia and in Europe since the late Middle Ages, offered a partial answer. Artisans carved entire pages in reverse onto wooden blocks, inked them, and pressed paper against the surface. While faster than manuscript copying, block printing remained labor-intensive—each page required its own carved block, and multi-page books demanded hundreds of blocks stored and aligned with care. The breakthrough that would reshape civilization required something more: a system of individually cast, reusable letters that could be arranged, inked, pressed, and reset for any number of different texts.\n\n## Gutenberg's Innovation\n\nJohannes Gutenberg did not invent printing from nothing, but his genius lay in solving a constellation of technical problems simultaneously. He developed a hand mould that could cast identical metal type quickly and uniformly, using an alloy of lead, tin, and copper that held fine detail and withstood the pressure of the press. He adapted the screw press—originally used in wine and olive production—to apply even pressure across a page. He formulated an oil-based ink that adhered to metal type far better than the water-based inks used in block printing. And he created a systematic method of composing text by arranging individual sorts into a frame, inking the raised surface, and transferring the impression to paper.\n\nThe first substantial product of this system was the Gutenberg Bible, completed around 1455. Fifty copies were produced—approximately forty-five on paper and a handful on vellum—and their quality was so high that they were nearly indistinguishable from manuscripts produced by scribes. This was deliberate. Gutenberg and his contemporaries understood that printing would only succeed if its output matched the aesthetic standards already associated with handwritten books. Within decades, printing presses were operating in more than twenty-five cities across Europe. By 1500, an estimated twelve"
+  },
+  {
+   "prompt": "[B3-1] Explain, step by step and in great depth, how a modern CPU executes an instruction, from fetch to retire. Aim for at least 1200 words.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 7.342,
+   "wall_s": 20.597,
+   "decode_tps": 38.6,
+   "draft_n": 401,
+   "draft_n_accepted": 254,
+   "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 512,
+    "total_tokens": 574,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 62,
+    "prompt_ms": 7025.6,
+    "prompt_per_token_ms": 113.316,
+    "prompt_per_second": 8.8,
+    "predicted_n": 512,
+    "predicted_ms": 13254.8,
+    "predicted_per_token_ms": 25.888,
+    "predicted_per_second": 38.6,
+    "draft_n": 401,
+    "draft_n_accepted": 254
+   },
+   "text": "# How a Modern CPU Executes an Instruction: From Fetch to Retire\n\n## Introduction\n\nThe journey of a single instruction through a modern processor is one of the most extraordinary feats in all of engineering. What appears to an observer as a simple operation—say, adding two numbers—actually triggers a cascade of dozens of coordinated activities spread across multiple hardware units, all orchestrated by sophisticated control logic operating on timescales measured in fractions of a nanosecond. Modern CPUs execute instructions using a technique called pipelining, which allows multiple instructions to be in various stages of execution simultaneously, dramatically increasing throughput. Let us trace the complete lifecycle of an instruction through this remarkable machine.\n\n## Stage 1: Instruction Fetch\n\nThe story begins in the **Program Counter (PC)**, a special register that holds the memory address of the next instruction to be executed. The fetch stage retrieves the instruction bytes from main memory (or more precisely, from the cache hierarchy that sits between the CPU and main memory).\n\nThe process starts when the CPU sends the address held in the PC to the **L1 Instruction Cache**—a small, extremely fast memory (typically 32–64 KB) located directly on the CPU core. If the instruction is present in the cache (a cache hit), it is delivered to the CPU within one or two clock cycles. If it is not present (a cache miss), the CPU must traverse deeper into the memory hierarchy—checking L2 cache, then L3 cache, and ultimately main memory (DRAM)—which can cost anywhere from ten to hundreds of clock cycles. This is why cache behavior is so critical to performance.\n\nSimultaneously, the PC is incremented to point to the next sequential instruction (or updated to a branch target if a jump was recently resolved). However, modern processors do not simply fetch instructions one at a time in sequence. Instead, the **Instruction Fetch Unit (IFU)** requests blocks of instructions—typically 32 or 64 bytes at a time—called cache lines or fetch windows. This is because memory accesses are expensive, and it is far more efficient to grab a chunk of instructions and then select from that chunk than to make individual requests for each instruction.\n\nThe fetched instruction bytes are stored in an **instruction queue** (sometimes called the pre-decode queue or fetch FIFO), which acts as a buffer between the fetch unit and the rest of the pipeline. This queue decouples the fetch rate from the decode rate, allowing the two stages to operate somewhat independently.\n\n## Stage 2"
+  },
+  {
+   "prompt": "[B3-2] Write a long short story (at least 1500 words) about a lighthouse keeper who finds a message in a bottle.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 3.474,
+   "wall_s": 16.11,
+   "decode_tps": 40.5,
+   "draft_n": 375,
+   "draft_n_accepted": 212,
+   "usage": {
+    "prompt_tokens": 56,
+    "completion_tokens": 512,
+    "total_tokens": 568,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 56,
+    "prompt_ms": 3268.4,
+    "prompt_per_token_ms": 58.364,
+    "prompt_per_second": 17.1,
+    "predicted_n": 512,
+    "predicted_ms": 12636.0,
+    "predicted_per_token_ms": 24.68,
+    "predicted_per_second": 40.5,
+    "draft_n": 375,
+    "draft_n_accepted": 212
+   },
+   "text": "# The Weight of Salt\n\n---\n\nThe bottle arrived on a Tuesday, though Tuesdays on Cairn Mor were indistinguishable from any other day—grey light, grey water, the gulls screaming their one complaint against a sky that never answered.\n\nMaren Ostravska had kept the lighthouse for eleven years, and in that time she had developed a methodical relationship with the morning. She rose at five. She climbed the one hundred and fourteen steps—she had counted them once, then stopped counting because the number had become a kind of companionship—and she checked the lamp, the lens, the logbook. She wiped the salt from the lantern room glass with a chamois cloth that had once belonged to her predecessor, a man named Halvard who had smelled permanently of pipe tobacco and left without explanation one November morning.\n\nOn this particular Tuesday, the sea was the color of hammered pewter. The swell was moderate—nothing to alarm her—but it was pushing hard against the rocks below the keeper's cottage, and with it came debris. A pallet. A length of rope. A child's sandal, the rubber sole curled white from sun exposure despite the overcast sky.\n\nAnd the bottle.\n\nIt lay in the tide pool between two boulders, half-buried in eelgrass, and it was ordinary in every way except one: the cork had been sealed not with wax but with a glob of pine resin that had hardened to the color and consistency of dark amber. Maren recognized the material. She had used it herself once, years ago, when she'd needed to seal a jar of preserved lemons and had run out of paraffin.\n\nShe picked it up. The glass was thick, faintly green, and shaped like an old schnapps bottle—European, perhaps, or perhaps just old. She held it to the light and saw, inside, a tightly rolled sheet of paper that appeared to be pages torn from a notebook. The edges were browned but intact. No water had penetrated.\n\nShe sat on the rocks and unstoppered it.\n\n---\n\nThe note was written in pencil, in a hand so small and controlled it looked printed. The paper was graph paper, the kind used by engineers or surveyors. Maren spread it on her lap and read:\n\n*If you are reading this, the current has done what I could not. My name is Davi Ferreira, and I am writing from the research platform Meridian, which"
+  },
+  {
+   "prompt": "[B3-3] Write a complete, well-commented Python module implementing a small in-memory key-value store with TTL expiry, a CLI and unit tests.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 3.058,
+   "wall_s": 21.218,
+   "decode_tps": 28.2,
+   "draft_n": 364,
+   "draft_n_accepted": 310,
+   "usage": {
+    "prompt_tokens": 55,
+    "completion_tokens": 512,
+    "total_tokens": 567,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 55,
+    "prompt_ms": 2796.4,
+    "prompt_per_token_ms": 50.844,
+    "prompt_per_second": 19.7,
+    "predicted_n": 512,
+    "predicted_ms": 18160.8,
+    "predicted_per_token_ms": 35.47,
+    "predicted_per_second": 28.2,
+    "draft_n": 364,
+    "draft_n_accepted": 310
+   },
+   "text": "```python\n\"\"\"\nkvstore.py — A small in-memory key-value store with TTL (time-to-live) expiry.\n\nFeatures\n--------\n* Thread-safe in-memory key-value store.\n* Per-key TTL (time-to-live) in seconds; expired keys are lazily evicted on access\n  and eagerly evicted by a background reaper thread.\n* CLI interface for quick experimentation (get / set / delete / list / stats).\n* Comprehensive unit tests (run with ``python -m pytest kvstore.py`` or\n  ``python kvstore.py --test``).\n\nUsage (CLI)\n-----------\n    python kvstore.py set mykey myvalue --ttl 60\n    python kvstore.py get mykey\n    python kvstore.py delete mykey\n    python kvstore.py list\n    python kvstore.py stats\n    python kvstore.py --test          # run unit tests\n\nUsage (library)\n---------------\n    from kvstore import KVStore\n\n    store = KVStore()\n    store.set(\"greeting\", \"hello\", ttl=30)   # expires in 30 seconds\n    print(store.get(\"greeting\"))             # \"hello\"\n\"\"\"\n\nfrom __future__ import annotations\n\nimport argparse\nimport sys\nimport threading\nimport time\nimport unittest\nfrom dataclasses import dataclass, field\nfrom typing import Any, Dict, List, Optional, Tuple\n\n\n# ---------------------------------------------------------------------------\n# Core data structure\n# ---------------------------------------------------------------------------\n\n@dataclass\nclass Entry:\n    \"\"\"A single key-value entry with an optional expiration time.\"\"\"\n\n    value: Any\n    # ``expires_at`` is an absolute *monotonic* timestamp (seconds).\n    # ``None`` means the entry never expires.\n    expires_at: Optional[float] = None\n\n    def is_expired(self) -> bool:\n        \"\"\"Return *True* if this entry has passed its TTL.\"\"\"\n        if self.expires_at is None:\n            return False\n        return time.monotonic() >= self.expires_at\n\n    def remaining_ttl(self) -> Optional[float]:\n        \"\"\"Return seconds left before expiry, or *None* if no TTL is set.\"\"\"\n        if self.expires_at is None:\n            return None\n        remaining = self.expires_at - time.monotonic()\n        return max(0.0, remaining)\n\n\n# ---------------------------------------------------------------------------\n# Key-Value Store\n# ---------------------------------------------------------------------------\n\nclass KVStore:"
+  },
+  {
+   "prompt": "[B3-4] Give a thorough beginner's guide to growing tomatoes at home: soil, seeds, watering, pests, harvesting. At least 1200 words.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 3.164,
+   "wall_s": 17.4,
+   "decode_tps": 36.0,
+   "draft_n": 395,
+   "draft_n_accepted": 242,
+   "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 512,
+    "total_tokens": 571,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 59,
+    "prompt_ms": 2740.9,
+    "prompt_per_token_ms": 46.456,
+    "prompt_per_second": 21.5,
+    "predicted_n": 512,
+    "predicted_ms": 14236.2,
+    "predicted_per_token_ms": 27.805,
+    "predicted_per_second": 36.0,
+    "draft_n": 395,
+    "draft_n_accepted": 242
+   },
+   "text": "# A Beginner's Guide to Growing Tomatoes at Home\n\nThere's nothing quite like biting into a sun-warmed tomato you grew yourself. The flavor of a homegrown tomato—sweet, complex, almost electric—can't be replicated by store-bought fruit that was picked green and shipped across a continent. Growing tomatoes at home is more accessible than most beginners expect, but success does depend on understanding a handful of fundamentals. This guide walks you through everything you need to know, from choosing seeds to picking your first ripe fruit.\n\n## Choosing the Right Tomatoes for Your Space\n\nBefore you plant a single seed, you need to decide what kind of tomato you want to grow. Tomatoes fall into two broad categories: **determinate** and **indeterminate**. Determinate varieties grow to a fixed height, set all their fruit within a few weeks, and then stop. They're ideal for beginners and for people who want to can or sauce a large batch at once. Indeterminate varieties keep growing and producing fruit until frost kills them, which means a longer harvest season but more maintenance.\n\nIf you're working with limited space—a balcony, a small patio—look for **dwarf** or **bush** varieties, or compact types like Cherry Tomato, Tiny Tim, or Patio. These thrive in containers as small as five gallons. For gardeners with more room, heirloom varieties like Brandywine, Cherokee Purple, and Big Boy reward patience with extraordinary flavor, though they're more susceptible to disease and harder to ship or store.\n\n## Starting with Seeds or Seedlings\n\nYou can grow tomatoes from seed or by purchasing young plants (called transplants or seedlings) from a nursery. Both approaches work, but they suit different timelines.\n\n**Growing from seed** gives you the widest variety of choices—most heirloom and unusual varieties are only available as seed. Start seeds indoors 6–8 weeks before your last expected frost date. Use a seed-starting mix rather than garden soil; it's lighter, sterile, and drains well. Fill small cells or cups, press a seed just barely below the surface (tomato seeds need light contact to germinate well, so don't bury them deeply), mist with water, and cover with plastic wrap to retain humidity. Place the containers under grow lights or in your sunniest south-facing window. Germination typically takes 5–8 days when soil temperature stays between 70°F and 80°F.\n\n**Starting with seedlings** saves time and gives you"
+  },
+  {
+   "prompt": "[B3-5] Explain the causes, main events and consequences of the French Revolution in a long, structured answer with headings.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 1.428,
+   "wall_s": 9.688,
+   "decode_tps": 62.0,
+   "draft_n": 415,
+   "draft_n_accepted": 298,
+   "usage": {
+    "prompt_tokens": 49,
+    "completion_tokens": 512,
+    "total_tokens": 561,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 49,
+    "prompt_ms": 1137.2,
+    "prompt_per_token_ms": 23.208,
+    "prompt_per_second": 43.1,
+    "predicted_n": 512,
+    "predicted_ms": 8259.5,
+    "predicted_per_token_ms": 16.132,
+    "predicted_per_second": 62.0,
+    "draft_n": 415,
+    "draft_n_accepted": 298
+   },
+   "text": "# The French Revolution (1789–1799): Causes, Main Events, and Consequences\n\n---\n\n## I. Introduction\n\nThe French Revolution was one of the most transformative events in modern history, fundamentally reshaping the political, social, and ideological landscape of France and, by extension, the entire world. Spanning roughly from 1789 to 1799, it overthrew the absolute monarchy, dismantled the feudal aristocratic order, and introduced radical new ideas about liberty, equality, and popular sovereignty. Understanding the Revolution requires examining the deep structural causes that made it inevitable, tracing the key events that defined its turbulent course, and assessing the far-reaching consequences it left behind.\n\n---\n\n## II. Causes of the French Revolution\n\n### A. Social Causes: The Rigid Estate System\n\nFrench society was organised into three estates, and this structure was profoundly unequal and increasingly resented.\n\n- **The First Estate** comprised the clergy — roughly 130,000 individuals who owned about 10% of all land in France. They collected tithes and were exempt from most direct taxation.\n- **The Second Estate** consisted of the nobility — approximately 400,000 people who held the most prestigious positions in government, the military, the church, and the courts. They owned roughly 25–30% of land and enjoyed numerous feudal privileges, including exemption from the most burdensome taxes.\n- **The Third Estate** encompassed everyone else — roughly 27 million people, or about 97% of the population. This was an enormously diverse group ranging from wealthy bankers, merchants, lawyers, and doctors (the bourgeoisie) to urban artisans, shopkeepers, and rural peasants. Despite bearing the entire weight of taxation, the Third Estate had virtually no political power proportional to its size.\n\nThe bourgeoisie, in particular, grew increasingly frustrated. They were educated, wealthy, and economically powerful, yet barred from the highest social positions and political offices. The peasants, meanwhile, were burdened by feudal dues, the *taille* (land tax), the *gabelle* (salt tax), and tithes to the Church, while subsistence living standards were precarious.\n\n### B. Economic Causes: Financial Crisis and Hardship\n\nFrance faced a severe financial crisis by the late 1780s, driven by several interrelated factors:\n\n- **Costly Wars**: France's involvement"
+  },
+  {
+   "prompt": "[B3-6] Write a detailed technical design document for a URL-shortening web service: requirements, API, data model, scaling, failure modes.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 1.577,
+   "wall_s": 11.722,
+   "decode_tps": 50.5,
+   "draft_n": 364,
+   "draft_n_accepted": 276,
+   "usage": {
+    "prompt_tokens": 54,
+    "completion_tokens": 512,
+    "total_tokens": 566,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 54,
+    "prompt_ms": 1349.7,
+    "prompt_per_token_ms": 24.994,
+    "prompt_per_second": 40.0,
+    "predicted_n": 512,
+    "predicted_ms": 10145.2,
+    "predicted_per_token_ms": 19.815,
+    "predicted_per_second": 50.5,
+    "draft_n": 364,
+    "draft_n_accepted": 276
+   },
+   "text": "# Technical Design Document: URL-Shortening Service (\"ShortLink\")\n\n## 1. Overview\n\nShortLink is a high-availability URL-shortening service that accepts long URLs and returns compact, unique short links (e.g., `https://sl.ink/aB3xK9`). The service must support massive read throughput (redirects), reliable write operations, and graceful degradation under failure. This document covers functional and non-functional requirements, the public API surface, data model choices, scaling strategy, and failure-mode analysis.\n\n## 2. Requirements\n\n### 2.1 Functional Requirements\n\n- **Shorten**: Given a long URL, return a unique short URL. If the same long URL has been submitted before, return the previously generated short URL (idempotent behavior).\n- **Redirect**: When a user visits a short URL, issue an HTTP 301 or 302 redirect to the original long URL.\n- **Custom aliases**: Allow users to specify a custom short slug (e.g., `sl.ink/my-brand`) if it is not already taken.\n- **Expiration**: Support optional TTL on links. Expired links return 410 Gone.\n- **Analytics**: Track click counts, referrer, and timestamp per short link.\n- **Rate limiting**: Prevent abuse by limiting requests per IP/API key.\n\n### 2.2 Non-Functional Requirements\n\n| Dimension | Target |\n|-----------|--------|\n| Redirect latency | p99 < 50 ms (excluding network) |\n| Write latency | p99 < 200 ms |\n| Availability | 99.99% (≈52 min downtime/year) |\n| Read throughput | 10,000 redirects/sec sustained, 100,000/sec peak |\n| Write throughput | 1,000 new links/sec sustained |\n| Link uniqueness | Guaranteed, no collisions |\n| Data durability | Zero data loss for shortened URLs |\n| Short URL length | 7 characters (base62 → ~3.5 trillion unique codes) |\n\n### 2.3 Out of Scope (v1)\n\n- Password-protected links\n- QR code generation\n- Link editing after creation\n- Bulk import/export\n\n## 3. API Design\n\n### 3.1 Public Redirect Endpoint\n\n```\nGET /{slug}\n```\n\n**Response**: `302 Found"
+  },
+  {
+   "prompt": "[B3-7] Describe in depth how vaccines train the immune system, covering innate and adaptive immunity, with examples. At least 1200 words.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 1.568,
+   "wall_s": 10.958,
+   "decode_tps": 54.5,
+   "draft_n": 317,
+   "draft_n_accepted": 234,
+   "usage": {
+    "prompt_tokens": 56,
+    "completion_tokens": 512,
+    "total_tokens": 568,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 56,
+    "prompt_ms": 1250.0,
+    "prompt_per_token_ms": 22.321,
+    "prompt_per_second": 44.8,
+    "predicted_n": 512,
+    "predicted_ms": 9390.7,
+    "predicted_per_token_ms": 18.341,
+    "predicted_per_second": 54.5,
+    "draft_n": 317,
+    "draft_n_accepted": 234
+   },
+   "text": "# How Vaccines Train the Immune System: A Comprehensive Exploration of Innate and Adaptive Immunity\n\n## Introduction\n\nVaccines represent one of the most extraordinary achievements in biomedical science, harnessing the body's own defensive machinery to provide lasting protection against infectious disease. At their core, vaccines are a form of biological education — they teach the immune system to recognize and respond to pathogens it has never actually encountered. This training process is far more sophisticated than many people realize, involving a complex interplay between the innate and adaptive branches of immunity, multiple cell types, signaling cascades, and the generation of long-lived immunological memory. Understanding how vaccines accomplish this training illuminates not only why vaccination works but also why the timing, formulation, and route of administration all matter enormously.\n\n## The Innate Immune System: The First Responder and Alarm System\n\nThe innate immune system constitutes the body's first and most immediate line of defense. It is rapid, non-specific, and does not generate memory. However, far from being a primitive backup to adaptive immunity, the innate system is absolutely essential for orchestrating a productive adaptive response — and vaccines exploit this dependency deliberately.\n\nWhen a vaccine is administered, whether it contains inactivated pathogens, attenuated organisms, purified subunits, or genetic instructions for producing a specific antigen, the innate immune system immediately detects it. Specialized sentinel cells called antigen-presenting cells (APCs), primarily dendritic cells and macrophages, recognize molecular patterns on the vaccine material through pattern recognition receptors (PRRs) such as Toll-like receptors (TLRs). For example, TLR4 recognizes lipopolysaccharide from bacterial membranes, while TLR9 detects unmethylated CpG DNA sequences common in bacterial and viral nucleic acids. Many vaccine adjuvants — substances like aluminum hydroxide (alum), AS04, or MF59 — are specifically designed to activate these receptors, amplifying the innate alarm signal.\n\nUpon activation, dendritic cells release pro-inflammatory cytokines including IL-1β, IL-6, TNF-α, and type I interferons. These signaling molecules create a local inflammatory environment that recruits additional immune cells to the injection site and draining lymph nodes. Simultaneously, the dendritic cells begin processing the vaccine antigen, fragmenting it into peptide pieces and loading these onto major histocompatibility complex (MHC) molecules — MHC class II for presentation to CD4+ helper T cells, and MHC class I (via cross-presentation"
+  },
+  {
+   "prompt": "[B3-8] Write a long tutorial on SQL joins with example tables, queries and their outputs for inner, left, right, full and cross joins.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 0.881,
+   "wall_s": 9.346,
+   "decode_tps": 60.5,
+   "draft_n": 379,
+   "draft_n_accepted": 313,
+   "usage": {
+    "prompt_tokens": 55,
+    "completion_tokens": 512,
+    "total_tokens": 567,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 55,
+    "prompt_ms": 616.1,
+    "prompt_per_token_ms": 11.202,
+    "prompt_per_second": 89.3,
+    "predicted_n": 512,
+    "predicted_ms": 8465.2,
+    "predicted_per_token_ms": 16.534,
+    "predicted_per_second": 60.5,
+    "draft_n": 379,
+    "draft_n_accepted": 313
+   },
+   "text": "# 🎓 The Complete Tutorial on SQL Joins\n\n---\n\n## 📌 Table of Contents\n\n1. [Introduction](#1-introduction)\n2. [Example Tables Setup](#2-example-tables-setup)\n3. [INNER JOIN](#3-inner-join)\n4. [LEFT JOIN](#4-left-join)\n5. [RIGHT JOIN](#5-right-join)\n6. [FULL OUTER JOIN](#6-full-outer-join)\n7. [CROSS JOIN](#7-cross-join)\n8. [Self Join](#8-self-join)\n9. [Join Comparison Summary](#9-join-comparison-summary)\n10. [Common Pitfalls & Tips](#10-common-pitfalls--tips)\n\n---\n\n## 1. Introduction\n\n### What Are SQL Joins?\n\nSQL **joins** are used to **combine rows from two or more tables** based on a related column between them. In the relational database world, data is spread across multiple tables to reduce redundancy and improve integrity. Joins allow us to **pull related data together** in a single result set.\n\n### Why Are Joins Important?\n\n- **Normalization**: Data is split into multiple tables to avoid redundancy.\n- **Real-world queries** almost always need data from more than one table.\n- Understanding joins is **fundamental** to working with relational databases.\n\n### Types of Joins\n\n```\n┌──────────────────────────────────────────────────────────┐\n│                    SQL JOIN TYPES                        │\n├──────────────────────────────────────────────────────────┤\n│  1. INNER JOIN        → Matching rows from both tables  │\n│  2. LEFT JOIN         → All from left + matching right  │\n│  3. RIGHT JOIN        → All from right + matching left  │\n│  4. FULL OUTER JOIN   → Everything from both tables     │\n│  5. CROSS JOIN        → Cartesian product               │\n│  6. SELF JOIN         → Table joined with itself        │\n└──────────────────────────────────────────────────────────┘\n```\n\n---\n\n## 2. Example Tables Setup\n\nWe'll use two tables throughout this tutorial: **`employees`** and **`departments`**.\n\n### 📋 Table 1: `employees`\n\n| emp_id | emp_name     | dept_id | salary"
+  },
+  {
+   "prompt": "[B3-9] Compare and contrast five major programming paradigms in a long essay with code examples for each.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 0.868,
+   "wall_s": 10.954,
+   "decode_tps": 50.8,
+   "draft_n": 399,
+   "draft_n_accepted": 272,
+   "usage": {
+    "prompt_tokens": 47,
+    "completion_tokens": 512,
+    "total_tokens": 559,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 47,
+    "prompt_ms": 575.8,
+    "prompt_per_token_ms": 12.251,
+    "prompt_per_second": 81.6,
+    "predicted_n": 512,
+    "predicted_ms": 10086.2,
+    "predicted_per_token_ms": 19.7,
+    "predicted_per_second": 50.8,
+    "draft_n": 399,
+    "draft_n_accepted": 272
+   },
+   "text": "# Comparing and Contrasting Five Major Programming Paradigms\n\n## Introduction\n\nProgramming paradigms are fundamental approaches to structuring and writing code, each offering a distinct lens through which developers solve computational problems. Just as architects choose different blueprints depending on the building's purpose, programmers select paradigms based on the nature of the problem at hand. Over the decades of software engineering history, several paradigms have emerged as dominant forces, each carrying its own philosophy, strengths, and limitations. This essay examines five of the most influential programming paradigms—imperative, object-oriented, functional, declarative, and event-driven programming—and explores their core principles, practical implementations, and philosophical underpinnings. By comparing and contrasting these paradigms, we gain a deeper appreciation for the diversity of computational thinking and learn when and why each approach excels.\n\n## Imperative Programming: The Step-by-Step Approach\n\nImperative programming is the oldest and most intuitive paradigm, rooted in the von Neumann architecture itself. It models computation as a sequence of statements that change a program's state. The programmer explicitly instructs the machine what to do, step by step, using assignments, conditional branches, and loops. This paradigm closely mirrors how a human might follow a recipe: do this, then check that, then do something else.\n\nThe strength of imperative programming lies in its directness and efficiency. Because it maps closely to how computers actually execute instructions at the hardware level, it tends to produce highly performant code. However, this same closeness to the machine can make programs harder to reason about as they grow in complexity, since the programmer must track every state mutation manually.\n\n```python\n# Imperative: Finding the largest prime in a list\ndef find_largest_prime(numbers):\n    largest = -1\n    for num in numbers:\n        if num < 2:\n            continue\n        is_prime = True\n        # Explicit iteration and state management\n        for i in range(2, int(num ** 0.5) + 1):\n            if num % i == 0:\n                is_prime = False\n                break\n        if is_prime and num > largest:\n            largest = num  # Explicit state mutation\n    return largest\n\ndata = [4, 7, 12, 15, 19, 23, 8, 31]\nprint(find_largest_prime(data))  # Output: 3"
+  },
+  {
+   "prompt": "[B3-10] Write a detailed travel guide for a week in Japan: day-by-day itinerary, food, transport, etiquette and budget.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 1.022,
+   "wall_s": 10.038,
+   "decode_tps": 56.8,
+   "draft_n": 469,
+   "draft_n_accepted": 273,
+   "usage": {
+    "prompt_tokens": 53,
+    "completion_tokens": 512,
+    "total_tokens": 565,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 53,
+    "prompt_ms": 744.6,
+    "prompt_per_token_ms": 14.049,
+    "prompt_per_second": 71.2,
+    "predicted_n": 512,
+    "predicted_ms": 9017.3,
+    "predicted_per_token_ms": 17.612,
+    "predicted_per_second": 56.8,
+    "draft_n": 469,
+    "draft_n_accepted": 273
+   },
+   "text": "# 🇯🇵 A Perfect Week in Japan: The Complete Travel Guide\n\n## Before You Go: Essential Information\n\n### Best Times to Visit\n- **Spring (March–May):** Cherry blossoms, mild weather. Peak bloom usually late March to early April.\n- **Autumn (October–November):** Stunning fall foliage, comfortable temperatures.\n- **Summer (June–August):** Hot and humid, but festival season. Expect typhoons in late summer.\n- **Winter (December–February):** Cold but dry, fewer crowds, great for skiing in Hokkaido.\n\n### Getting a Visa\nMany Western passports (US, UK, EU, Australia, Canada) allow **90-day visa-free stays**. Always check your government's latest requirements before booking.\n\n### Travel Insurance\nNon-negotiable. Japan's healthcare is excellent but expensive for tourists. Get comprehensive coverage including medical evacuation.\n\n---\n\n## Transportation: The Backbone of Your Trip\n\n### The Japan Rail (JR) Pass\n- **7-day pass:** ¥50,000 (ordinary car) / ¥60,000 (Green Car/first class)\n- Covers all JR trains including most Shinkansen (bullet trains), except Nozomi and Mizuho on most routes\n- Best value if you're doing Tokyo → Kyoto → Hiroshima → back, or a similar long-distance loop\n- Buy online via official JR site or authorized resellers before arrival\n\n### IC Cards: Suica & Pasmo\n- Reloadable transit cards for subways, buses, and convenience stores\n- Available at airports on arrival (physical or digital via Apple/Google Wallet)\n- Load ¥2,000–3,000 to start; you'll use them constantly in cities\n- **Note:** Physical Suica cards had supply shortages but are now widely available again\n\n### City Subway Systems\n- Tokyo Metro + Toei Subway: ¥180–320 per ride; consider a **24-hour ticket (¥600–1,000)**\n- Osaka: Use the **Osaka Amazing Pass** for unlimited subway + attractions\n- Kyoto: Buses (¥230 flat fare) and subways are your best options; consider a **bus/day pass (¥1,100)**\n\n### Taxis\nExpensive but practical for short distances or late nights. Look for the green light on the windshield."
+  },
+  {
+   "prompt": "[B3-11] Explain the theory of plate tectonics thoroughly: evidence, mechanisms, boundary types, and famous examples. At least 1200 words.",
+   "finish": "length",
+   "completion_tokens": 512,
+   "ttft_s": 0.99,
+   "wall_s": 9.093,
+   "decode_tps": 63.2,
+   "draft_n": 499,
+   "draft_n_accepted": 285,
+   "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 512,
+    "total_tokens": 572,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 60,
+    "prompt_ms": 683.4,
+    "prompt_per_token_ms": 11.39,
+    "prompt_per_second": 87.8,
+    "predicted_n": 512,
+    "predicted_ms": 8102.9,
+    "predicted_per_token_ms": 15.826,
+    "predicted_per_second": 63.2,
+    "draft_n": 499,
+    "draft_n_accepted": 285
+   },
+   "text": "# The Theory of Plate Tectonics: A Comprehensive Explanation\n\n## The Foundation of Modern Geology\n\nPlate tectonics is the unifying theory of the Earth sciences, describing the large-scale motion of the planet's rigid outer shell. It explains why continents drift, why mountains rise, where earthquakes strike, and how ocean basins open and close. At its core, the theory holds that Earth's lithosphere—the rigid outer layer comprising the crust and the uppermost mantle—is broken into a series of roughly a dozen major plates and numerous smaller ones that move relative to one another over the more ductile asthenosphere beneath. These plates range from a few thousand kilometers across, like the Pacific Plate, to tiny fragments barely hundreds of kilometers wide. Their motions, driven by forces deep within the Earth, average a few centimeters per year—roughly the rate at which fingernails grow—yet over millions of years, this relentless creep reshapes the entire surface of the planet.\n\n## Historical Development and the Evidence That Built the Theory\n\nThe story begins in the early twentieth century when Alfred Wegener proposed his hypothesis of continental drift in 1912. Wegener noticed that the coastlines of South America and Africa appeared to fit together like pieces of a jigsaw puzzle, and he gathered evidence from fossils, rock formations, and ancient climate indicators to argue that all continents had once been joined in a supercontinent he called Pangaea. For example, fossils of the freshwater reptile *Mesosaurus* were found in both Brazil and South Africa—species that could never have crossed an ocean. Similarly, glacial scratches from the Permian period appeared in India, Africa, South America, and Australia, suggesting these landmasses had once been clustered near the South Pole. Despite this compelling evidence, Wegener's theory was largely rejected during his lifetime because he could not propose a convincing mechanism for how continents might move through the ocean floor.\n\nThe vindication came in the 1950s and 1960s, when advances in oceanographic technology revealed the hidden architecture of the seafloor. During World War II, sonar mapping of the ocean floor uncovered enormous mountain ranges—mid-ocean ridges—that snake through all the world's ocean basins. In the 1950s and 1960s, paleomagnetic studies of the ocean floor provided the decisive evidence. As basaltic lava cools at mid-ocean ridges, iron-bearing minerals align with"
+  }
+ ]
+}

@@ -9,6 +9,7 @@ its file cache keep), a pack that does not fit streams its experts from the SSD 
 from __future__ import annotations
 
 import platform
+import re
 import subprocess
 from pathlib import Path
 
@@ -142,7 +143,68 @@ def mac_info(run=subprocess.run) -> dict:
     python_arm = platform.machine() == "arm64"
     mac_arm = python_arm or _sysctl("hw.optional.arm64", run) == "1" or chip.startswith("Apple")
     return {"chip": chip, "ram_gb": ram, "macos": ver, "arm64": mac_arm, "rosetta_python": mac_arm and not python_arm,
-            "clt": clt_path, "perf_cores": int(_sysctl("hw.perflevel0.physicalcpu", run) or 0)}
+            "clt": clt_path, "perf_cores": int(_sysctl("hw.perflevel0.physicalcpu", run) or 0),
+            "eff_cores": int(_sysctl("hw.perflevel1.physicalcpu", run) or 0)}
+
+
+# Reference unified-memory bandwidth table (GB/s) by (Apple M-generation, tier), with conservative fallback by tier.
+_APPLE_BW_TABLE = {
+    (1, "base"): 68, (1, "pro"): 200, (1, "max"): 400, (1, "ultra"): 800,
+    (2, "base"): 100, (2, "pro"): 200, (2, "max"): 400, (2, "ultra"): 800,
+    (3, "base"): 100, (3, "pro"): 150, (3, "max"): 400, (3, "ultra"): 800,
+    (4, "base"): 120, (4, "pro"): 273, (4, "max"): 546, (4, "ultra"): 800,
+    (5, "base"): 153, (5, "pro"): 307, (5, "max"): 614, (5, "ultra"): 1024,
+}
+_APPLE_BW_FALLBACK = {"base": 120, "pro": 200, "max": 400, "ultra": 800}
+
+
+def parse_apple_chip(chip: str, ram_gb: float = 0.0, perf_cores: int = 0, gpu_cores: int = 0) -> dict:
+    """Classify an Apple Silicon chip string into generation, tier, Metal GPU family, and reference memory bandwidth."""
+    raw = str(chip or "").strip()
+    m = re.search(r"\bM(\d+)\b", raw, re.IGNORECASE)
+    gen = int(m.group(1)) if m else 0
+    if gen >= 5:
+        gpu_family = "apple10"
+    elif gen in (3, 4):
+        gpu_family = "apple9"
+    elif gen == 2:
+        gpu_family = "apple8"
+    elif gen == 1:
+        gpu_family = "apple7"
+    else:
+        gpu_family = "unknown"
+    low = raw.lower()
+    if re.search(r"\bultra\b", low):
+        tier = "ultra"
+    elif re.search(r"\bmax\b", low):
+        tier = "max"
+    elif re.search(r"\bpro\b", low):
+        tier = "pro"
+    else:
+        tier = "base"
+    est_bw = _APPLE_BW_TABLE.get((gen, tier), _APPLE_BW_FALLBACK[tier])
+    return {
+        "chip": raw,
+        "gen": gen,
+        "tier": tier,
+        "gpu_family": gpu_family,
+        "ram_gb": float(ram_gb or 0.0),
+        "perf_cores": int(perf_cores or 0),
+        "gpu_cores": int(gpu_cores or 0),
+        "est_bandwidth_gbs": est_bw,
+    }
+
+
+def probe_gpu_cores(run=subprocess.run) -> int:
+    """Opt-in probe of Apple Silicon GPU core count via ioreg; returns 0 on any error. Never called by mac_info()."""
+    try:
+        proc = run(["ioreg", "-rd1", "-c", "AGXAccelerator"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if getattr(proc, "returncode", 0) != 0:
+        return 0
+    m = re.search(r'"gpu-core-count"\s*=\s*(\d+)', getattr(proc, "stdout", "") or "")
+    return int(m.group(1)) if m else 0
 
 
 def macos_tuple(ver: str) -> tuple:

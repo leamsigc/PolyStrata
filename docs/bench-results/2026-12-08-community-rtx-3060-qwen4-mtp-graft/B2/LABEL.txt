@@ -1,0 +1,1 @@
+B run 2: PolyStrata main d7b01bbf337f03a2e5c20bdeffaea25ace897a28, local --build engine (CUDA 13.1, sm_86), setup.py --family qwen4 defaults (UD-Q4_K_XL, 32K, embedded MTP); model MTP-GRAFTED shard 1 (graft_mtp.py, unsloth main 252c8a4e)

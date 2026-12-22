@@ -45,6 +45,13 @@ class Detokenizer:
             self._str_table = None
             self._str_dict = None
 
+    def fast_path_ok(self) -> bool:
+        """True when incremental UTF-8 decoding has no pending partial bytes and a fast token string table exists."""
+        return self.inc is not None and self._inc_clean and not self.pending() and self._str_table is not None
+
+    def token_str_table(self) -> list | None:
+        return self._str_table
+
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
@@ -209,6 +216,16 @@ class StopMatcher:
                     break
         self.held = buf[len(buf) - keep:] if keep else ""
         return buf[:len(buf) - keep]
+
+    def fast_path_ok(self) -> bool:
+        """True when no stop string has matched and no partial stop prefix is held."""
+        return self.hit is None and not self.held
+
+    def first_bytes(self) -> bytes:
+        """UTF-8 bytes of the first character of every configured stop string (for _fast_stream stop_chars)."""
+        if not self._first_chars:
+            return b""
+        return "".join(self._first_chars).encode("utf-8")
 
     def flush(self) -> str:
         held, self.held = self.held, ""
@@ -523,6 +540,15 @@ class ToolMarkupHold:
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
         self.finished: set = set()                      # ... and of those whose final tool_call came
 
+    def fast_path_ok(self) -> bool:
+        """True when no tool-call markup or partial tag prefix is currently held."""
+        return not self.held and not self._tag_buf
+
+    def record_plain_sent(self, text: str) -> None:
+        """Record plain content text emitted via the batched SSE fast path."""
+        if text:
+            self._send(Event("content", text))
+
     def _current_line(self) -> str:
         if len(self._line_parts) > 1:
             self._line_parts = ["".join(self._line_parts)]
@@ -659,11 +685,15 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 
 
 def carry_leg(carry: dict, leg: dict) -> None:
-    """#1869: a request that decoded in a batch slot and went back to the solo path ends with the solo path's DONE, which
-    replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
+    """#1869: a request that decoded in a batch slot and went back to the solo path (or yielded a decode quantum)
+    ends with a later leg's DONE/BDONE, which replaces the engine's figures: keep the earlier leg's decode time,
+    tokens, draft counts and prompt figures to add to it."""
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), leg.get(key)
         carry[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_offered", "drafts_accepted"):
+        if leg.get(key) is not None:
+            carry[key] = int(carry.get(key) or 0) + int(leg[key])
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
@@ -671,11 +701,14 @@ def carry_leg(carry: dict, leg: dict) -> None:
 
 def add_carry(carry: dict, last: dict) -> dict:
     """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
-    that read the prompt (the solo continuation reads next to nothing)."""
+    that read the prompt (the solo/quantum continuation reads next to nothing)."""
     out = {**last, "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), last.get(key)
         out[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_offered", "drafts_accepted"):
+        if key in carry:
+            out[key] = int(carry[key]) + int(last.get(key) or 0)
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
     return out

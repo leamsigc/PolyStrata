@@ -1,0 +1,8 @@
+v2 of poly11-hip-rdna1-rx5700xt-qwen4-20261206: privacy fix only. No result, number or other text changed.
+
+Changed lines (the owner's name and the coordinator's name replaced with the neutral words "owner" and "coordinator"):
+- ENV.txt line 5: now "- owner (via coordinator, 2026-12-06): install current PolyStrata, run the Qwen4 quant PolyStrata recommends, run the official benchmark."
+- run/bench-job.ps1 line 1: now ends "owner via coordinator, 2026-12-06."
+- run/setup-job.ps1 line 1: now "# poly.11 install on <host> (owner via coordinator, 2026-12-06). Official setup.py, unedited."
+
+Added: CHANGES-v2.txt (this file). Regenerated: SHA256SUMS (covers every file). All other files are byte-identical to v1.

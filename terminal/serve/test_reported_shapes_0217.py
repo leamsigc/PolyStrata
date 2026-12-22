@@ -4,9 +4,10 @@ or, for a call that cannot be read, is caught by the one-time rewrite (dead_mark
 
     python -m unittest serve.test_reported_shapes_0217
 """
+import json
 import unittest
 
-from serve.frontend import OutputParser
+from serve.frontend import OutputParser, parse_tool_call
 from serve.server import dead_markup_tail
 
 S = {"type": "string"}
@@ -76,6 +77,134 @@ class ReportedShapes(unittest.TestCase):
             for calls, _ in self.each(t, [tool("get_weather", city=S)]):
                 self.assertEqual(calls, [])
             self.assertEqual(dead_markup_tail(t), (0, "unreadable"))
+
+    def _parse_stream_or_whole(self, text, tools, piece, recover, stream):
+        p = OutputParser(thinking=False, tools=tools, stream_tools=stream, recover=recover, declared_only=True)
+        evs = []
+        if piece:
+            for i in range(0, len(text), piece):
+                evs += p.feed(text[i:i + piece])
+            evs += p.finish("stop")
+        else:
+            evs = p.feed(text) + p.finish("stop")
+        calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+        if stream:
+            streamed = []
+            cur_name = None
+            cur_buf = []
+            for e in evs:
+                if e.kind == "tool_start":
+                    cur_name = e.call.name
+                    cur_buf = []
+                elif e.kind == "tool_args":
+                    cur_buf.append(e.text)
+                elif e.kind == "tool_call":
+                    streamed.append((cur_name, json.loads("".join(cur_buf))))
+                    cur_name = None
+                    cur_buf = []
+            return calls, streamed
+        return calls, calls
+
+    def test_undeclared_parameter_wrapper_unwrapping(self):
+        bash_tool = tool("bash", command=S, timeout={"type": "integer"})
+        cmd = 'teamhub message send --content "Hey! What can I help you with?"'
+        prod = (
+            "<tool_call>\n"
+            "<function=bash>\n"
+            "<parameter=bash>\n"
+            "<parameter=command>\n"
+            f"{cmd}\n"
+            "</parameter>\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        # Direct parse_tool_call with recover=True
+        body = prod.removeprefix("<tool_call>\n").removesuffix("\n</tool_call>")
+        parsed = parse_tool_call(body, schema=bash_tool, recover=True)
+        self.assertEqual(parsed.name, "bash")
+        self.assertEqual(parsed.arguments, {"command": cmd})
+
+        # Streaming and non-streaming across chunk sizes 0, 1, 3, 7
+        for piece in (0, 1, 3, 7):
+            for stream in (False, True):
+                calls, streamed = self._parse_stream_or_whole(prod, [bash_tool], piece, recover=True, stream=stream)
+                self.assertEqual(calls, [("bash", {"command": cmd})], (piece, stream))
+                self.assertEqual(streamed, [("bash", {"command": cmd})], (piece, stream))
+
+        # recover=False preserves old behavior (does NOT unwrap)
+        raw_unrecovered = parse_tool_call(body, schema=bash_tool, recover=False)
+        self.assertIn("bash", raw_unrecovered.arguments)
+        self.assertNotIn("command", raw_unrecovered.arguments)
+
+        # Generalized wrappers: <parameter=arguments>, <parameter=params>, double-nested <parameter=bash><parameter=arguments>
+        double_wrapped = (
+            "<tool_call>\n<function=bash>\n"
+            "<parameter=bash>\n<parameter=arguments>\n"
+            f"<parameter=command>\n{cmd}\n</parameter>\n"
+            "</parameter>\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        for piece in (0, 1, 3, 7):
+            for stream in (False, True):
+                calls, streamed = self._parse_stream_or_whole(double_wrapped, [bash_tool], piece, recover=True, stream=stream)
+                self.assertEqual(calls, [("bash", {"command": cmd})], (piece, stream))
+                self.assertEqual(streamed, [("bash", {"command": cmd})], (piece, stream))
+
+        # Wrapper followed by second declared parameter (standard and bare opener) after stray </parameter>
+        for second in ("<parameter=timeout>\n30\n</parameter>", "<timeout>30</timeout>"):
+            with_second = (
+                "<tool_call>\n<function=bash>\n"
+                "<parameter=arguments>\n"
+                f"<parameter=command>\n{cmd}\n</parameter>\n"
+                "</parameter>\n"
+                f"{second}\n"
+                "</function>\n</tool_call>"
+            )
+            for piece in (0, 1, 3, 7):
+                for stream in (False, True):
+                    calls, streamed = self._parse_stream_or_whole(with_second, [bash_tool], piece, recover=True, stream=stream)
+                    self.assertEqual(calls, [("bash", {"command": cmd, "timeout": 30})], (second, piece, stream))
+                    self.assertEqual(streamed, [("bash", {"command": cmd, "timeout": 30})], (second, piece, stream))
+
+        # Zero false positives: declared parameter whose string value literally begins with <parameter=path>...
+        write_tool = tool("write", path=S, content=S)
+        literal_val = "<parameter=path>demo</parameter>"
+        for text in (
+            qwen("write", path="x", content=literal_val),
+            qwen("write", content=literal_val, path="x"),
+        ):
+            for piece in (0, 1, 3, 7):
+                for stream in (False, True):
+                    calls, streamed = self._parse_stream_or_whole(text, [write_tool], piece, recover=True, stream=stream)
+                    self.assertEqual(calls, [("write", {"path": "x", "content": literal_val})], (text, piece, stream))
+                    self.assertEqual(streamed, [("write", {"path": "x", "content": literal_val})], (text, piece, stream))
+
+    def test_not_params_named_wrappers_unwrap_while_non_wrapper_stays_unreadable(self):
+        bash_tool = tool("bash", command=S)
+        for wrapper in (
+            "<parameter=function>\n<parameter=command>echo hi</parameter>\n</parameter>",
+            "<parameter=parameter>\n<parameter=command>echo hi</parameter>\n</parameter>",
+            "<parameter=function>\n<parameter=parameter>\n<parameter=command>echo hi</parameter>\n</parameter>\n</parameter>",
+        ):
+            full = f"<tool_call>\n<function=bash>\n{wrapper}\n</function>\n</tool_call>"
+            body = f"<function=bash>\n{wrapper}\n</function>"
+            parsed = parse_tool_call(body, schema=bash_tool, recover=True)
+            self.assertEqual(parsed.name, "bash", wrapper)
+            self.assertEqual(parsed.arguments, {"command": "echo hi"}, wrapper)
+            for piece in (0, 1, 3):
+                for stream in (False, True):
+                    calls, streamed = self._parse_stream_or_whole(full, [bash_tool], piece, recover=True, stream=stream)
+                    self.assertEqual(calls, [("bash", {"command": "echo hi"})], (wrapper, piece, stream))
+                    self.assertEqual(streamed, [("bash", {"command": "echo hi"})], (wrapper, piece, stream))
+
+        # Without a declared unset opener inside, <parameter=function> remains unreadable (#6032 R5)
+        bad_body = "<function=bash>\n<parameter=function>\njust text\n</parameter>\n</function>"
+        with self.assertRaisesRegex(ValueError, "no readable parameter"):
+            parse_tool_call(bad_body, schema=bash_tool, recover=True)
+        bad_full = f"<tool_call>\n{bad_body}\n</tool_call>"
+        calls, _ = self._parse_stream_or_whole(bad_full, [bash_tool], 0, recover=True, stream=False)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

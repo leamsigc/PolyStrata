@@ -1,0 +1,58 @@
+PROMPT (explanation of a concept):
+Explain to a curious 12-year-old how a refrigerator keeps food cold, even though it is plugged into electricity that usually makes things warm. Keep it under 200 words.
+
+--- REASONING (None tokens per server, 2630 chars) ---
+The user wants an explanation for a 12-year-old, under 200 words, about how a refrigerator moves heat out of food even though electricity usually makes things warm. Key idea: heat pumps, refrigerant, compression/evaporation, phase changes, moving heat rather than creating cold. Keep it fun and clear.
+
+Let me write ~180 words.
+
+Draft:
+
+"Here's the secret: a fridge doesn't make cold — it moves heat out.
+
+Inside the fridge's back (or bottom) runs a loop of special fluid called refrigerant. It's chosen because it boils at a really low temperature.
+
+1. Squeeze: A pump (the compressor) squishes the gas refrigerant, which makes it hot — like how a bike pump gets warm.
+2. Cool down: That hot gas flows through coils on the back of the fridge and gives its heat to the room air. Your fridge's back grille is warm for this reason!
+3. Expand: The liquid refrigerant squeezes through a tiny valve and suddenly gets room to expand, which makes it super cold — colder than your food.
+4. Soak up heat: Now this freezing fluid flows through coils inside the fridge and soaks up heat from your leftovers, milk, and veggies. Soaking up heat cools them.
+5. Repeat! The fluid turns back into gas and the pump squishes it again.
+
+So electricity isn't making heat inside — it's powering a pump that carries heat out of your food and dumps it into your kitchen. That's why the back of a fridge feels warm while the inside feels cold."
+
+Word count check: roughly 190. Let me count.
+
+Actually let me count carefully-ish. I'll trim a bit.
+
+Line by line approximate:
+"Here's the secret: a fridge doesn't make cold — it moves heat out." = 13
+"Inside the fridge runs a loop of special fluid called refrigerant, chosen because it boils at a very low temperature." = 20 (total 33)
+"1. Squeeze: A pump (the compressor) squishes the refrigerant gas, making it hot — like a bike pump getting warm." = 20 (53)
+"2. Dump: That hot gas flows through coils on the fridge's back and releases heat into your kitchen. That's why the back feels warm!" = 24 (77)
+"3. Expand: The liquid squeezes through a tiny valve and suddenly has room to expand, which makes it freezing cold." = 20 (97)
+"4. Soak up: This icy fluid flows through coils inside and soaks up heat from your milk and leftovers. Taking heat away = cooling." = 23 (120)
+"5. Repeat: The fluid turns back to gas and gets squished again, thousands of times a day." = 17 (137)
+"So electricity isn't creating heat inside your fridge — it's powering a pump that carries heat out of your food and dumps it into the kitchen. Cold isn't a thing you can add; it's just heat leaving." = 36 (173)
+
+Good, under 200.
+
+--- ANSWER (1106 chars) ---
+**Here's the secret: a fridge doesn't *make* cold — it moves heat out.**
+
+Inside your fridge runs a loop of special fluid called **refrigerant**, chosen because it boils at a super low temperature.
+
+1. **Squeeze:** A pump (the compressor) squishes the refrigerant gas, making it hot — like how a bike pump gets warm.
+2. **Dump:** That hot gas flows through coils on the back of the fridge and releases its heat into your kitchen. That's why the back feels warm!
+3. **Expand:** The liquid then squeezes through a tiny valve and suddenly has room to expand — which makes it *freezing* cold.
+4. **Soak up:** This icy fluid flows through coils inside the fridge and soaks up heat from your milk and leftovers. Taking heat away *is* cooling.
+5. **Repeat:** The fluid turns back into gas and gets squished again, over and over.
+
+So the electricity isn't heating anything inside — it's powering a pump that carries heat *out* of your food and dumps it into the room.
+
+Here's the cool part: "cold" isn't a substance you can add. Cold is just heat leaving. Your fridge is basically a heat-moving machine in reverse!
+
+--- TOOL CALLS ---
+[]
+
+--- STATS ---
+prompt_tokens 61  completion_tokens 950  first_token 1.23 s  total 15.02 s  decode 68.87 tok/s  finish stop  error 

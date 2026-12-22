@@ -1,0 +1,60 @@
+8824a8825,8833
+> def verify_shared_mmproj(path: Path, size: int, sha: str) -> None:
+>     """Keep the shared reader's mark in marks/ without treating its whole folder as user-owned for later steps."""
+>     own_files_in(path.parent)
+>     try:
+>         verify_sha256(path, size, sha, own=True)
+>     finally:
+>         _OWN_DIRS.pop()
+> 
+> 
+11307a11317,11322
+>     # a size from another repository can ship a draft model or an image encoder of the family's file names
+>     sha = {**fam["sha256"], **d.get("sha256", {})}
+>     shared_mmproj = None
+>     if mmproj is not None and a.gguf_dir and not mmproj.exists():
+>         shared_mmproj = mmproj_beside(models_dir, fam["mmproj"], sha[fam["mmproj"]][0])
+>         mmproj = shared_mmproj or mmproj
+11310c11325
+<     draft_bytes = ({**fam["sha256"], **d.get("sha256", {})}.get(Path(d["draft_model"]).name, (0,))[0]
+---
+>     draft_bytes = (sha.get(Path(d["draft_model"]).name, (0,))[0]
+11359,11360d11373
+<     # a size from another repository can ship a draft model or an image encoder of the family's file names
+<     sha = {**fam["sha256"], **d.get("sha256", {})}
+11366c11379,11382
+<         verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
+---
+>         if path == shared_mmproj:
+>             verify_shared_mmproj(path, *sha[sha_key])
+>         else:
+>             verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
+12266a12283,12285
+>         if a.gguf_dir and not mmproj.is_file():
+>             size = fam["sha256"][fam["mmproj"]][0]
+>             mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
+12270a12290
+>         shared = a.gguf_dir and mmproj.parent != folder
+12275c12295,12296
+<             verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+---
+>             if not shared:
+>                 verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+12280c12301,12304
+<         verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+---
+>         if shared:
+>             verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+>         else:
+>             verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+13015a13040,13042
+>         if a.gguf_dir and not mmproj.is_file():
+>             size = fam["sha256"][fam["mmproj"]][0]
+>             mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
+13024c13051,13054
+<             verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+---
+>             if a.gguf_dir and mmproj.parent != folder:
+>                 verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+>             else:
+>                 verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))

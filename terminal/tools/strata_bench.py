@@ -702,8 +702,8 @@ def project_version() -> str | None:
 
 
 def git_commit() -> str | None:
-    if not (ROOT / ".git").exists():
-        return None
+    # ROOT is terminal/, the checkout is one level up: let git walk up itself
+    # instead of testing for a .git that is not there.
     out = run_cmd(["git", "-C", str(ROOT), "rev-parse", "--short=8", "HEAD"]).strip()
     return out or None
 

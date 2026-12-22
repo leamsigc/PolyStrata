@@ -1,0 +1,9 @@
+PASS counts/order/errors
+PASS offsets and time boundaries
+PASS nearest-rank p95
+PASS malformed records
+PASS strict exit
+PASS empty input and filters
+PASS CLI errors
+PASS file and text mode
+INDEPENDENT_SCORE 8/8

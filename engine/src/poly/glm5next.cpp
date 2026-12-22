@@ -3,6 +3,7 @@
 
 #include "mmq.hpp"
 #include "runtime.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -294,16 +295,26 @@ void Glm5Next::alloc_caches() {
     const size_t conv_n = size_t(3) * d_inner_ * (kConv - 1), s_n = size_t(n_head_) * kda_dim_ * kda_dim_;
     ring_ = rows_ + kpool_;
     const size_t ring_n = (size_t) ring_ * 2 * idx_dim_;
-    float* ring = (float*) seq_alloc(n_dsa_ * ring_n * sizeof(float), "the indexer cache");
+    int trunk_dsa = 0;
+    for (int il = 0; il < n_layer_ && il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].dsa) ++trunk_dsa;
+    float* ring =
+        trunk_dsa > 0 ? (float*) seq_alloc((size_t) trunk_dsa * ring_n * sizeof(float), "the indexer cache") : nullptr;
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
         if (B.dsa) {
+            const bool is_draft = il == n_layer_;
+            DraftAllocGuard draft_guard(alloc_for_draft_, is_draft);
             B.lat = (uint16_t*) kv_alloc((size_t) kv_rank_ * sizeof(uint16_t), 1);
             B.pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), kpool_);
-            B.ring = ring;
-            ring += ring_n;
+            if (is_draft) {
+                B.ring = (float*) seq_alloc(ring_n * sizeof(float), "the draft indexer cache");
+            } else {
+                B.ring = ring;
+                ring += ring_n;
+            }
         } else {
             B.conv = st;
             st += conv_n;
@@ -325,34 +336,59 @@ size_t Glm5Next::extra_bytes() const { return (size_t) n_dsa_ * (kpool_ - 1) * 2
 
 void Glm5Next::load_extra(const uint8_t* src, int64_t pos) {
     const size_t row = size_t(2) * idx_dim_ * sizeof(float);
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.dsa) continue;
-        for (int64_t p = pos - pos % kpool_; p < pos; ++p)
-            ck(cudaMemcpy(B.ring + (size_t) (p % ring_) * 2 * idx_dim_, src + (size_t) (p % kpool_) * row, row,
-                          cudaMemcpyHostToDevice),
-               "load state");
+        if (B.ring && ring_ > 0 && kpool_ > 1)
+            for (int64_t p = pos - pos % kpool_; p < pos; ++p) {
+                h2d(B.ring + (size_t) (p % ring_) * 2 * idx_dim_, src + (size_t) (p % kpool_) * row, row);
+                copied = true;
+            }
         src += (size_t) (kpool_ - 1) * row;
     }
+    if (copied) sync_st("load state");
+}
+
+void Glm5Next::save_block_extra(const Block& B, int64_t pos, uint8_t* dst) {
+    const size_t row = size_t(2) * idx_dim_ * sizeof(float), part = (size_t) (kpool_ - 1) * row;
+    std::memset(dst, 0, part);
+    if (!B.ring || ring_ <= 0 || kpool_ <= 1) return;
+    for (int64_t p = pos - pos % kpool_; p < pos; ++p)
+        ck(cudaMemcpyAsync(dst + (size_t) (p % kpool_) * row, B.ring + (size_t) (p % ring_) * 2 * idx_dim_, row,
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "save state");
 }
 
 // A recurrent layer's convolution and delta-rule state lie one behind the other in state_ (alloc_caches()).
 void Glm5Next::save_layer(int il, int64_t pos, uint8_t* dst) {
     const Block& B = blocks_[(size_t) il];
     if (B.dsa) {
-        const size_t row = size_t(2) * idx_dim_ * sizeof(float), part = (size_t) (kpool_ - 1) * row;
+        const size_t part = (size_t) (kpool_ - 1) * 2 * idx_dim_ * sizeof(float);
         dst += state_n_ * sizeof(float);
         for (int j = 0; j < il; ++j) dst += blocks_[(size_t) j].dsa ? part : 0;
-        std::memset(dst, 0, part);
-        for (int64_t p = pos - pos % kpool_; p < pos; ++p)
-            ck(cudaMemcpyAsync(dst + (size_t) (p % kpool_) * row, B.ring + (size_t) (p % ring_) * 2 * idx_dim_, row,
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "save state");
+        save_block_extra(B, pos, dst);
         return;
     }
     const size_t n = size_t(3) * d_inner_ * (kConv - 1) + size_t(n_head_) * kda_dim_ * kda_dim_;
     ck(cudaMemcpyAsync(dst + (size_t) (B.conv - state_) * sizeof(float), B.conv, n * sizeof(float),
                        cudaMemcpyDeviceToHost, cs(st_)),
        "save state");
+}
+
+void Glm5Next::save_extra_only(uint8_t* dst) {
+    if (!dst || extra_bytes() == 0) return;
+    const size_t part = (size_t) (kpool_ - 1) * 2 * idx_dim_ * sizeof(float);
+    for (const Block& B : blocks_) {
+        if (!B.dsa) continue;
+        save_block_extra(B, pos_, dst);
+        dst += part;
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Glm5Next::burst_needs_extra(int t) const {
+    if (extra_bytes() == 0 || t <= 0) return false;
+    return swa_burst_needs_extra(pos_, t, ring_, kpool_ - 1);
 }
 
 // A row: the latent the attention reads, and room for a pool's key, which the row that ends the pool has.
@@ -373,9 +409,9 @@ void Glm5Next::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         dst += rows * lat;
         std::memset(dst, 0, rows * key);
         if (p1 > p0)
-            ck(cudaMemcpy2D(dst + (size_t) (p0 * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
-                            B.pool + (size_t) p0 * idx_dim_, key, key, (size_t) (p1 - p0), cudaMemcpyDeviceToHost),
-               "save rows");
+            copy_rows_2d(dst + (size_t) (p0 * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
+                         B.pool + (size_t) p0 * idx_dim_, key, key, (size_t) (p1 - p0), cudaMemcpyDeviceToHost,
+                         "save rows");
         dst += rows * key;
     }
 }
@@ -393,10 +429,9 @@ void Glm5Next::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
         ck(cudaMemcpy((uint8_t*) B.lat + at * lat, src + skip * lat, rows * lat, cudaMemcpyHostToDevice), "load rows");
         src += all * lat;
         if (p1 > p0)
-            ck(cudaMemcpy2D(B.pool + (size_t) p0 * idx_dim_, key,
-                            src + (size_t) (p0 * kpool_ + kpool_ - 1 - from) * key, kpool_ * key, key,
-                            (size_t) (p1 - p0), cudaMemcpyHostToDevice),
-               "load rows");
+            copy_rows_2d(B.pool + (size_t) p0 * idx_dim_, key,
+                         src + (size_t) (p0 * kpool_ + kpool_ - 1 - from) * key, kpool_ * key, key,
+                         (size_t) (p1 - p0), cudaMemcpyHostToDevice, "load rows");
         src += all * key;
     }
 }
@@ -567,7 +602,7 @@ void Glm5Next::route(int il, const float* logits, int32_t, int* ids, float* w, f
 
 bool Glm5Next::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 

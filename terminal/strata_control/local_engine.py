@@ -46,13 +46,13 @@ def _entrypoint(folder: Path) -> Path:
 
 
 def _version_of(exe: Path, folder: Path) -> str:
-    from strata_control.childenv import quiet_crash_env
+    from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
     env = quiet_crash_env(dict(os.environ))               # a Strata program: no debugger dialog or backtrace on a crash (childenv)
     var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
     env[var] = str(folder) + os.pathsep + env.get(var, "")
     try:
         done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=ADD_TIMEOUT_S, env=env, cwd=str(folder),
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              **windows_no_window_kwargs())
     except subprocess.TimeoutExpired:
         raise AddBuildError(f"the engine did not answer `--version` within {ADD_TIMEOUT_S:g} seconds, so it was not added", 5) from None
     except OSError as exc:

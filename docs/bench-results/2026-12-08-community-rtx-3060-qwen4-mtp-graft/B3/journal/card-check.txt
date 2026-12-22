@@ -1,0 +1,9 @@
+# card check B3 2026-12-08T12:20:47.5938227-06:00; load 36 s
+--- engine log, load/MTP lines:
+[strata] 2026-12-08 12:20:13 engine started: D:<inference>/PolyStrata-main-d7b01bb\terminal\engine-poly\strata-poly.exe --serve --model D:<inference>/qwen4-mtp-graft-20261207\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --max-context 32768 --expert-profile D:<inference>/PolyStrata-main-data\packs\qwen4-ud-q4_k_xl\expert-profile.txt --conversation-cache-mib auto
+strata-poly: the experts outside VRAM stay in the mapped files: no pinned copy of them on Windows (STRATA_POLY_MIRROR=1 makes one)
+strata-poly: loaded in 33.0 s; 3695 of 10496 routed experts in VRAM (7.2 GiB), 11 CPU threads
+{"id": "chatcmpl-e95fcbe4d07f4a87b59d4e93", "object": "chat.completion", "created": 1796754047, "model": "qwen4-35b-a3b-ud-q4_k_xl", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ready"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 30, "completion_tokens": 2, "total_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}}, "timings": {"cache_n": 0, "prompt_n": 30, "prompt_ms": 33384.9, "prompt_per_token_ms": 1112.83, "prompt_per_second": 0.9, "predicted_n": 2, "predicted_ms": 1773.7, "predicted_per_token_ms": 886.85, "predicted_per_second": 1.1, "draft_n": 3, "draft_n_accepted": 0}}
+reply: [ready]
+error scan: none
+MTP gate: 1 MTP log lines; offered drafts after card check: 3

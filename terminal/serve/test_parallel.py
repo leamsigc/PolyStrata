@@ -4,11 +4,14 @@ A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / B
 real StrataEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
+import io
 import json
+import struct
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -24,7 +27,7 @@ from strata_cli.client import Endpoint
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
-FAKE_BATCH = r'''import queue, sys, threading, time
+FAKE_BATCH = r'''import os, queue, struct, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
@@ -36,22 +39,66 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 # --slotread: INFO slot_read=1, and a BGEN ... slot_read=1 whose prompt continues what its slot holds is read in the
 # slot: DONE (0 generated) and BADM <slot> 1 at once, every token of the reply a BT, BDONE ... read=<ms>
 SR = "--slotread" in args
+BINTOK = "--bintok" in args
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
 def reader():
-    for l in sys.stdin:
-        l = l.strip()
+    fd = sys.stdin.fileno()
+    buf = bytearray()
+    def fill(need=1):
+        while len(buf) < need:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return False
+            buf.extend(chunk)
+        return True
+    while True:
+        nl = buf.find(b"\n")
+        while nl < 0:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+        if nl >= 0:
+            raw = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+        elif buf:
+            raw = bytes(buf)
+            buf.clear()
+        else:
+            break
+        l = raw.rstrip(b"\r\n").decode("latin1")
+        if not BINTOK:
+            l = l.strip()
         if l == "STOP":
             stop.set()
-        else:
-            lines.put(l)
+            continue
+        if BINTOK and l.startswith(("GEN ", "BGEN ", "GENI ", "BGENI ", "BCO ")):
+            sp = l.rfind(" ")
+            if sp != -1 and l[sp + 1:].startswith("bin=") and l[sp + 5:].isdigit():
+                n_tok = int(l[sp + 5:])
+                if n_tok >= 1:
+                    need = n_tok * 4
+                    if not fill(need):
+                        lines.put(f"SHORTBIN {len(buf)} {need}")
+                        break
+                    payload = bytes(buf[:need])
+                    del buf[:need]
+                    toks = struct.unpack(f"<{n_tok}i", payload)
+                    l = l[:sp] + " " + ",".join(str(t) for t in toks)
+        lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
       (" slot_read=1" if SR else "") +
-      (" pinned_tokens=0 pinned_slots=0" if "--pins" in args else ""), flush=True)
+      (" bin_tok=1" if BINTOK else "") +
+      (" co_read=1" if "--co-read" in args else "") +
+      (" expert_slots=100 experts=100 all_cached=1" if "--all-cached" in args else "") +
+      (" expert_slots=40 experts=100 all_cached=0" if "--partial-cached" in args else "") +
+      (" pinned_tokens=0 pinned_slots=0 disk_pins=1" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -76,6 +123,8 @@ def window():        # one batch window: every active slot one token
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
     processed = len(active)
+    if processed and log and "--log-steps" in args:
+        log.write(f"STEP {processed} {','.join(str(b) for b in sorted(active))}\n"); log.flush()
     for b in sorted(active):
         left, max_new, produced = active[b]
         if b in nf_slots and produced >= 2:
@@ -138,12 +187,24 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
+    if line == "VRAM" or line.startswith("VRAM "):
+        parts = line.split()
+        res = int(parts[1]) if len(parts) > 1 else 0
+        cached = 100 if res == 0 else 40
+        ac = 1 if cached >= 100 else 0
+        print(f"VRAM reserve_mib={res} expert_slots={cached} expert_slots_full=100 experts=100 all_cached={ac} vram_free_mib={res}", flush=True)
+        continue
+    if line.startswith("BCO "):
+        if log:
+            log.write(f"BCO {line.split()[1]}\n"); log.flush()
+        continue
     if line.startswith("PIN_CUR "):
         if active:
             print("SERR invalid 0 PIN_CUR requires all --batch slots to be idle", flush=True)
             continue
         rest = line[8:].strip()
         name = rest.split()[0]
+        is_disk = ("resident=disk" in rest.split()) or ("resident=spill" in rest.split())
         save_path = rest.split("path=", 1)[1] if "path=" in rest else None
         pins[name] = list(pin_last)
         if save_path:
@@ -151,16 +212,23 @@ while True:
             _p = _pl.Path(save_path)
             _p.parent.mkdir(parents=True, exist_ok=True)
             _p.write_text(_json.dumps(pins[name]), encoding="utf-8")
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line.startswith("PIN_LOAD "):
         if active:
             print("SERR invalid 0 PIN_LOAD requires all --batch slots to be idle", flush=True)
             continue
         import json as _json, pathlib as _pl
-        _, name, path = line.split(" ", 2)
-        pins[name] = _json.loads(_pl.Path(path.strip()).read_text(encoding="utf-8"))
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        _, name, rest_load = line.split(" ", 2)
+        rest_load = rest_load.strip()
+        is_disk = False
+        if rest_load.startswith("resident=disk "):
+            is_disk = True
+            rest_load = rest_load[len("resident=disk "):].strip()
+        elif rest_load.startswith("resident=ram "):
+            rest_load = rest_load[len("resident=ram "):].strip()
+        pins[name] = _json.loads(_pl.Path(rest_load).read_text(encoding="utf-8"))
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line == "UNPIN" or line.startswith("UNPIN "):
         if line == "UNPIN":
@@ -594,7 +662,7 @@ class FakeEngineCase(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, says_groups=0,
-              more=(), stage_plan=False, batch_sample=False, stage_sample=False):
+              more=(), stage_plan=False, batch_sample=False, stage_sample=False, bin_tok=False):
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
@@ -603,6 +671,7 @@ class FakeEngineCase(unittest.TestCase):
         real = server.subprocess.Popen
         extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
+        extra += ["--bintok"] if bin_tok else []
         extra += ["--fail-window"] if fail else []
         extra += ["--reuse"] if reuse else []
         extra += ["--says-groups", str(says_groups)] if says_groups else []
@@ -773,6 +842,114 @@ class BatchLegAccounting(FakeEngineCase):
         self.assertEqual((reply["timings"]["predicted_n"], reply["timings"]["predicted_ms"]), (55, expected_ms))
         row = max(self.get("/metrics")["requests"], key=lambda item: item["output_tokens"])
         self.assertEqual((row["engine_generated"], row["decode_ms"]), (55, expected_ms))
+
+    def test_solo_batch_bounce_with_bin_tok_preserves_frame_length(self):
+        """A request bouncing solo -> batch -> solo -> batch -> solo under slot_cache=1 + bin_tok=1 must encode only
+        newly appended tokens on the 2nd solo->batch promotion (never duplicating prompt_bytes and corrupting stdin)."""
+        self.start(2, slot_cache=True, bin_tok=True)
+        self.assertEqual(self.engine.info.get("slot_cache"), 1)
+        self.assertEqual(self.engine.info.get("bin_tok"), 1)
+        expected_long = "ok, " + "la " * 15 + "done."
+
+        def wait_log_count(prefix, count, timeout=10.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.log.exists():
+                    lines = self.log.read_text().splitlines()
+                    if sum(1 for l in lines if l.startswith(prefix)) >= count:
+                        return lines
+                time.sleep(0.01)
+            self.fail(f"timed out waiting for {count} {prefix!r} lines; got: "
+                      f"{self.log.read_text().splitlines() if self.log.exists() else []}")
+
+        real_send_tokens = self.engine._send_tokens
+        payload_checks = []
+
+        def checked_send_tokens(header, prompt, payload_bytes=None, *a, **kw):
+            payload_checks.append((header, len(prompt), payload_bytes, self.engine._encode_bin_tokens(prompt)))
+            return real_send_tokens(header, prompt, payload_bytes=payload_bytes, *a, **kw)
+
+        with (mock.patch.dict("os.environ", {"STRATA_BIN_TOK": "1"}),
+              mock.patch.object(server, "EOS_IDS", {257}),
+              mock.patch.object(self.engine, "_send_tokens", side_effect=checked_send_tokens)):
+            self.assertTrue(self.engine._can_bin_tok())
+            long_out, errors = {}, []
+
+            def run_long():
+                try:
+                    long_out["reply"] = self.chat("LONGREPLY double bounce", max_tokens=200)
+                except Exception as exc:
+                    errors.append(repr(exc))
+
+            t_long = threading.Thread(target=run_long)
+            t_long.start()
+
+            # Leg 1 (solo): let it emit a few tokens before peer 1 forces solo -> batch #1.
+            wait_log_count("GEN ", 1)
+            time.sleep(0.08)
+            peer1 = self.chat("peer one", max_tokens=16)
+            self.assertEqual(peer1["choices"][0]["message"]["content"], "ok, done.")
+
+            # Leg 2 (solo again via slot_cache=1): wait for batch -> solo #1, emit tokens, then peer 2 forces solo -> batch #2.
+            wait_log_count("GEN ", 2)
+            time.sleep(0.08)
+            peer2 = self.chat("peer two", max_tokens=16)
+            self.assertEqual(peer2["choices"][0]["message"]["content"], "ok, done.")
+
+            t_long.join(30)
+            self.assertFalse(t_long.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(long_out["reply"]["choices"][0]["message"]["content"], expected_long)
+
+            lines = [line.split() for line in self.log.read_text().splitlines()]
+            gens = [line for line in lines if line[0] == "GEN"]
+            bgens = [line for line in lines if line[0] == "BGEN"]
+            bstops = [line for line in lines if line[0] == "BSTOP"]
+            self.assertEqual(len(gens), 3, lines)
+            self.assertEqual(len(bgens), 4, lines)
+            self.assertEqual(len(bstops), 2, lines)
+            # Prompt lengths across the long request's 3 solo legs must advance strictly monotonically.
+            self.assertLess(int(gens[0][2]), int(gens[1][2]), lines)
+            self.assertLess(int(gens[1][2]), int(gens[2][2]), lines)
+
+            # Follow-up request proves stdin framing remained completely uncorrupted.
+            after = self.chat("after double bounce", max_tokens=16)
+            self.assertEqual(after["choices"][0]["message"]["content"], "ok, done.")
+
+            # Every GEN/BGEN caller must have supplied byte-exact prompt_bytes (never relying on fallback).
+            self.assertEqual(len(payload_checks), 8)
+            for header, n_tok, got_bytes, want_bytes in payload_checks:
+                self.assertEqual(got_bytes, want_bytes, f"mismatched prompt_bytes on {header} (len={n_tok})")
+
+    def test_send_tokens_guards_mismatched_binary_payload_length(self):
+        """_send_tokens() must never emit a binary frame whose payload byte length disagrees with bin=<N>."""
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.info = {"bin_tok": 1}
+        eng.wlock = threading.Lock()
+        eng.closing = False
+
+        class FakeStdin:
+            def __init__(self):
+                self.buffer = io.BytesIO()
+                self.flushed = 0
+
+            def flush(self):
+                self.flushed += 1
+
+        prompt = [10, 20, 30]
+        expected = b"BGEN 0 10 bin=3\n" + struct.pack("<3i", *prompt)
+        with mock.patch.dict("os.environ", {"STRATA_BIN_TOK": "1"}):
+            for bad_payload in (
+                b"\x01" * 16,               # too long (the 2nd solo->batch bounce bug)
+                b"\x01" * 8,                # too short
+                b"\x01" * 11,               # misaligned
+                None,                       # missing
+                struct.pack("<3i", *prompt),  # exact match
+            ):
+                stdin = FakeStdin()
+                eng.proc = types.SimpleNamespace(stdin=stdin)
+                eng._send_tokens("BGEN 0 10", prompt, payload_bytes=bad_payload)
+                self.assertEqual(stdin.buffer.getvalue(), expected, f"failed for payload len={None if bad_payload is None else len(bad_payload)}")
 
 
 class ParallelService(FakeEngineCase):
@@ -1474,19 +1651,98 @@ class StrataPinWithBatch(FakeEngineCase):
         self.assertGreaterEqual(body["strata_pin"]["preempted"], 1)
         self.assertEqual(body["strata_pin"]["status"], "pinned")
 
+    def test_strata_pin_cache_mode_under_batch_no_pin_cur_and_preempt_skips(self):
+        self.start(2, more=("--pins", "--slow-prefill"))
+        room_sys = "Ephemeral room cache warmup prefix for batch engine. " * 6
+
+        # 1) Preempted mid-prefill under --batch: skips immediately without retrying or calling PIN_CUR
+        out = {}
+
+        def run_warm():
+            out["warm"] = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": room_sys},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-cache-preempt", "resident": "cache", "prefill_only": True},
+            })
+
+        t = threading.Thread(target=run_warm, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10.0
+        while self.engine.progress is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(self.engine.progress, "prefill warmup did not start emitting PP progress")
+        real = self.chat("urgent interactive query", max_tokens=16)
+        self.assertEqual(real["choices"][0]["message"]["content"], "ok, done.")
+        t.join(30)
+        self.assertIn("warm", out)
+        st, body = out["warm"]
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["strata_pin"]["resident"], "cache")
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "preempted")
+        self.assertEqual(body["strata_pin"]["preempted"], 1)
+        self.assertEqual(body["usage"]["prompt_tokens"], 0)
+        self.assertEqual(body["usage"]["total_tokens"], 0)
+
+        # 2) Idle warm completes without PIN_CUR
+        st_ok, body_ok = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": "Short idle cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-ok", "resident": "cache"},
+        })
+        self.assertEqual(st_ok, 200, body_ok)
+        self.assertIs(body_ok["strata_pin"]["skipped"], False)
+        self.assertEqual(body_ok["strata_pin"]["pin_ms"], 0.0)
+        self.assertGreater(body_ok["strata_pin"]["tokens"], 0)
+        self.assertEqual(body_ok["usage"]["prompt_tokens"], body_ok["strata_pin"]["tokens"])
+
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(any(l.startswith("PIN_CUR") for l in lines), lines)
+        # 3 GEN lines total: 1 preempted warm (no retry) + 1 interactive chat + 1 idle warm
+        gen_lines = [l for l in lines if l.startswith("GEN ")]
+        self.assertEqual(len(gen_lines), 3, lines)
+        self.assertEqual(sum(1 for l in gen_lines if l == gen_lines[0]), 1, lines)
+
+        # 3) While a batch decode slot is active, resident="cache" fails fast with skipped=True, reason="busy"
+        busy_out = {}
+        t_busy = threading.Thread(target=lambda: busy_out.__setitem__("chat", self.chat("LONGREPLY busy", max_tokens=64)))
+        t_busy.start()
+        deadline = time.monotonic() + 10.0
+        while not any(self.engine.slot_busy) and self.svc.real_requests_pending == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        st_busy, body_busy = self.post({
+            "model": "x", "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Short busy cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-busy", "resident": "cache"},
+        })
+        t_busy.join(30)
+        self.assertEqual(st_busy, 200, body_busy)
+        self.assertIs(body_busy["strata_pin"]["skipped"], True)
+        self.assertEqual(body_busy["strata_pin"]["reason"], "busy")
+        self.assertEqual(body_busy["usage"]["prompt_tokens"], 0)
+        self.assertIn("done.", busy_out["chat"]["choices"][0]["message"]["content"])
+
     def test_load_saved_pins_reloads_and_busy_slot_refuses_direct_pin(self):
         self.start(2, more=("--pins",))
         pins_dir = Path(self.tmp.name) / "cfg.pins"
         pins_dir.mkdir(parents=True, exist_ok=True)
         (pins_dir / "saved.bin").write_text(json.dumps([101, 102, 103, 104]), encoding="utf-8")
+        (pins_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pins_dir / "disk" / "saved-xhigh.bin").write_text(json.dumps([201, 202, 203, 204, 205]), encoding="utf-8")
         self.svc.config_path = str(Path(self.tmp.name) / "cfg.json")
         self.svc.load_saved_pins()
 
-        # Next request starting with those 4 tokens reuses them in batch mode.
+        # Next request starting with either RAM pin or disk pin tokens reuses them in batch mode.
         r_hit = self.engine.generate_batched([101, 102, 103, 104, 105, 106], 8, {}, threading.Event())
         toks = [t for t in r_hit if t is not None]
         self.assertTrue(toks)
         self.assertEqual(self.engine.last["reused"], 4)
+        r_disk = self.engine.generate_batched([201, 202, 203, 204, 205, 206], 8, {}, threading.Event())
+        self.assertTrue([t for t in r_disk if t is not None])
+        self.assertEqual(self.engine.last["reused"], 5)
 
         # While two batch slots are active, direct PIN_CUR refuses cleanly without breaking active decodes.
         out = {}
@@ -1505,6 +1761,508 @@ class StrataPinWithBatch(FakeEngineCase):
         t2.join(30)
         self.assertIn("done.", out["a"]["choices"][0]["message"]["content"])
         self.assertIn("done.", out["b"]["choices"][0]["message"]["content"])
+
+    def test_batch_warm_start_atomic_prefill_pin_cur_and_reload(self):
+        """Real StrataEngine --batch warm_start runs prefill_only + PIN_CUR atomically, reloads via PIN_LOAD,
+        and never pins a user's prompt when preempted mid-prefill."""
+        self.start(2, more=("--pins",))
+        cfg_path = Path(self.tmp.name) / "cfg.json"
+        self.svc.config_path = str(cfg_path)
+        self.svc.warm_start = True
+        warm_ids = list(range(300, 300 + server.WARM_MIN_TOKENS + 16))
+        self.svc.warm_path().write_text(json.dumps(warm_ids), encoding="utf-8")
+
+        # 1) Cold start (no .bin yet): prefill=1 + PIN_CUR writes .bin and pins in RAM
+        self.svc.start_warm()
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        bins = sorted(Path(self.tmp.name).glob("cfg.warm-start-*.bin"))
+        self.assertEqual(len(bins), 1)
+        self.assertEqual(json.loads(bins[0].read_text(encoding="utf-8")), warm_ids)
+
+        # Next batched request starting with warm_ids hits RESUME len(warm_ids)
+        toks = [t for t in self.engine.generate_batched(warm_ids + [999, 998], 4, {}, threading.Event())
+                if t is not None]
+        self.assertTrue(toks)
+        self.assertEqual(self.engine.last["reused"], len(warm_ids))
+
+        # 2) Restarted engine with existing .bin: PIN_LOAD reloads without prefilling
+        self.engine.unpin_slot("_warm_start")
+        self.svc.start_warm()
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        toks2 = [t for t in self.engine.generate_batched(warm_ids + [997, 996], 4, {}, threading.Event())
+                 if t is not None]
+        self.assertTrue(toks2)
+        self.assertEqual(self.engine.last["reused"], len(warm_ids))
+
+        # 3) Preempted mid-prefill: user request sets warm_stop -> warm_start aborts without calling PIN_CUR
+        self.engine.unpin_slot("_warm_start")
+        bins[0].unlink()
+        self.tearDown()
+        self.start(2, more=("--pins", "--slow-prefill"))
+        cfg_path2 = Path(self.tmp.name) / "cfg.json"
+        self.svc.config_path = str(cfg_path2)
+        self.svc.warm_start = True
+        self.svc.warm_path().write_text(json.dumps(warm_ids), encoding="utf-8")
+        self.svc.start_warm()
+        deadline = time.monotonic() + 10.0
+        while self.engine.progress is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        real = self.chat("urgent interactive query", max_tokens=16)
+        self.assertEqual(real["choices"][0]["message"]["content"], "ok, done.")
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        # No .bin file created -> user's prompt was NEVER pinned as _warm_start!
+        self.assertEqual(list(Path(self.tmp.name).glob("cfg.warm-start-*.bin")), [])
+
+
+class MaxActiveDecodeParsing(unittest.TestCase):
+    """P0-a: CLI / config / env parsing for --max-active-decode and --decode-quantum."""
+
+    def test_parse_max_active_decode(self):
+        p = server.parse_max_active_decode
+        self.assertIsNone(p(None))
+        self.assertIsNone(p(0))
+        self.assertIsNone(p("0"))
+        self.assertIsNone(p("off"))
+        self.assertIsNone(p("NONE"))
+        self.assertEqual(p("auto"), "auto")
+        self.assertEqual(p(" AUTO "), "auto")
+        self.assertEqual(p(2), 2)
+        self.assertEqual(p("4"), 4)
+        for bad in (True, False, -1, 1025, "1025", "fast", 2.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                p(bad)
+
+    def test_parse_decode_quantum(self):
+        p = server.parse_decode_quantum
+        self.assertIsNone(p(None))
+        self.assertEqual(p(0), 0)
+        self.assertEqual(p("0"), 0)
+        self.assertEqual(p("off"), 0)
+        self.assertEqual(p(8), 8)
+        self.assertEqual(p("64"), 64)
+        self.assertEqual(p(4096), 4096)
+        for bad in (True, False, -1, 1, 7, 4097, "7", "auto"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                p(bad)
+
+    def test_configured_decode_cap_env_fallback_and_cfg_precedence(self):
+        import os
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_MAX_ACTIVE_DECODE", None)
+            os.environ.pop("STRATA_DECODE_QUANTUM", None)
+            self.assertEqual(server.configured_decode_cap({}), (None, None))
+            os.environ["STRATA_MAX_ACTIVE_DECODE"] = "auto"
+            os.environ["STRATA_DECODE_QUANTUM"] = "32"
+            self.assertEqual(server.configured_decode_cap({}), ("auto", 32))
+            self.assertEqual(server.configured_decode_cap({"max_active_decode": 2, "decode_quantum": 0}), (2, 0))
+
+
+class MaxActiveDecode(FakeEngineCase):
+    """P0-a: decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
+
+    def start_capped(self, slots=4, max_active=2, quantum=0, more=()):
+        self.start(slots, reuse=True, more=("--log-steps", *more))
+        self.engine.max_active_decode = server.parse_max_active_decode(max_active)
+        self.engine.decode_quantum = server.parse_decode_quantum(quantum)
+
+    def step_counts(self):
+        return [int(line.split()[1]) for line in self.log.read_text().splitlines() if line.startswith("STEP ")]
+
+    def test_turn_boundary_cap_limits_active_rows_and_preserves_4_resident_kv_slots(self):
+        self.start_capped(slots=4, max_active=2, quantum=0, more=("--partial-cached",))
+        prompts = [f"room{i}_" + chr(ord("a") + i) * 64 + " LONGREPLY" for i in range(4)]
+        out, errors = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        want = "ok, " + "la " * 15 + "done."
+        for i in range(4):
+            self.assertEqual(out[i]["choices"][0]["message"]["content"], want)
+        steps = self.step_counts()
+        self.assertTrue(steps, "expected batched STEP lines")
+        self.assertLessEqual(max(steps), 2, f"engine stepped >2 rows simultaneously: {steps}")
+        self.assertIn(2, steps, f"expected 2-way active decode concurrency: {steps}")
+        # All 4 resident KV slots hold distinct conversations and are matched on the next turn without eviction.
+        self.assertEqual(sum(1 for h in self.engine.slot_held if h), 4)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        for b in range(4):
+            follow_up = list(self.engine.slot_held[b]) + [ord("?"), ord("!")]
+            with self.engine.slot_cv:
+                self.assertEqual(self.engine.pick_slot(follow_up), b)
+
+    def test_quantum_time_slicing_fairness_exact_output_and_guard_a_slot_held(self):
+        self.start_capped(slots=4, max_active=2, quantum=12, more=("--partial-cached", "--readfield", "--drafts"))
+        prompts = [f"chat{i}_" + chr(ord("w") + i) * 48 + " LONGREPLY" for i in range(4)]
+        out, errors = {}, []
+        saw_paused = []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        poll_end = time.monotonic() + 20.0
+        while any(t.is_alive() for t in threads) and time.monotonic() < poll_end:
+            m = self.get("/metrics")["live"]
+            if any(s["state"] == "paused" for s in m.get("slots", [])):
+                saw_paused.append(m)
+            time.sleep(0.02)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        want = "ok, " + "la " * 15 + "done."
+        for i in range(4):
+            self.assertEqual(out[i]["choices"][0]["message"]["content"], want)
+            # Original prompt reuse (3 from FAKE_BATCH --reuse), NOT resumed leg's len(prompt)+out-1.
+            self.assertEqual(out[i]["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+            self.assertEqual(out[i]["timings"]["predicted_n"], 55)
+            # Multi-leg draft totals summed across quantums (2*55 offered, 55 accepted minus admission tokens).
+            self.assertGreater(out[i]["timings"]["draft_n"], 0)
+        log_lines = self.log.read_text().splitlines()
+        steps = self.step_counts()
+        self.assertTrue(steps)
+        self.assertLessEqual(max(steps), 2, f"engine stepped >2 rows simultaneously: {steps}")
+        bstops = [l for l in log_lines if l.startswith("BSTOP ")]
+        self.assertGreaterEqual(len(bstops), 2, f"expected cooperative quantum BSTOP yields, got: {log_lines}")
+        self.assertTrue(saw_paused, "expected /metrics to expose paused slots while time-slicing")
+        self.assertTrue(any(m.get("max_active_decode") == 2 for m in saw_paused))
+        # Guard (a): every slot_held matches exact prompt + reply[:-1] (54 reply tokens fed before EOS).
+        reply_ids = list(want.encode())
+        for b in range(4):
+            self.assertEqual(self.engine.slot_held[b][-len(reply_ids):], reply_ids, f"slot {b} held tail drifted")
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+
+    def test_no_spurious_bstop_when_no_waiters(self):
+        self.start_capped(slots=4, max_active=2, quantum=12, more=("--partial-cached",))
+        out, errors = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(f"solo2_{i} LONGREPLY", max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        bstops = [l for l in self.log.read_text().splitlines() if l.startswith("BSTOP ")]
+        self.assertEqual(bstops, [], f"unexpected BSTOP with no queued decode waiters: {bstops}")
+
+    def test_cancel_while_paused_and_mid_decode_cleans_permits_and_avoids_double_count(self):
+        self.start_capped(slots=4, max_active=1, quantum=12, more=("--partial-cached",))
+        p_a = list(b"reqA LONGREPLY " + b"a" * 32)
+        p_b = list(b"reqB LONGREPLY " + b"b" * 32)
+        p_c = list(b"reqC LONGREPLY " + b"c" * 32)
+        cancel_a, cancel_b, cancel_c = threading.Event(), threading.Event(), threading.Event()
+        got, last_snap, errs = {}, {}, []
+
+        def worker(name, ids, cancel, stop_after=None):
+            toks = []
+            try:
+                for tok in self.engine.generate_batched(ids, 64, {}, cancel):
+                    if tok is not None:
+                        toks.append(tok)
+                        if stop_after is not None and len(toks) >= stop_after:
+                            cancel.set()
+            except Exception as e:
+                errs.append((name, repr(e)))
+            got[name] = toks
+            last_snap[name] = dict(self.engine.last or {})
+
+        ta = threading.Thread(target=worker, args=("a", p_a, cancel_a))
+        tb = threading.Thread(target=worker, args=("b", p_b, cancel_b))
+        tc = threading.Thread(target=worker, args=("c", p_c, cancel_c, 6))
+        with self.engine.ctl:
+            ta.start()
+            tb.start()
+            tc.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        # Wait until at least one request is paused in decode_waiters, then cancel b while paused!
+        deadline = time.monotonic() + 5.0
+        while not self.engine.decode_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Let one quantum complete so a pauses with partial output, then cancel a while paused.
+        deadline = time.monotonic() + 5.0
+        while not self.engine.slot_paused and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel_b.set()
+        ta.join(30); tb.join(30); tc.join(30)
+        # Wait briefly for any background BDONE cleanup from mid-decode cancel of c.
+        deadline = time.monotonic() + 5.0
+        while any(self.engine.slot_busy) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(errs, [])
+        want = list(b"ok, " + b"la " * 15 + b"done.") + [257]
+        self.assertEqual(got["a"], want)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+        # If b emitted tokens before pausing and being cancelled, generated must never exceed 2x actual tokens.
+        if got["b"] and last_snap["b"].get("generated") is not None:
+            self.assertLessEqual(last_snap["b"]["generated"], len(got["b"]) + 2)
+
+    def test_queue_timeout_before_first_token_vs_cleared_across_quantums(self):
+        # Part 1: queue_timeout expires while waiting for first decode permit (quantum=0).
+        self.start_capped(slots=4, max_active=1, quantum=0, more=("--partial-cached",))
+        p_long = list(b"hold LONGREPLY " + b"x" * 32)
+        p_wait = list(b"wait LONGREPLY " + b"y" * 32)
+        res = {}
+        c1 = threading.Event()
+        t1_started = threading.Event()
+        c1._strata_queue_started = t1_started.set
+        c2 = threading.Event()
+        # Start t1 first and wait until it owns ctl and has sent GEN, then start t2 so t1 always promotes
+        # and takes the single max_active=1 decode permit while t2 waits in decode_waiters and expires.
+        t1 = threading.Thread(target=lambda: res.__setitem__(
+            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, c1) if t is not None]))
+        def run_c2():
+            try:
+                res["2"] = ("ok", [t for t in self.engine.generate_batched(p_wait, 64, {}, c2) if t is not None])
+            except Exception as e:
+                res["2"] = ("err", e)
+        t2 = threading.Thread(target=run_c2)
+        t1.start()
+        self.assertTrue(t1_started.wait(10.0), "t1 did not start")
+        c2._strata_queue_deadline = time.monotonic() + 0.25
+        t2.start()
+        t1.join(30); t2.join(30)
+        self.assertEqual(res["2"][0], "err", res)
+        self.assertIsInstance(res["2"][1], server.QueueWaitExpired)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+
+        # Part 2: once first BGEN starts, deadline is cleared so later quantum pauses never expire.
+        self.engine.decode_quantum = 12
+        out_q, errs = {}, []
+        t0 = time.monotonic()
+
+        def run_with_deadline(name, ids):
+            ev = threading.Event()
+            ev._strata_queue_deadline = time.monotonic() + 0.9
+            try:
+                out_q[name] = [t for t in self.engine.generate_batched(ids, 64, {}, ev) if t is not None]
+            except Exception as e:
+                errs.append((name, repr(e)))
+
+        t_a = threading.Thread(target=run_with_deadline, args=("a", p_long))
+        t_b = threading.Thread(target=run_with_deadline, args=("b", p_wait))
+        with self.engine.ctl:
+            t_a.start()
+            t_b.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        t_a.join(30); t_b.join(30)
+        elapsed = time.monotonic() - t0
+        self.assertGreater(elapsed, 0.9, "total quantum run must outlive original queue deadline")
+        self.assertEqual(errs, [])
+        want = list(b"ok, " + b"la " * 15 + b"done.") + [257]
+        self.assertEqual(out_q["a"], want)
+        self.assertEqual(out_q["b"], want)
+
+    def test_auto_mode_all_cached_bypass_and_dynamic_vram_resize(self):
+        self.start_capped(slots=4, max_active="auto", quantum=16, more=("--all-cached",))
+        self.assertTrue(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 4)
+        # Shrinking VRAM makes cache partial -> auto cap engages immediately to 2.
+        self.engine._vram(2048)
+        self.assertFalse(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 2)
+        # Growing VRAM back to 100% cached -> auto cap relaxes back to 4.
+        self.engine._vram(0)
+        self.assertTrue(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 4)
+
+    def test_restart_preserves_cap_and_coalesce_respects_cap(self):
+        self.start_capped(slots=4, max_active=2, quantum=16, more=("--partial-cached", "--co-read"))
+        script = Path(self.tmp.name) / "fake_strata.py"
+        real = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            self.engine.restart()
+        self.assertEqual(self.engine.max_active_decode, 2)
+        self.assertEqual(self.engine.decode_quantum, 16)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        # Coalescing with cap=2 must never cause >2 simultaneous active decode rows.
+        prompts = [f"co{i}_" + "z" * 48 + " LONGREPLY" for i in range(4)]
+        out, errs = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errs.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errs, [])
+        self.assertLessEqual(max(self.step_counts()), 2)
+
+    def test_vram_relax_cascades_wakeup_to_all_waiters_and_restart_while_paused(self):
+        # Part 1: _vram(0) raising auto cap 2->4 must wake BOTH queued waiters immediately (<0.5s, not 1.0s poll).
+        self.start_capped(slots=4, max_active="auto", quantum=0, more=("--partial-cached",))
+        prompts = [list(f"w{i} LONGREPLY ".encode() + b"q" * 32) for i in range(4)]
+        out, errs = {}, []
+
+        def run(i):
+            try:
+                out[i] = [t for t in self.engine.generate_batched(prompts[i], 64, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.engine.decode_waiters), 2)
+        t0 = time.monotonic()
+        with self.engine.ctl:
+            self.engine._vram(0)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        wake_s = time.monotonic() - t0
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        self.assertLess(wake_s, 0.5, f"both waiters must wake immediately without 1.0s timeout (took {wake_s:.3f}s)")
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+
+        # Part 2: restart() while a waiter is paused must fail it with EngineDied without clobbering new slot_live.
+        self.engine.close()
+        self.tmp.cleanup()
+        self.start_capped(slots=4, max_active=1, quantum=0, more=("--partial-cached",))
+        errs2 = {}
+
+        def run2(i):
+            try:
+                [t for t in self.engine.generate_batched(prompts[i], 64, {}, threading.Event()) if t is not None]
+                errs2[i] = None
+            except Exception as e:
+                errs2[i] = e
+
+        t_a = threading.Thread(target=run2, args=(0,))
+        t_b = threading.Thread(target=run2, args=(1,))
+        with self.engine.ctl:
+            t_a.start(); t_b.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.engine.decode_waiters), 1)
+        script = Path(self.tmp.name) / "fake_strata.py"
+        real = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            self.engine.restart()
+        t_a.join(30); t_b.join(30)
+        self.assertTrue(any(isinstance(e, server.EngineDied) for e in errs2.values()), errs2)
+        self.assertEqual(self.engine.slot_live, [None] * 4)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+
+
+class BatchFastStreamDrainTests(FakeEngineCase):
+    """Verify opt-in _strata_yield_batches non-blocking drain in generate_batched() preserves exact tokens and BDONE."""
+
+    def test_parallel_batch_yield_parity_and_slot_cleanup(self):
+        self.start(slots=4)
+        prompts = [list(f"LONGREPLY req-{i}".encode("utf-8")) for i in range(4)]
+
+        def collect(use_batches: bool):
+            out = {}
+            errs = []
+
+            def run(idx):
+                try:
+                    cancel = threading.Event()
+                    if use_batches:
+                        cancel._strata_yield_batches = True
+                    flat = []
+                    for item in self.engine.generate_batched(prompts[idx], 80, {}, cancel):
+                        if item is None:
+                            continue
+                        if isinstance(item, tuple):
+                            self.assertTrue(use_batches)
+                            flat.extend(item)
+                        else:
+                            flat.append(item)
+                    out[idx] = flat
+                except Exception as e:
+                    errs.append(e)
+
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(30)
+            self.assertEqual(errs, [])
+            return out
+
+        ref = collect(False)
+        batched = collect(True)
+        self.assertEqual(batched, ref)
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.slot_releasing, set())
 
 
 if __name__ == "__main__":

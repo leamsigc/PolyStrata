@@ -21,7 +21,13 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 from strata_control.private_files import private_mkdir as _private_mkdir
-from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env
+from strata_control.childenv import (
+    CREATE_NEW_PROCESS_GROUP,
+    arena_env,
+    limit_own_arenas,
+    quiet_crash_env,
+    windows_no_window_kwargs,
+)
 import argparse
 import errno
 import hashlib
@@ -712,11 +718,11 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
                 command += ["--expected-source-sha256", expected_source_sha256]
             if die_with is not None:
                 command += ["--die-with-pid", str(die_with[0]), "--die-with-token", die_with[1]]
-            detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
-                      if WINDOWS else {"start_new_session": True})
+            detach = {} if WINDOWS else {"start_new_session": True}
             proc = subprocess.Popen(command,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
-                                    stderr=subprocess.STDOUT, close_fds=True, env=arena_env(os.environ.copy()), **detach)
+                                    stderr=subprocess.STDOUT, close_fds=True, env=arena_env(os.environ.copy()),
+                                    **detach, **windows_no_window_kwargs(CREATE_NEW_PROCESS_GROUP))
         _STARTED_HOSTS[name] = proc
         deadline = time.monotonic() + max(5.0, wait)
         while _read_state(name, pending_ok=True) is None and proc.poll() is None and time.monotonic() < deadline:
@@ -1063,7 +1069,7 @@ class Host:
                     self.child = subprocess.Popen([sys.executable, "-m", "serve.server", *server_args],
                                                   cwd=ROOT, stdin=subprocess.PIPE, stdout=stream,
                                                   stderr=subprocess.STDOUT, close_fds=True, env=child_env,
-                                                  creationflags=subprocess.CREATE_NO_WINDOW)
+                                                  **windows_no_window_kwargs())
                     # the whole server tree ends with this host, however the host ends (a kill-on-close job)
                     from serve import winjob
                     winjob.contain(self.child)
@@ -1244,7 +1250,8 @@ class Host:
         if WINDOWS:
             from serve import winjob
             if not winjob.terminate():
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True,
+                               **windows_no_window_kwargs())
             try:
                 child.kill()
             except OSError:

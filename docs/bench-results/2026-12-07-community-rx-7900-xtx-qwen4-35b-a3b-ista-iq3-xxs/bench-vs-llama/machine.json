@@ -1,0 +1,22 @@
+{
+  "gguf": "<home>/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+  "strata_cfg": "<home>/models/qwen4-35b-a3b-ista/strata-qwen4-iq3_xxs-poly12.json",
+  "llama_server": "<home>/models/test/qwen4-llama/build-hip/bin/llama-server",
+  "serve": "<home>/models/test/polystrata-poly12/terminal/serve",
+  "strata_exe": "<home>/models/test/polystrata-poly12/engine/build-hip/strata-poly",
+  "cwd": "<home>/models/test/polystrata-poly12",
+  "configs": [
+    {
+      "name": "llama-64k-mtp",
+      "kind": "llama",
+      "args": ["-ngl", "99", "-c", "65536", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
+               "--mmproj", "<home>/models/qwen4-35b-a3b-ista/mmproj-Qwen4-35B-A3B-BF16.gguf",
+               "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+    },
+    {
+      "name": "poly12-64k-mtp",
+      "kind": "strata",
+      "args": []
+    }
+  ]
+}

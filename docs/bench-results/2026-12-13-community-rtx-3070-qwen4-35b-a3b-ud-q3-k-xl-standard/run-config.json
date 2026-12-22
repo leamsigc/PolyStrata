@@ -1,0 +1,43 @@
+{
+  "exe": "~\\Desktop\\Projects\\PolyStrata-new\\terminal\\engine-poly\\strata-poly.exe",
+  "args": [
+    "--model",
+    "~\\Desktop\\Projects\\PolyStrata-data\\models\\qwen4-UD-Q3_K_XL\\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+    "--max-context",
+    "131072",
+    "--expert-profile",
+    "~\\Desktop\\Projects\\PolyStrata-data\\packs\\qwen4-ud-q3_k_xl\\expert-profile.txt",
+    "--basinkv",
+    "--basinkv-kv-quant",
+    "wht_int4",
+    "--tail-skip",
+    "4",
+    "--defer-rank",
+    "4",
+    "--ram-experts-mib",
+    "-1",
+    "--vram-pool"
+  ],
+  "cwd": "~\\Desktop\\Projects\\PolyStrata-new\\terminal",
+  "tokenizer": "~\\Desktop\\Projects\\PolyStrata-data\\packs\\qwen4-ud-q3_k_xl\\tokenizer",
+  "model_name": "qwen4-35b-a3b-ud-q3_k_xl",
+  "display_name": "Qwen4-35B-A3B UD-Q3_K_XL",
+  "arch": "qwen4exp",
+  "log": "~\\Desktop\\Projects\\PolyStrata-new\\terminal\\strata-qwen4-ud-q3_k_xl.log",
+  "lib_dirs": [
+    "~\\Desktop\\Projects\\PolyStrata-new\\terminal\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64"
+  ],
+  "port": 8080,
+  "gpu": 0,
+  "gpus_asked": true,
+  "args_written": [
+    "--model",
+    "~\\Desktop\\Projects\\PolyStrata-data\\models\\qwen4-UD-Q3_K_XL\\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+    "--max-context",
+    "32768",
+    "--expert-profile",
+    "~\\Desktop\\Projects\\PolyStrata-data\\packs\\qwen4-ud-q3_k_xl\\expert-profile.txt",
+    "--vram-reserve-mib",
+    "640"
+  ]
+}

@@ -25,6 +25,8 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-image"/></svg><span data-i18n="tab.images">Images</span></button>
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="true" data-tab="monitor">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg><span data-i18n="tab.monitor">Monitor</span></button>
+    <button class="st-tab" role="tab" id="tab-btn-ttrace" aria-controls="ttrace" aria-selected="false" data-tab="ttrace">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-gauge"/></svg><span>TTRACE</span></button>
     <button class="st-tab" role="tab" id="tab-btn-requests" aria-controls="view-requests" aria-selected="false" data-tab="requests">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-layers"/></svg><span>Requests</span></button>
     <button class="st-tab" role="tab" id="tab-btn-experts" aria-controls="view-experts" aria-selected="false" data-tab="experts" hidden>
@@ -35,6 +37,9 @@
   <span class="st-header__spacer"></span>
   <select class="model-select" id="model-select" title="The model that answers. One is in memory at a time."
           aria-label="Model" hidden></select>
+  <button class="st-btn st-btn--secondary" id="cvec-btn" type="button" hidden
+          title="Control vector on / off for all requests" aria-label="Toggle control vector">cvec</button>
+
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
@@ -81,6 +86,10 @@
         </div>
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <div class="bottleneck-banner" id="bottleneck-banner" hidden data-severity="ok">
+          <span class="bottleneck-banner__dot" aria-hidden="true"></span>
+          <span class="bottleneck-banner__text" id="bottleneck-text"></span>
+        </div>
       </div>
 
       <div class="metrics" id="metrics">
@@ -115,11 +124,13 @@
           <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
           <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
           <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
+          <div class="bar-row" id="swap-row" hidden><span>System Swap</span><span class="muted" id="swap-text">&ndash;</span></div>
+          <div class="st-progress" id="swap-progress" hidden><div class="st-progress__bar" id="swap-bar" style="width:0%"></div></div>
           <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
           <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
         </div>
         <div class="st-card req-card">
-          <div class="req-head"><span class="card-title">Recent requests</span>
+          <div class="req-head"><div class="req-head-left"><span class="card-title">Recent requests</span><span class="st-badge req-avg" id="req-avg" hidden></span></div>
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
@@ -142,6 +153,32 @@
         </div>
         <dl class="facts" id="cc-facts"></dl>
         <p class="muted small cc-note" id="cc-note"></p>
+      </div>
+
+      <div class="st-card ttrace-card" id="ttrace" data-open="false">
+        <div class="ttrace-head">
+          <button class="ttrace-toggle" id="ttrace-toggle" type="button" aria-expanded="false" aria-controls="ttrace-body">
+            <span class="ttrace-chev" aria-hidden="true">&#9656;</span>
+            <span class="card-title">TTRACE Bottlenecks</span>
+            <span class="st-badge ttrace-mode" id="ttrace-mode" hidden></span>
+            <span class="muted small ttrace-meta" id="ttrace-meta">Click to inspect prefill &amp; decode stalls</span>
+          </button>
+          <div class="ttrace-actions" id="ttrace-actions" hidden>
+            <label class="ttrace-auto small muted"><input type="checkbox" id="ttrace-auto" checked> Auto (3s)</label>
+            <button class="st-btn st-btn--secondary" id="ttrace-refresh" type="button">Refresh</button>
+          </div>
+        </div>
+        <div class="ttrace-body" id="ttrace-body" hidden>
+          <div class="ttrace-notice" id="ttrace-notice" hidden></div>
+          <div class="ttrace-kpis" id="ttrace-kpis" hidden></div>
+          <div class="ttrace-bars" id="ttrace-bars" hidden></div>
+          <div class="ttrace-tabs" id="ttrace-tabs" role="tablist" aria-label="TTRACE tables" hidden>
+            <button class="st-btn st-btn--secondary ttrace-subtab is-active" type="button" role="tab" aria-selected="true" data-tt-tab="prefill">Slowest Prefill</button>
+            <button class="st-btn st-btn--secondary ttrace-subtab" type="button" role="tab" aria-selected="false" data-tt-tab="decode">Slowest Decode</button>
+            <button class="st-btn st-btn--secondary ttrace-subtab" type="button" role="tab" aria-selected="false" data-tt-tab="requests">Recent Requests</button>
+          </div>
+          <div class="table-wrap ttrace-table-wrap" id="ttrace-table-wrap" hidden></div>
+        </div>
       </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>

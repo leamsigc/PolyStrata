@@ -1,0 +1,35 @@
+load 1 (A-default-run1), engine started 2026-12-12 07:30:17Z:
+  strata-poly: loaded in 14.5 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4354 experts (7.75 GiB) for the VRAM free now, 173 MiB left
+load 2 (A-default-run2), engine started 2026-12-12 07:31:00Z:
+  strata-poly: loaded in 5.6 s; 4215 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4215 -> 4355 experts (7.75 GiB) for the VRAM free now, 157 MiB left
+load 3 (A-default-run3), engine started 2026-12-12 07:31:33Z:
+  strata-poly: loaded in 5.6 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4355 experts (7.75 GiB) for the VRAM free now, 157 MiB left
+load 4 (A-24000-run1), engine started 2026-12-12 07:32:07Z:
+  strata-poly: loaded in 5.7 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4355 experts (7.75 GiB) for the VRAM free now, 157 MiB left
+load 5 (A-24000-run2), engine started 2026-12-12 07:33:04Z:
+  strata-poly: loaded in 5.7 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4355 experts (7.75 GiB) for the VRAM free now, 157 MiB left
+load 6 (A-24000-run3), engine started 2026-12-12 07:34:00Z:
+  strata-poly: loaded in 5.6 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4355 experts (7.75 GiB) for the VRAM free now, 157 MiB left
+load 7 (B-official), engine started 2026-12-12 07:34:57Z:
+  strata-poly: loaded in 5.7 s; 4214 of 10496 routed experts in VRAM (7.5 GiB), 7 CPU threads
+  strata-poly: tail skip 6: an expert outside VRAM that every token of a window ranks at place 7 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 4214 -> 4353 experts (7.75 GiB) for the VRAM free now, 157 MiB left

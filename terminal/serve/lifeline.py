@@ -29,6 +29,11 @@ from pathlib import Path
 
 from serve import winjob
 from strata_control import procs
+from strata_control.childenv import (
+    CREATE_NEW_PROCESS_GROUP,
+    merge_windows_no_window_kwargs,
+    windows_no_window_kwargs,
+)
 
 _REAL_POPEN = subprocess.Popen                  # tests replace subprocess.Popen; isinstance needs the class
 LINUX = sys.platform.startswith("linux")
@@ -158,6 +163,8 @@ def _start_token(pid: int) -> str:
     the token from start time, saw "different process", and exited without ending the child, which is
     exactly the flake `serve/test_lifeline.py` reported as "the child outlived a killed server".
     """
+    if os.name == "nt":
+        return ""
     if sys.platform.startswith("linux"):
         try:
             fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -184,7 +191,7 @@ def _watch(child: subprocess.Popen) -> None:
     try:
         watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   close_fds=True, start_new_session=True)
+                                   close_fds=True, start_new_session=True, **windows_no_window_kwargs())
     except OSError:
         return
     with _watchers_lock:
@@ -306,8 +313,7 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
             kw[name] = _open_or_devnull(kw[name], role)
     how = mechanism()
     isolate = role in ISOLATED_ROLES
-    if isolate and os.name == "nt":
-        kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+    kw = merge_windows_no_window_kwargs(kw, CREATE_NEW_PROCESS_GROUP if isolate else 0)
     if isolate and os.name != "nt" and "start_new_session" not in kw:
         kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
     if how == "pdeathsig":

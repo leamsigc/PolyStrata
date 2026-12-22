@@ -350,9 +350,11 @@ from there too.
 Coder, Unsloth's files, and the original checkpoint the MTP draft layer is taken from) is on
 [ModelScope](https://www.modelscope.cn) under the same name, with the same files. Setup never switches to it by
 itself (a download that fails says how): use `--source modelscope` (`STRATA_SOURCE=modelscope`). ModelScope serves a
-repository's current files (no pinned revision), so each file is checked against the SHA-256 ModelScope publishes for
-it (self-attested: a changed upstream repository would carry its own hash), and the MTP tensors against the
-pinned checkpoint's own hashes, as from Hugging Face; setup says so when you choose it. Measured on a PC in mainland
+repository's current files (`master`, no pinned revision): pinned files (`REPO_PINS`) are still checked against
+PolyStrata's fixed SHA-256 — and setup stops before downloading if ModelScope's API hash already differs from the pin
+(update PolyStrata, or use `--source huggingface` / `--gguf-dir`). Files without a pin fall back to the SHA-256
+ModelScope publishes for them, and the MTP tensors are checked against the pinned checkpoint's own hashes, as from
+Hugging Face; setup says so when you choose it. Measured on a PC in mainland
 China on 2026-10-05: 11-14 MB/s; the Q2_0 and IQ3_S files matched their published SHA-256, and Q2_0's shard 1 matched
 the copy from hf-mirror.com.
 

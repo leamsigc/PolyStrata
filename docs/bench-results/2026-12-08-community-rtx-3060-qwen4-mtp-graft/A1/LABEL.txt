@@ -1,0 +1,1 @@
+A run 1: PolyStrata main d7b01bbf337f03a2e5c20bdeffaea25ace897a28, local --build engine (CUDA 13.1, sm_86), setup.py --family qwen4 defaults (UD-Q4_K_XL, 32K, embedded MTP); model ORIGINAL unsloth 85a51187 shard 1

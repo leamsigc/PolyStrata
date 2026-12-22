@@ -1,0 +1,6 @@
+production stopped at 2026-12-07T20:53:01Z
+unit active: inactive
+unit enabled: enabled (left as is; a CT reboot would start it again)
+:8080 listeners: 0
+client probe /health: 000 (000 = connection refused)
+VRAM used after stop: 15 MiB

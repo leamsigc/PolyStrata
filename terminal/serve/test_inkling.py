@@ -30,7 +30,8 @@ import strata_tokenizer as ST  # noqa: E402
 from serve import frontend  # noqa: E402
 from serve.frontend import (FUNC_START, INK_TEXT_OPEN, ChatTemplate, InklingOutputParser,  # noqa: E402
                             anthropic_to_messages, forced_call, inkling_forced_call, openai_to_messages)
-from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, clean_shared_defaults  # noqa: E402
+from serve.server import (ByteTokenizer, MockEngine, Service, StrataEngine,  # noqa: E402
+                          clean_shared_defaults, parse_strata_pin)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GOLDEN = json.loads((FIXTURES / "inkling2_golden.json").read_text(encoding="utf-8"))
@@ -680,6 +681,42 @@ class ServiceWithTheModelTemplate(unittest.TestCase):
         self.assertIn(static_sys, pin_b)
         self.assertNotIn("Thinking effort level:", pin_b)
         self.assertNotIn("<|message_user|>", pin_b)
+
+    def test_strata_pin_cache_mode_validation_and_prepare_forces_prefill_only(self):
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache"}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": None}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident="cache" requires prefill_only=true'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": False}})
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident must be "ram", "disk", or "cache"'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "nvme"}})
+
+        # resident="cache" with prefill_only omitted and max_tokens=16 still resolves as prefill_only (max_new=0)
+        req_cache = {
+            "messages": [{"role": "system", "content": "Dynamic room instructions."},
+                         {"role": "user", "content": "warmup"}],
+            "tools": [{"type": "function", "function": self.TOOLS[0]}],
+            "max_tokens": 16,
+            "strata_pin": {"name": "linger-room-warm", "resident": "cache"},
+        }
+        _, _, max_c = self.svc.prepare(*openai_to_messages(req_cache)[:3], 16, req=req_cache)
+        self.assertEqual(max_c, 0)
+        self.assertTrue(req_cache["_strata_pin_resolved"]["prefill_only"])
+        self.assertEqual(req_cache["_strata_pin_resolved"]["resident"], "cache")
+        pin_c = self.tok.decode(req_cache["_strata_pin_resolved"]["prefix_ids"])
+        self.assertIn("tool_declare", pin_c)
+        self.assertIn("Dynamic room instructions.", pin_c)
+        self.assertNotIn("Thinking effort level:", pin_c)
+        self.assertNotIn("<|message_user|>", pin_c)
 
 
 class Pictures(unittest.TestCase):

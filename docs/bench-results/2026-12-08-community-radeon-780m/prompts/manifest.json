@@ -1,0 +1,36 @@
+[
+  {
+    "path": "prompts/heldout-8192.txt.gz",
+    "uncompressed_sha256": "6eb0545756258465e61df3f6ac4e9a008e61cb158a2c1a2209bc90371e02c1d4",
+    "tokens": 8192
+  },
+  {
+    "path": "prompts/heldout-32768.txt.gz",
+    "uncompressed_sha256": "cdbb40ae3dda09dca41895b6a292604c50075b02b2fbcbfeea091f1209daf620",
+    "tokens": 32768
+  },
+  {
+    "path": "prompts/heldout-131072.txt.gz",
+    "uncompressed_sha256": "01c20c2ba02b9ca25f25a4b73e96569f757e898a41ef149d2959a82a73a7ebd3",
+    "tokens": 131072
+  },
+  {
+    "path": "prompts/heldout-261888.txt.gz",
+    "uncompressed_sha256": "d04bf62cf0cc03d86284f303a3f34d09744421f90e50fdaf3ec7a6483241160f",
+    "tokens": 261888
+  },
+  {
+    "path": "prompts/retrieval-input.json.gz",
+    "uncompressed_sha256": "3fda25aaf0a9a77c2185d454db3716c00e27a8cf321bc36a2fd4816c877f38b3",
+    "local_tokens": 250126,
+    "needle_positions": [
+      12500,
+      125000,
+      237500
+    ]
+  },
+  {
+    "path": "prompts/profile-input.txt",
+    "sha256": "c569d35e0c77f9ba8be7955f94002c03ebfd3a9135701a5e42e52fbdbeeda5e0"
+  }
+]

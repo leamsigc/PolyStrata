@@ -205,6 +205,7 @@ def cpu_fallback(vision_cfg: dict, same_program: bool = False) -> dict | None:
         cpu = exe
     if not cpu:
         return None
-    out = {k: v for k, v in vision_cfg.items() if k not in ("cpu_exe", "elastic", "elastic_mib", "elastic_idle_s")}
+    out = {k: v for k, v in vision_cfg.items()
+           if k not in ("cpu_exe", "elastic", "elastic_mib", "elastic_idle_s", "elastic_release_after_encode")}
     out["exe"], out["gpu"] = cpu, False
     return out

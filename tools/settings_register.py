@@ -518,6 +518,8 @@ def _where(e):
 
 
 def _kind(e):
+    if e["name"] == "STRATA_COLD_LUT_CACHE":
+        return "`auto` / `off` / `PATH`"
     return {"flag": "on / off", "int": "number", "float": "number", "string": "text", "debug-gated": "on / off"}.get(e["parse"], e["parse"])
 
 
@@ -613,6 +615,10 @@ def build(with_git=True):
         sites = reads[nm]
         kind, dstate, dflt = _merge_parse(sites)
         backends = sorted({s["backend"] for s in sites})
+        if nm == "STRATA_COLD_LUT_CACHE":
+            # The empty-string check looks like a flag. Metal and SYCL also build this shared engine.
+            kind, dstate, dflt = "string", None, "auto"
+            backends = sorted(set(backends) | {"metal", "sycl"})
         e = {
             "name": nm,
             "backends": backends,

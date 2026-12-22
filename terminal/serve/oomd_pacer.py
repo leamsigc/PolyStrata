@@ -33,6 +33,8 @@ import threading
 import time
 from pathlib import Path
 
+from strata_control.childenv import windows_no_window_kwargs
+
 PAUSE_BUDGET_S = 600.0            # the most the engine is paused in all (10 minutes), then pacing ends and the load goes on unpaced
 PAUSE_MAX_S = 30.0                # one pause never lasts longer, whatever the pressure
 RUN_MIN_S = 3.0                   # after a continue the engine runs at least this long before it can be stopped again
@@ -80,7 +82,8 @@ def kill_limit_percent(show_text: str) -> float | None:
 
 def _run(args: list[str]) -> str | None:
     try:
-        done = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5, encoding="utf-8", errors="replace")
+        done = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5, encoding="utf-8", errors="replace",
+                              **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None

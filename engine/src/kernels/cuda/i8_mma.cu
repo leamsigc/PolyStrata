@@ -9,6 +9,7 @@
 #include "strata/kernels/dp4a.hpp"
 #if defined(__HIPCC__)
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/amd_community.hpp"   // (read only: tuning_on())
 #endif
 
 #include <cuda_fp16.h>

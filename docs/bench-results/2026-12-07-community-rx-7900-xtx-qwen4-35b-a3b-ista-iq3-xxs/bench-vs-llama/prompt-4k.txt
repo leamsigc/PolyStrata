@@ -1,0 +1,128 @@
+<h1 align="center">PolyStrata</h1>
+
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
+
+<p align="center"><b>Run large AI models on your own PC</b><br>
+Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
+
+<p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
+
+<p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens per second while writing an answer: Qwen3.6-35B-A3B writes 106 on a laptop with an 8 GB card and 374 on an RTX 4090 D"></p>
+
+<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code in a terminal beside PolyStrata's API Monitor"><br>
+<sub>Claude Code on Qwen3.6-35B-A3B UD-Q3_K_M, on the laptop with the 8 GB card, in real time: it adds a <code>--json</code> option to a small program, writes a test for it and runs the tests. The server had read Claude Code's system prompt when it started (<code>"warm_start": true</code>).</sub></p>
+
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="Linger on PolyStrata writing a 3D village"><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a> on PolyStrata: Inkling 2 Mini UD-Q3_K_XL on the laptop with the 8 GB card, about 33 tokens/s, writes a low-poly village in one three.js file, and Linger opens it.</sub></p>
+
+PolyStrata runs large AI models on a normal PC, models that usually need a server. They chat, write code and work
+with your apps and coding agents. Nothing leaves your PC.
+
+It runs fourteen models, on two engines:
+
+- **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** on an NVIDIA or AMD graphics card with
+  12 GB or more, on Windows or Linux. It also reads pictures. Its engine is the Strata project's, unchanged.
+
+The other thirteen run on an engine written for PolyStrata, with one NVIDIA card or [two](docs/MULTI_GPU.md#the-strata-poly-models): on Linux, and all but GLM 5.3 Flash and
+DeepSeek V4 Flash on Windows too. They are experimental: they have run on one PC with a 32 GB card, nine of the smaller ones on a laptop
+with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
+
+- **[GLM 5.3 Flash](docs/models/glm.md)**, the largest: a file of 79 to 114 GB, most of which stays in RAM.
+- **[DeepSeek V4 Flash](docs/models/deepseek.md)**, a file of 91 GB, most of which stays in RAM too. Its memory of a
+  conversation is small: a 128K context takes 0.7 GB more VRAM than 32K.
+- **[LFM2.5-24B-A2B](docs/models/lfm25.md)** by Liquid AI, a file of 11 to 25 GB. Most of its layers have no attention, so a
+  long conversation takes little VRAM: a 128K context takes 2 GB more than 32K. Its license allows commercial use
+  only to companies with less than 10 million dollars of yearly revenue.
+- **[Flint 40B-A2.5B](docs/models/flint.md)** by Recursive, made for coding agents: a file of 18 to 42 GB. Most of its layers
+  look back only 513 tokens, so a long conversation takes little VRAM: a 128K context takes 2.6 GB more than 32K.
+- **[Qwen3.6-35B-A3B](docs/models/qwen36.md)**, a file of 13 to 23 GB. It also reads pictures.
+- **[Groot 19B-A3B 261023](docs/models/groot.md)**, experimental setup integration for three of Bartowski's quantizations,
+  Q4_K_M, Q6_K and Q8_0 (12.5 to 20.2 GB), with MTP and an optional image projector. Q4_K_M text has run on an
+  8 GB RTX 5060 and on an RTX 5090 under Linux; images, Q6_K and Q8_0 are still pending.
+- **[Inkling 2 Mini](docs/models/inkling.md)** by Thinking Machines, experimental: a file of 9 to 18 GB. It has run
+  on Linux with a 32 GB NVIDIA card and on Windows with an 8 GB laptop card. It reads pictures too, one request at a time.
+- **[Clover-35B-A3B-Preview](docs/models/clover.md)** by DiffuSpace, Qwen3.6-35B-A3B trained further to also write a
+  block of tokens at once: a file of 13 to 21 GB. It reads text only.
+- **[Ornith 1.5](docs/models/ornith.md)**, which has Qwen3.6-35B-A3B's architecture and other weights: a file of 14 to 24 GB. It
+  also reads pictures.
+- **[Gemma 4 26B-A4B](docs/models/gemma4.md)**, a file of 11 to 17 GB. It also reads pictures.
+- **[Tiel Coder 35B-A3B](docs/models/tiel.md)**, Ornith 1.5 quantized for coding agents by peculiar-ragdoll: a file of
+  14 to 23 GB. It also reads pictures.
+- **[MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.md)** by OpenBMB, which has Qwen3.6-35B-A3B's architecture and weights of its
+  own, made to read pictures: a file of 16 to 29 GB.
+- **[Kolibri 1](docs/models/kolibri.md)** by Aleph Alpha, which writes German as well as English: a file of 29 to 48 GB,
+  most of which stays in RAM beside a small card.
+- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)** by Tencent, 220B-A12B, on the Strata project's own engine (`strata-hy4`): a file of 130 to
+  181 GB, from 64 GB of RAM with an 8 GB card. It also reads pictures.
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)** by Qwen, 35B-A3B (40 layers + PLE n-gram table), on `strata-poly` (`--family qwen4`, Windows/Linux CUDA & HIP, and macOS Apple Silicon Metal):
+  24.5 to 62.3 GB across Unsloth's Dynamic GGUFs (16 to 48 GB RAM), with compact thinking, tool calling, vision, embedded MTP and DFlash2 (measured up to 305 tokens/s on RTX PRO 6000 Blackwell `UD-Q4_K_XL`, 314 tokens/s on RTX 4090 D `UD-IQ2_XS`, 72 tokens/s on RTX 5060 Laptop 8 GB, and 158 tokens/s on Apple M5 Ultra Metal; AMD HIP source-portable, hardware run pending).
+
+The server can change between installed models while it runs ([how](docs/BACKENDS.md#changing-the-model)).
+
+PolyStrata was created by [VecSzn](https://github.com/VecSzn).
+PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
+Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
+
+## How fast is it?
+
+A token is about ¾ of a word.
+
+- **Writes answers:** how fast the reply appears in a short chat. 60 tokens per second is faster than you can read.
+- **Reads your prompt:** how fast it takes in what you send (a document, code or a chat history).
+
+The table gives the size the installer takes for each model, in tokens per second. Every size's numbers, the comparison with llama.cpp and how they were measured are on each model's page.
+
+| Model | Laptop with an 8 GB card<br>writes / reads | RTX 4090 D<br>writes / reads | Every size |
+| --- | ---: | ---: | --- |
+| LFM2.5-24B-A2B | 86 / 4,035 | 365 / 16,669 | [LFM2.5](docs/models/lfm25.md) |
+| Flint 40B-A2.5B | 64 / 2,643 | 166 / 6,301 | [Flint](docs/models/flint.md) |
+| Qwen3.6-35B-A3B | 106 / 2,483 | 374 / 10,672 | [Qwen3.6](docs/models/qwen36.md) |
+| Clover-35B-A3B-Preview | 83 / 2,242 | 250 / 9,891 | [Clover](docs/models/clover.md) |
+| Ornith 1.5 | 87 / 2,362 | 273 / 10,038 | [Ornith](docs/models/ornith.md) |
+| Gemma 4 26B-A4B | 92 / 2,187 | 281 / 7,575 | [Gemma 4](docs/models/gemma4.md) |
+| Tiel Coder 35B-A3B | 89 / 2,517 | 311 / 10,774 | [Tiel Coder](docs/models/tiel.md) |
+| MiniCPM-V 4.7 35B-A3B | 79 / 2,263 | 263 / 10,121 | [MiniCPM-V](docs/models/minicpmv.md) |
+| Kolibri 1 | 66 / 851 | 157 / 3,276 | [Kolibri 1](docs/models/kolibri.md) |
+| GLM 5.3 Flash | does not run: needs a 32 GB card | does not run: needs 68 GB of RAM | [GLM](docs/models/glm.md) |
+| DeepSeek V4 Flash | does not run: needs a 32 GB card | does not run: needs 80 GB of RAM | [DeepSeek](docs/models/deepseek.md) |
+| Inkling 2 Mini | 53 / 892 | 221 / 3,106 | [Inkling 2 Mini](docs/models/inkling.md) |
+| Groot 19B-A3B 261023 | 97 / 2,785 | 330 / 10,919 | [Groot](docs/models/groot.md) |
+| Hy4-Flash | does not run: needs 64 GB of RAM | does not run: needs 64 GB of RAM | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) |
+
+Laptop: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB RAM. Workstation: RTX 4090 D (24 GB), Xeon Gold 6330, 62 GB RAM. Flint is UD-Q3_K_XL on the laptop, the size the installer takes with 32 GB of RAM, and UD-Q4_K_XL on the workstation. Kolibri 1 is Q2_K on both.
+
+Qwen3.8-Flash-Next and Hy4-Flash run on the Strata project's engines and were measured by that project. Qwen3.8-Flash-Next on a PC with an RTX 5070 (12 GB) and 64 GB of RAM: IQ2_XS writes at 79 and reads a 32K prompt at 2,090 ([every size](docs/models/qwen38.md)). Hy4-Flash on an RTX 5090: 90 to 111, and a 128K prompt read at 1,694 ([its release](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
+
+The thirteen models of PolyStrata's own engine were measured with its benchmark, which you can run on your PC:
+`python polystrata.py benchmark --model <name> --prompt-tokens 24000`
+([what it sends and prints](docs/BACKENDS.md#benchmark)).
+What others measured on their own cards, and how to compare with llama.cpp on yours:
+[community results](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds).
+On the laptop PolyStrata read prompts 2.7 to 3.5 times as fast as llama.cpp b11540 and wrote 1.5 to 1.8 times
+as fast, with Qwen3.6 and with Tiel Coder ([the two runs](docs/COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp)).
+
+## How much RAM it keeps
+
+Since 0.1.45-poly.7 the engine of the thirteen models keeps less of your RAM: it no longer holds the parts of the
+model file that are already on the graphics card. On the laptop, Qwen3.6-35B-A3B after a 32,000-token prompt held
+17.9 GiB with 0.1.45-poly.6 and holds 13.1 GiB now, and writes as fast. Under Linux it went from 17.8 to 12.6 GiB.
+
+To hold less, add `"--ram-experts-mib", "6144"` to the `"args"` list of `strata-<model>.json`
+([where](docs/INSTALL.md#where-things-are-stored)) and restart. The engine then holds that many MiB of RAM for the
+experts that stay outside VRAM, while it answers too, and says so when it starts. The others stay in the system's
+file cache, where your other programs can take that memory, and are read from it when a token needs them. Where the
+experts fit in the RAM that is free it is off by default, because it writes slower, and we are still working on
+that; where they do not, the engine turns it on by itself (below). On the laptop (RTX 4070 Laptop 8 GB, 32 GB of
+RAM, Windows 11), Qwen3.6-35B-A3B UD-Q3_K_M:
+
+| | default | `--ram-experts-mib 6144` |
+| --- | ---: | ---: |
+| RAM the engine holds after it loads | 11.7 GiB | **6.5 GiB** |
+| at most while it writes: short chat / after a 32K prompt | 14.3 / 14.0 GiB | **6.7 / 7.3 GiB** |
+| between requests | 12.8 GiB | **7.1 GiB** |
+| Writes, tokens/s: the first short chat | 71.6 | 69.4 (3% slower) |
+| after the 32K prompt | 65.4 | 63.7 (3% slower) |
+| a short chat after that | 84.2 | 72.9 (13% slower) |
+| a long answer (1,024 tokens of a short chat) | 90.6 | 78.3 (14% slower) |
+
+Other programs held part of the card

@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 215 folders and 3 loose files, 3947 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 245 folders and 3 loose files, 5098 files in all.
 
 
 ## 2026-09
@@ -240,7 +240,37 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-05-rx6700xt-poly10-official-baseline](2026-12-05-rx6700xt-poly10-official-baseline/) | Community benchmark on AMD Radeon RX 6700 XT | 520 |
 | [2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-iq4-xs-poly11](2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-iq4-xs-poly11/) | Community benchmark on RTX 4070 12 GB: Qwen4-35B-A3B UD-IQ4_XS, PolyStrata poly.10 vs poly.11 | 20 |
 | [2026-12-06-rtx3060-poly11-cuda](2026-12-06-rtx3060-poly11-cuda/) | Community benchmark on NVIDIA GeForce RTX 3060 | 52 |
+| [2026-12-06-rx5700xt-poly11-hip-rdna1](2026-12-06-rx5700xt-poly11-hip-rdna1/) | Community benchmark on AMD Radeon RX 5700 XT | 57 |
 | [2026-12-06-rx6700xt-poly11-hip](2026-12-06-rx6700xt-poly11-hip/) | Community benchmark on AMD Radeon RX 6700 XT | 145 |
+| [2026-12-07-community-qwen4-iq2-s-gfx1102](2026-12-07-community-qwen4-iq2-s-gfx1102/) | Community benchmark: Qwen4-35B-A3B GSQ-RCO IQ2_S on RX 7600 XT 16 GB (gfx1102) | 1 |
+| [2026-12-07-community-rtx-4080-laptop-gpu-qwen4-q3-q4-poly10-12](2026-12-07-community-rtx-4080-laptop-gpu-qwen4-q3-q4-poly10-12/) | Community benchmark: RTX 4080 Laptop 12 GB — Qwen4-35B-A3B Q3_K_XL & Q4_K_XL on poly.10 / poly.11 / poly.12 | 14 |
+| [2026-12-07-community-rtx-5060-laptop-cold-q2-lut](2026-12-07-community-rtx-5060-laptop-cold-q2-lut/) | Community benchmark on NVIDIA GeForce RTX 5060 Laptop 8 GB | 7 |
+| [2026-12-07-community-rx-7900-xtx-inkling-2-mini-sq-20](2026-12-07-community-rx-7900-xtx-inkling-2-mini-sq-20/) | Community benchmark on AMD Radeon RX 7900 XTX | 3 |
+| [2026-12-07-community-rx-7900-xtx-inkling-2-mini-sqv2-20](2026-12-07-community-rx-7900-xtx-inkling-2-mini-sqv2-20/) | Community benchmark on AMD Radeon RX 7900 XTX | 3 |
+| [2026-12-07-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs](2026-12-07-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark on AMD Radeon RX 7900 XTX | 13 |
+| [2026-12-07-rx6700xt-poly12-hip](2026-12-07-rx6700xt-poly12-hip/) | Community benchmark on AMD Radeon RX 6700 XT | 320 |
+| [2026-12-08-community-qwen4-iq2-s-censorbench-qa](2026-12-08-community-qwen4-iq2-s-censorbench-qa/) | Community benchmark: Qwen4-35B-A3B GSQ-RCO IQ2_S - censorbench and QA open-ended, base vs abliterated | 1 |
+| [2026-12-08-community-radeon-780m](2026-12-08-community-radeon-780m/) | Radeon 780M / 32 GB DDR5 UMA — Qwen4 35B-A3B IQ4_XS, 256K and PLE Direct | 21 |
+| [2026-12-08-community-rtx-3060-qwen4-mtp-graft](2026-12-08-community-rtx-3060-qwen4-mtp-graft/) | Community benchmark on NVIDIA GeForce RTX 3060: Qwen4 MTP graft | 198 |
+| [2026-12-08-community-rtx-4080-laptop-gpu-qwen4-35b-a3b-ista-iq3-xxs](2026-12-08-community-rtx-4080-laptop-gpu-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark: RTX 4080 Laptop 12 GB — Qwen4-35B-A3B ISTA GSQ-RCO IQ3_XXS on poly.12 | 3 |
+| [2026-12-09-community-rtx-2060-super-qwen4-35b-a3b-ud-iq2-xs](2026-12-09-community-rtx-2060-super-qwen4-35b-a3b-ud-iq2-xs/) | Community benchmark on NVIDIA GeForce RTX 2060 SUPER | 2 |
+| [2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs](2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark on AMD Radeon RX 6900 XT | 3 |
+| [2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs-standard](2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs-standard/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
+| [2026-12-12-community-rtx-3060-qwen4-35b-a3b-gsq-rco-iq3-xxs](2026-12-12-community-rtx-3060-qwen4-35b-a3b-gsq-rco-iq3-xxs/) | Community benchmark on NVIDIA GeForce RTX 3060 | 4 |
+| [2026-12-12-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs-standard](2026-12-12-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs-standard/) | Strata standard benchmark: AMD Radeon RX 7900 XTX | 11 |
+| [2026-12-12-rx6700xt-poly13-official](2026-12-12-rx6700xt-poly13-official/) | Community benchmark on AMD Radeon RX 6700 XT: poly.13 at setup defaults | 409 |
+| [2026-12-12-rx6700xt-poly14-official](2026-12-12-rx6700xt-poly14-official/) | Community benchmark on AMD Radeon RX 6700 XT 12 GB | 5 |
+| [2026-12-13-community-rtx-3060-gemma-4-26b-a4b-qat-ud-q4-k-xl](2026-12-13-community-rtx-3060-gemma-4-26b-a4b-qat-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 3060 | 3 |
+| [2026-12-13-community-rtx-3060-qwen4-35b-a3b-gsq-rco-iq3-xxs](2026-12-13-community-rtx-3060-qwen4-35b-a3b-gsq-rco-iq3-xxs/) | Community benchmark on NVIDIA GeForce RTX 3060 | 3 |
+| [2026-12-13-community-rtx-3060-swift-1-5-iq3-xxs](2026-12-13-community-rtx-3060-swift-1-5-iq3-xxs/) | Community benchmark on NVIDIA GeForce RTX 3060 | 3 |
+| [2026-12-13-community-rtx-3060-swift-qwen4-35b-a3b-q4-k-xl](2026-12-13-community-rtx-3060-swift-qwen4-35b-a3b-q4-k-xl/) | Community speed benchmark: PolyStrata 0.2.20-poly.14 on RTX 3060 12 GB | 3 |
+| [2026-12-13-community-rtx-3070-qwen4-35b-a3b-ud-q3-k-xl-standard](2026-12-13-community-rtx-3070-qwen4-35b-a3b-ud-q3-k-xl-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 3070 | 11 |
+| [2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs](2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/) | Community benchmark on AMD  Radeon RX 7800 XT | 2 |
+| [2026-12-13-dual-rtx2060-poly14-p12](2026-12-13-dual-rtx2060-poly14-p12/) | Dual RTX 2060 draft-cache boost A/B on poly.14 with P1.2 telemetry | 6 |
+| [2026-12-13-rtx3060-poly14-official](2026-12-13-rtx3060-poly14-official/) | Community benchmark on NVIDIA RTX 3060 12 GB | 12 |
+| [2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard](2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 4060 | 8 |
+| [2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs](2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs/) | Community benchmark on NVIDIA GeForce RTX 3060 <host> GPU | 2 |
+| [2026-12-16-rtx3060-poly15-official](2026-12-16-rtx3060-poly15-official/) | Community benchmark on NVIDIA RTX 3060 12 GB | 14 |
 
 ## Loose files
 

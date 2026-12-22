@@ -190,6 +190,38 @@ int main() {
         check(fast_rate >= fast_full * 0.99 && fast_rate > 205.0,
               "D-cut matches or beats full-block on fast full-VRAM GPU", fast_rate / fast_full);
     }
+    // Cold-expert swap warm-up protection (Magnitude 60f1ffe3e): warmup=true rounds must not pollute ms_[t],
+    // ask_ms_, or trip Gate::pays even under severe transient SSD/RAM-to-VRAM swap latency spikes.
+    {
+        Guesses g;
+        DraftPolicy pol{8};
+        const float p[4] = {0.9f, 0.85f, 0.8f, 0.75f};
+        for (int r = 0; r < 30; ++r) {
+            const bool ask = g.begin(true, pol, true);
+            if (ask) {
+                (void) g.choose_block(p, 4, 1.5);
+                g.end(5, 4, 14.0, false, false, false);
+            } else {
+                g.end(1, 1, 10.0, false, false, false);
+            }
+        }
+        const double est_before = g.estimate_window_ms(5);
+        const int seen1_before = g.gate.seen[1];
+        const double ms1_before = g.gate.ms[1];
+        check(g.gate.pays, "steady-state drafting pays before cold-swap burst", est_before);
+        for (int w = 0; w < 20; ++w) {
+            (void) g.begin(true, pol, true);
+            (void) g.choose_block(p, 4, 40.0);
+            const double counted = g.end(5, 1, 500.0, false, false, /*warmup=*/true);
+            check(counted == 0.0, "cold-swap warmup round returns 0.0 counted ms", counted);
+        }
+        check(g.gate.pays, "cold-swap warmup burst does not falsely trip DraftGate", g.gate.ms[1]);
+        check(g.gate.seen[1] == seen1_before && g.gate.ms[1] == ms1_before,
+              "cold-swap warmup burst leaves Gate counters and EMA untouched", g.gate.ms[1] - ms1_before);
+        check(std::fabs(g.estimate_window_ms(5) - est_before) < 1e-6,
+              "cold-swap warmup burst leaves verify/ask latency estimates untouched",
+              g.estimate_window_ms(5) - est_before);
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

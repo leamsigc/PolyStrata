@@ -5,6 +5,7 @@ name: Backend compile checks
 #   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
 #   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
 #   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
+#                                                      and every target of engine/sycl/ with -DSTRATA_SYCL_POLY=ON (strata-poly, its tests: docs/INTEL.md)
 #   Metal                macOS runner                  target strata                      (engine/metal/)
 # ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
 # Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
@@ -165,6 +166,13 @@ jobs:
             -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target strata -j "$(nproc)"
+      - name: Configure and build strata-poly (-DSTRATA_SYCL_POLY=ON, the commands of docs/INTEL.md)
+        shell: bash
+        run: |
+          . /opt/intel/oneapi/setvars.sh --force >/dev/null
+          cmake -S engine/sycl -B build-poly -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+            -DSTRATA_SYCL_POLY=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-poly -j "$(nproc)"
       - name: Cache statistics
         run: ccache -s | head -8
 

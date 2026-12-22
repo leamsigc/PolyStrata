@@ -1,0 +1,20 @@
+# Explicit CUDA 13.0 wheel constraints for Linux CUDA 13.0 packaging and build toolchains.
+#
+# NVIDIA's `nvidia-cuda-nvcc==13.0.88` wheel leaves its transitive dependencies (`nvidia-nvvm`,
+# `nvidia-cuda-crt`, `nvidia-cuda-runtime`) unpinned in PyPI metadata. Without an upper-bound
+# constraint file, `pip` and `uv` resolve `nvidia-nvvm` to newer CUDA 13.x releases (such as
+# 13.5.*), which emit PTX ISA 9.5 that `nvcc 13.0`'s `ptxas` rejects with
+# `ptxas fatal : Unsupported .version 9.5`.
+#
+# Usage:
+#   pip install -c tools/packaging/constraints-cuda13.0.txt ...
+#   uv pip install -c tools/packaging/constraints-cuda13.0.txt ...
+nvidia-cuda-nvcc>=13.0,<13.1
+nvidia-nvvm>=13.0,<13.1
+nvidia-cuda-crt>=13.0,<13.1
+nvidia-cuda-cccl>=13.0,<13.1
+nvidia-cuda-runtime>=13.0,<13.1
+nvidia-cublas>=13.0,<13.1
+nvidia-nvjitlink>=13.0,<13.1
+nvidia-cuda-nvrtc>=13.0,<13.1
+nvidia-cuda-cupti>=13.0,<13.1

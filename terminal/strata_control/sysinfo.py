@@ -44,6 +44,27 @@ def block_wmi() -> bool:
     current = getattr(platform, "_wmi_query", None)
     if current is not None and not getattr(current, "strata_blocked", False):
         platform._wmi_query = _wmi_query                 # (a platform without _wmi_query never asks WMI)
+
+    def _syscmd_ver(system="", release="", version="", supported_platforms=("win32", "win16", "dos")):
+        # When _wmi is blocked, CPython's platform._win32_ver() falls back to _syscmd_ver(), which runs
+        # `subprocess.check_output('ver', shell=True)` WITHOUT CREATE_NO_WINDOW and flashes a black cmd.exe
+        # window whenever truststore/requests/etc. call platform.system(). Read the exact OS version in-process
+        # from the registry instead (letting _win32_ver fall back to sys.getwindowsversion() on any error).
+        if sys.platform not in supported_platforms:
+            return system, release, version
+        try:
+            import winreg
+            with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+                major = int(winreg.QueryValueEx(key, "CurrentMajorVersionNumber")[0])
+                minor = int(winreg.QueryValueEx(key, "CurrentMinorVersionNumber")[0])
+                build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+            return system, release, f"{major}.{minor}.{build}"
+        except Exception:                                # noqa: BLE001
+            return system, release, version
+    _syscmd_ver.strata_blocked = True
+    cur_ver = getattr(platform, "_syscmd_ver", None)
+    if cur_ver is not None and not getattr(cur_ver, "strata_blocked", False):
+        platform._syscmd_ver = _syscmd_ver
     return True
 
 

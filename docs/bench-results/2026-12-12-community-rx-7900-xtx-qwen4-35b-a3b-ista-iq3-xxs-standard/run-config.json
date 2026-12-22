@@ -1,0 +1,41 @@
+{
+  "exe": "~/models/bin/strata-poly",
+  "args": [
+    "--model",
+    "~/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "262144",
+    "--expert-profile",
+    "~/models/qwen4-35b-a3b-ista/pack/expert-profile.txt",
+    "--conversation-cache-mib",
+    "auto",
+    "--vram-reserve-mib",
+    "0",
+    "--kv-whole",
+    "--threads",
+    "12"
+  ],
+  "cwd": "~/hermes/projekte/inference-stack/PolyStrata",
+  "tokenizer": "~/models/qwen4-35b-a3b-ista/pack/tokenizer",
+  "env": {
+    "STRATA_QWEN4_DRAFT_HEAD2": "1"
+  },
+  "model_name": "qwen4-35b-a3b-ista-iq3_xxs",
+  "display_name": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA)",
+  "log": "~/.local/state/llama-swap/engine-qwen4.log",
+  "lib_dirs": [
+    "/opt/rocm/lib"
+  ],
+  "gpu": 0,
+  "gpus_asked": true,
+  "backend": "hip",
+  "host": "127.0.0.1",
+  "open_browser": false,
+  "vision": {
+    "exe": "~/models/bin/strata-vision-cpu",
+    "mmproj": "~/models/qwen4-35b-a3b-ista/mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "model": "~/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "gpu": false,
+    "max_tokens": 1024
+  }
+}

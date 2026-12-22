@@ -1,0 +1,70 @@
+PROMPT (explanation of a concept):
+Explain to a curious 12-year-old how a refrigerator keeps food cold, even though it is plugged into electricity that usually makes things warm. Keep it under 200 words.
+
+--- REASONING (None tokens per server, 3405 chars) ---
+The user wants an explanation for a 12-year-old about how a refrigerator works, under 200 words. Let me make it engaging, accurate, and simple. Key idea: refrigerators don't create cold, they move heat from inside to outside. Heat flows naturally from warm to cold, but we need to force it backwards — that takes work (electricity). The refrigerant (a special fluid) evaporates inside (absorbing heat), gets compressed (gets hot), condenses outside (releasing heat), expands (gets cold), repeat.
+
+Let me write it clearly with a good analogy. Keep under 200 words.
+
+Draft:
+
+"A fridge doesn't actually make cold — cold isn't a thing you can add. Instead, it *moves heat out* of the fridge and dumps it outside.
+
+Normally heat naturally flows from warm to cold. But a fridge has to push heat the other way — from cold food to the warmer kitchen. That takes work, and electricity is the muscle.
+
+Inside the fridge runs a loop of tubing with a special liquid called refrigerant. Here's the trick:
+
+1. The refrigerant is very cold and runny, so it flows through coils inside the fridge and soaks up heat, boiling into gas. That steals warmth from your milk.
+2. A pump (the compressor) squeezes that gas tight. Squeezing makes gases hot — like a bike pump getting warm.
+3. The hot gas flows through coils on the back of the fridge and releases its heat into your kitchen, turning back into liquid.
+4. It squeezes through a tiny valve, which makes it suddenly cold again — and the loop restarts.
+
+So that warm feeling from the back of the fridge? That's your food's heat being thrown out. Your fridge is basically a heat-moving machine, not a cold-making one."
+
+Word count check — roughly 200. Let me count.
+
+Actually let me trim a bit to be safe.
+
+Count: "A fridge doesn't actually make cold — cold isn't a thing you can add. Instead, it moves heat out of the fridge and dumps it outside." ~25
+
+Let me just estimate and trim slightly. I'll aim for ~185 words.
+
+Final version — I'll count carefully.
+
+Paragraph 1: "Surprising secret: a fridge doesn't make cold. Cold isn't a substance you can add. A fridge just moves heat out of its box and dumps it into your kitchen." — 30 words approx.
+
+Let me count: Surprising(1) secret(2) a(3) fridge(4) doesn't(5) make(6) cold(7) Cold(8) isn't(9) a(10) substance(11) you(12) can(13) add(14) A(15) fridge(16) just(17) moves(18) heat(19) out(20) of(21) its(22) box(23) and(24) dumps(25) it(26) into(27) your(28) kitchen(29). = 29
+
+Para 2: "Heat normally flows from warm to cold on its own. Pushing it backwards takes work — and electricity is the muscle." = 21 words. Total 50.
+
+Para 3: "Inside runs a loop of tubing filled with a special liquid called refrigerant:" = 13. Total 63.
+
+Steps:
+1. "The cold liquid flows through coils inside the fridge, soaking up heat and boiling into gas. That steals warmth from your milk." = 22. Total 85.
+2. "A pump (the compressor) squeezes the gas. Squeezed gas gets hot — like your bike pump warming up." = 18. Total 103.
+3. "The hot gas flows through coils on the fridge's back and releases that heat into the kitchen, cooling back into liquid." = 21. Total 124.
+4. "It squeezes through a tiny valve, gets cold again, and the loop restarts." = 13. Total 137.
+
+Closing: "So the warmth you feel behind the fridge is your food's heat being thrown outside. Your fridge is a heat-mover, not a cold-maker." = 23. Total 160.
+
+Good, under 200.
+
+--- ANSWER (957 chars) ---
+**Surprising secret:** a fridge doesn't actually *make* cold. Cold isn't a substance you can add. A fridge just moves heat out of its box and dumps it into your kitchen.
+
+Heat normally flows from warm to cold on its own. Pushing it *backwards* takes work — and electricity is the muscle.
+
+Inside runs a loop of tubing filled with a special liquid called refrigerant:
+
+1. The cold liquid flows through coils inside the fridge, soaking up heat and boiling into gas. That steals warmth from your milk.
+2. A pump (the compressor) squeezes that gas tight. Squeezed gas gets hot — like your bike pump warming up.
+3. The hot gas flows through coils on the fridge's back and releases its heat into the kitchen, cooling back into liquid.
+4. It squeezes through a tiny valve, gets cold again, and the loop starts over.
+
+That's why the back or bottom of a fridge feels warm — that's your food's heat being thrown outside. Your fridge is a heat-mover, not a cold-maker.
+
+--- TOOL CALLS ---
+[]
+
+--- STATS ---
+prompt_tokens 61  completion_tokens 1188  first_token 0.87 s  total 18.15 s  decode 68.77 tok/s  finish stop  error 

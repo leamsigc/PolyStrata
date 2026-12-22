@@ -500,6 +500,56 @@ class SharedArena(unittest.TestCase):
             r.close()
             self.assertFalse(f.exists())
 
+    def test_replica_engine_blocks_single_engine_pin_methods_and_warm_start_pin_skips(self):
+        """ReplicaEngine.NOT_HERE blocks pin_cur/pin_load/pin_session/unpin/unpin_slot and Service.pin_start skips."""
+        import json
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, MockEngine, Service
+
+        class FakePinReplica(MockEngine):
+            batch = 2
+
+            def __init__(self, tok):
+                super().__init__(tok, "ok", max_context=1 << 20)
+                self.info = {"sessions": 1, "pinned_tokens": 0, "pinned_slots": 0}
+                self.pin_called = []
+
+            def pin_cur(self, *a, **kw):
+                self.pin_called.append(("pin_cur", a, kw))
+                raise AssertionError("pin_cur must not be called through ReplicaEngine")
+
+            def pin_load(self, *a, **kw):
+                self.pin_called.append(("pin_load", a, kw))
+                raise AssertionError("pin_load must not be called through ReplicaEngine")
+
+            def pin_session(self, *a, **kw):
+                self.pin_called.append(("pin_session", a, kw))
+
+            def unpin(self, *a, **kw):
+                self.pin_called.append(("unpin", a, kw))
+
+            def unpin_slot(self, *a, **kw):
+                self.pin_called.append(("unpin_slot", a, kw))
+
+        tok = ByteTokenizer()
+        e0, e1 = FakePinReplica(tok), FakePinReplica(tok)
+        rep = ReplicaEngine([e0, e1])
+        for name in ("pin_cur", "pin_load", "pin_session", "unpin", "unpin_slot", "session_file", "ctl", "slot_cv"):
+            self.assertFalse(hasattr(rep, name), f"ReplicaEngine must hide {name}")
+            with self.assertRaises(AttributeError):
+                getattr(rep, name)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            svc = Service(rep, tok, ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja"))
+            svc.config_path = str(d / "strata-m.json")
+            svc.warm_start = True
+            svc.warm_ids = list(range(2500))
+            (d / "strata-m.warm-start").write_text(json.dumps(svc.warm_ids), encoding="utf-8")
+            self.assertFalse(svc.pin_start())
+            self.assertFalse(svc.pin_start(make=True))
+            self.assertEqual((e0.pin_called, e1.pin_called), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()

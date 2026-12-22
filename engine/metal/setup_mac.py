@@ -206,11 +206,14 @@ def engine_current(poly: bool = False, *, engine: str | None = None) -> bool:
 
 def source_digest() -> str:
     """What the engine is built from: every source file's path, size and modification time (src/, include/, metal/,
-    third_party/ggml, third_party/strata-ggml).  A git pull, an unzipped update or a local edit changes it; nothing else does."""
+    third_party/ggml, third_party/strata-ggml, third_party/xgrammar).  A git pull, an unzipped update or a local edit
+    changes it; nothing else does."""
     h = hashlib.sha256()
-    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml"):
+    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml", "third_party/xgrammar"):
         for f in sorted((ROOT / d).rglob("*")):
-            if f.is_file() and f.suffix in (".cpp", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py"):
+            if f.is_file() and f.suffix in (
+                ".cpp", ".cc", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py",
+            ):
                 st = f.stat()
                 h.update(f"{f.relative_to(ROOT).as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
     return h.hexdigest()
@@ -450,7 +453,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         measured = fam.get("mac_measured") or ()
         fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
         smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
-        model = a.model or next((m for m in measured if m in sizes and fits(m)), smallest)
+        # Qwen4 on 32 GB and more: a larger quant by RAM.  Below that, the measured list as for the others.
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        if a.model:
+            model = a.model
+        elif a.family == "qwen4" and ram_gb >= 48.0 and "UD-Q4_K_XL" in sizes:
+            model = "UD-Q4_K_XL"
+        elif a.family == "qwen4" and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
+            model = "UD-Q3_K_XL"
+        else:
+            model = next((m for m in measured if m in sizes and fits(m)), smallest)
         if not a.model and not a.yes:
             names = list(sizes)
             for i, m in enumerate(names, 1):
@@ -467,7 +479,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.warn("the model plus working memory may exceed this Mac's unified memory")
     custom_base = S.custom_gguf_tag(custom_shards, model) if custom_shards else None
     tag = fam["tag"] + (custom_base or model)
-    ctx = a.context or 8192
+    if a.context:
+        ctx = a.context
+    elif a.family == "qwen4":
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
+    else:
+        ctx = 8192
     if ctx <= 0:
         S.fail("--context must be positive")
     vision = a.vision in ("yes", "gpu", "cpu")
@@ -514,20 +532,27 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *fam["sha256"][path.name])
+        pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
+        S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
     cfg_path = config_path(tag)
     previous = P.read_config(cfg_path)
+    prev_args = previous.get("args")
+    prev_list = prev_args if isinstance(prev_args, list) and all(isinstance(x, str) for x in prev_args) else []
+    small_inkling = P.is_small_mac_inkling(a.family, info["ram_gb"])
     if getattr(a, "no_draft", False) or getattr(a, "mtp", None) == "off":
         draft_on = False
     elif getattr(a, "mtp", None) == "on":
         draft_on = True
     else:
-        prev_args = previous.get("args")
-        draft_on = previous.get("mtp") is not False and not (
-            isinstance(prev_args, list) and "--no-draft" in prev_args)
+        if previous.get("mtp") is False or "--no-draft" in prev_list:
+            draft_on = False
+        elif previous.get("mtp") is True or P.flag_value(prev_list, "--draft-model") is not None:
+            draft_on = True
+        else:
+            draft_on = not small_inkling
     par = getattr(a, "parallel", None)
     eff_parallel = 1 if fam.get("one_request") else max(
         1, par if par is not None else int(previous.get("parallel") or 1))
@@ -538,13 +563,19 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             S.ok(f"using custom GGUF: {file}")
     else:
         for file in files:
-            pin = fam["sha256"].get(file.name)
+            pin = S.shard_pin(fam, file.name)
             if (fam.get("arch") == "qwen4exp" and file.name.endswith("00002-of-00002.gguf")
                     and pin is not None and not a.gguf_dir and not file.is_file()):
                 # Share the identical 11.52 GB IQ4_NL or 21.76 GB Q8_0 PLE shard across Qwen4 tiers via hardlink
+                # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
+                #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
-                other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
-                         if p.name in same_names and (S.done(p) or S.whole_shard(p))]
+                cands = list(models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(models_root.glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
+                         if p.name != file.name
+                         and ((p.name in same_names and (S.done(p) or S.whole_shard(p)))
+                              or f"sha256 {pin[1]}" in (S.mark_text(p) or ""))]
                 if other:
                     try:
                         file.parent.mkdir(parents=True, exist_ok=True)
@@ -555,7 +586,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                         continue
                     except OSError:
                         pass
-            asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
+            asset(file, S.shard_url(fam, model, file.name) if fam.get("shard2_file")
+                  else base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
     dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
@@ -642,6 +674,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         cfg["mtp"] = False
     elif dflash2_on:
         cfg["drafting"] = "dflash2"
+    elif small_inkling:
+        cfg["mtp"] = True
     for key in ("host", "api_key"):
         if getattr(a, key):
             cfg[key] = getattr(a, key)
@@ -659,24 +693,68 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         if not vision_gpu:
             cfg["vision"]["threads"] = info.get("perf_cores") or max(1, (os.cpu_count() or 8) // 2)
     S.poly_kv_whole(cfg)
-    P.apply_options(cfg["args"], a, previous)
+    P.apply_options(cfg["args"], a, previous, family=a.family, ram_gb=info["ram_gb"], parallel=eff_parallel)
     headers, why = P.read_headers([*files, *([draft] if draft and draft.suffix.lower() == ".gguf" else [])])
-    if getattr(a, "poly_kv", None) == "q8_0" and (
-            not headers or headers[0].metadata.get("general.architecture") not in ("qwen35moe", "qwen4exp")):
-        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE or Qwen4 GGUF header")
+    kv_eff = P.flag_value(cfg["args"], "--kv")
+    kv_err = P.kv_header_error(headers, kv_eff)
+    if kv_err:
+        prev_kv = P.normalize_poly_kv(P.flag_value(prev_list, "--kv"))
+        if getattr(a, "poly_kv", None) is not None or prev_kv == kv_eff:
+            S.fail(kv_err)
+        P.strip_flag(cfg["args"], "--kv", takes_value=True)
+        S.warn(f"skipped automatic --kv {kv_eff}: {kv_err}")
+        kv_eff = None
+    if a.family == "inkling" and eff_parallel >= 2 and kv_eff in ("q8_0", "q4_0"):
+        S.warn(f"--parallel {eff_parallel} with --kv {kv_eff}: Inkling 2 runs one sequence at a time with --kv {kv_eff} (batching disabled)")
+    try:
+        prompt_batch = int(P.flag_value(cfg["args"], "--prompt-batch", 1024))
+    except (TypeError, ValueError):
+        prompt_batch = 1024
+    if vision and a.family == "inkling":
+        vis_max = cfg["vision"]["max_tokens"]
+        if a.vision_tokens is None and prompt_batch > 0 and vis_max > prompt_batch:
+            cfg["vision"]["max_tokens"] = prompt_batch
+        elif a.vision_tokens is not None and vis_max > prompt_batch:
+            if (getattr(a, "prompt_batch", None) is None and
+                    P.flag_value(prev_list, "--prompt-batch") is None and vis_max <= 4096):
+                P.strip_flag(cfg["args"], "--prompt-batch", takes_value=True)
+                cfg["args"].extend(("--prompt-batch", str(vis_max)))
+                prompt_batch = vis_max
+            else:
+                S.warn(f"--vision-tokens {vis_max} exceeds --prompt-batch {prompt_batch}: "
+                       "large pictures may fail unless --prompt-batch is raised")
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
-                          parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
+                          parallel=eff_parallel, draft=use_draft,
+                          prompt_batch=prompt_batch)
     if why:
         estimate["reason"] = why
     P.report(estimate, S.say)
     if P.flag_value(cfg["args"], "--metal-memory") == "balanced":
         S.say("  balanced KV grows in 4096-token steps with 1024 tokens ahead, up to the chosen context")
-    def inkling_effort_default(done: dict) -> None:
+    def after_carry(done: dict) -> None:
         if a.family == "inkling" and "reasoning_effort" not in done:
             done["reasoning_effort"] = S.inkling_default_effort(model)
 
-    S.write_setup_config(cfg_path, cfg, after_carry=inkling_effort_default)
+        def drop_flag(flag: str, *, takes_value: bool) -> None:
+            if isinstance(done.get("args"), list):
+                P.strip_flag(done["args"], flag, takes_value=takes_value)
+            if isinstance(done.get("user_args"), list):
+                P.strip_flag(done["user_args"], flag, takes_value=takes_value)
+                if not done["user_args"]:
+                    done.pop("user_args", None)
+
+        opt = getattr(a, "metal_optimize", None)
+        if opt is not None:
+            drop_flag("--no-metal-optimize" if opt else "--metal-optimize", takes_value=False)
+        if draft_on:
+            if not small_inkling:
+                done.pop("mtp", None)
+            drop_flag("--no-draft", takes_value=False)
+        else:
+            drop_flag("--draft-model", takes_value=True)
+
+    S.write_setup_config(cfg_path, cfg, explicit=S.explicit_args(a) + P.explicit_args(a), after_carry=after_carry)
     script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     return 0 if a.no_start else start(cfg_path, a.port, a.browser is not False)

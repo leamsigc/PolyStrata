@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                     std::copy_n(&y[(size_t) perm[(size_t) r] * kOut], kOut, &back[(size_t) (r * kOut)]);
                 }
             bool at_same = true;
-            if (int8) {   // the same experts stored in the other order and found by their offsets (mul_at()): mul()'s bits
+            if (int8 || Mmq::nvfp4(t, kIn)) {   // the same experts stored in the other order and found by their offsets (mul_at()): mul()'s bits
                 std::vector<uint8_t> rev(wq.size());
                 std::vector<int64_t> at((size_t) kExperts);
                 for (int e = 0; e < kExperts; ++e) {
@@ -477,6 +477,61 @@ int main(int argc, char** argv) {
         cudaFree(dperm);
         cudaFree(dsrc);
         cudaFree(dbounds);
+    }
+    // Saturated codes: every weight code at its type's largest magnitude and every activation code 127 (rows of a constant),
+    // so that each 32-value block's integer sum is as large as the type allows.  A kernel that sums more products in a
+    // 16-bit lane than it holds (gfx1010's v_pk_mad_i16 body, i8m_chain()) wraps there, and its numbers leave the
+    // double-precision ones of the same codes.
+    {
+        constexpr int64_t kIn = 2048;
+        std::normal_distribution<float> normal(0.f, 1.f);
+        std::vector<float> x((size_t) (kTokens * kIn), 1.f);
+        float* dx = upload(x);
+        void* xq = nullptr;
+        float* dy = nullptr;
+        if (!dx || !ok(cudaMalloc(&xq, Mmq::q8_bytes(kTokens, kIn)), "cudaMalloc") ||
+            !ok(cudaMalloc(&dy, (size_t) (kTokens * kOut) * sizeof(float)), "cudaMalloc"))
+            return 1;
+        Mmq mmq;
+        // (block bytes, first code byte, code bytes, the byte that saturates them): Q5_0 qh+qs 0 (-16), Q5_1 qh+qs 0xFF (31),
+        // Q8_0 0x81 (-127), Q4_K qs 0xFF (15), Q5_K qh+qs 0xFF (31), IQ4_XS qs 0 (-127); Q4_K's and Q5_K's 6-bit scales 0xFF too
+        struct Sat { int t, block, from, n, byte; };
+        for (const Sat& sat : {Sat{6, 22, 2, 20, 0x00}, Sat{7, 24, 4, 20, 0xFF}, Sat{8, 34, 2, 32, 0x81}, Sat{12, 144, 4, 140, 0xFF},
+                               Sat{13, 176, 4, 172, 0xFF}, Sat{23, 136, 8, 128, 0x00}}) {
+            const auto ty = (ggml_type) sat.t;
+            if (!Mmq::int8(sat.t, kIn)) continue;
+            ggml_quantize_init(ty);
+            const size_t mat = ggml_row_size(ty, kIn) * kOut;
+            std::vector<float> wf((size_t) (kOut * kIn));
+            for (auto& v : wf) v = normal(rng) * 0.02f;
+            std::vector<uint8_t> wq(mat);
+            ggml_quantize_chunk(ty, wf.data(), wq.data(), 0, kOut, kIn, nullptr);
+            for (size_t b = 0; b + (size_t) sat.block <= wq.size(); b += (size_t) sat.block)
+                std::memset(&wq[b + (size_t) sat.from], sat.byte, (size_t) sat.n);
+            std::vector<float> wd(wf.size());
+            ggml_get_type_traits(ty)->to_float(wq.data(), wd.data(), (int64_t) wd.size());
+            uint8_t* dw = upload(wq);
+            if (!dw) return 1;
+            Mmq::quantize(dx, nullptr, xq, sat.t, kIn, kIn, kTokens, nullptr);
+            mmq.mul(dw, sat.t, kOut, kIn, 0, 1, xq, nullptr, nullptr, kTokens, kTokens, dy, kOut, nullptr);
+            std::vector<float> y((size_t) (kTokens * kOut));
+            if (!ok(cudaMemcpy(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "saturated product")) return 1;
+            std::vector<double> ref((size_t) (kTokens * kOut));   // the rows are all 1: codes 127, scale 1/127
+            for (int64_t o = 0; o < kOut; ++o) {
+                double s = 0;
+                for (int64_t k = 0; k < kIn; ++k) s += (double) wd[(size_t) (o * kIn + k)];
+                for (int64_t r = 0; r < kTokens; ++r) ref[(size_t) (r * kOut + o)] = s;
+            }
+            const Err e = compare(y, ref, kTokens, kOut, kOut);
+            const bool fine = e.rms < 1e-5;
+            std::printf("%-8s saturated codes: int8 numbers RMS error %.2e, largest %.2e  %s\n", ggml_type_name(ty), e.rms, e.top,
+                        fine ? "ok" : "WRONG");
+            bad += !fine;
+            cudaFree(dw);
+        }
+        cudaFree(xq);
+        cudaFree(dy);
+        cudaFree(dx);
     }
     ggml_quantize_free();
     if (ref_dir()) std::printf("reference %s: %d products the same, %d not\n", ref_dir(), ref_same, ref_bad);

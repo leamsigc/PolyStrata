@@ -17,6 +17,7 @@ import collections
 import ctypes
 import os
 from strata_control import sysinfo
+from strata_control.childenv import windows_no_window_flags
 import re
 import struct
 import subprocess
@@ -31,6 +32,73 @@ PCIE_KB_S_MAX = 150 << 20
 
 
 # ------------------------------------------------------------------------------------------------ NVML
+def _load_nvml():
+    """Load and initialize NVML (nvml.dll / libnvidia-ml.so.1); returns the ctypes library or None."""
+    names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                      "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
+        else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+    lib = None
+    for n in names:
+        try:
+            lib = ctypes.CDLL(n)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        return None
+    try:
+        init = getattr(lib, "nvmlInit_v2", None) or lib.nvmlInit
+        if init() != 0:
+            return None
+    except (AttributeError, OSError):
+        return None
+    return lib
+
+
+def nvml_index_for_pci_bus_id(pci_bus_id: str) -> int | None:
+    """Resolve a PCI bus ID (e.g. '0000:b8:00.0') to its NVML/nvidia-smi GPU index, or None when unavailable."""
+    if not isinstance(pci_bus_id, str):
+        return None
+    bdf = pci_bus_id.strip()
+    if not bdf:
+        return None
+    try:
+        raw = bdf.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    lib = _load_nvml()
+    if lib is None:
+        return None
+    try:
+        get = getattr(lib, "nvmlDeviceGetHandleByPciBusId_v2", None) or lib.nvmlDeviceGetHandleByPciBusId
+        h = ctypes.c_void_p()
+        if get(ctypes.c_char_p(raw), ctypes.byref(h)) != 0:
+            return None
+        idx = ctypes.c_uint()
+        if lib.nvmlDeviceGetIndex(h, ctypes.byref(idx)) != 0:
+            return None
+        return int(idx.value)
+    except (AttributeError, OSError, ctypes.ArgumentError, TypeError, ValueError):
+        return None
+
+
+def pci_bus_ids_to_gpu_indices(gpu_pci: str, amd: bool = False) -> list[int]:
+    """Resolve a comma-separated list of PCI bus IDs from engine INFO to NVML GPU indices (all-or-nothing, deduplicated)."""
+    if amd or not isinstance(gpu_pci, str) or not gpu_pci.strip():
+        return []
+    parts = [p.strip() for p in gpu_pci.split(",") if p.strip()]
+    if not parts:
+        return []
+    out: list[int] = []
+    for part in parts:
+        idx = nvml_index_for_pci_bus_id(part)
+        if idx is None:
+            return []
+        if idx not in out:
+            out.append(idx)
+    return out
+
+
 class _Nvml:
     class Util(ctypes.Structure):
         _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
@@ -39,23 +107,11 @@ class _Nvml:
         _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
     def __init__(self, index=0):
-        self.lib = self.dev = None
-        names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
-                                          "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
-            else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
-        for n in names:
-            try:
-                self.lib = ctypes.CDLL(n)
-                break
-            except OSError:
-                continue
+        self.lib = _load_nvml()
+        self.dev = None
         if self.lib is None:
             return
         try:
-            init = getattr(self.lib, "nvmlInit_v2", None) or self.lib.nvmlInit
-            if init() != 0:
-                self.lib = None
-                return
             h = ctypes.c_void_p()
             get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
             if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
@@ -70,6 +126,13 @@ class _Nvml:
 
     def _uint(self, fn, *args):
         v = ctypes.c_uint()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
+    def _ulonglong(self, fn, *args):
+        v = ctypes.c_ulonglong()
         try:
             return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
         except (AttributeError, OSError):
@@ -90,6 +153,7 @@ class _Nvml:
         try:
             if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
                 out["util"] = u.gpu
+                out["mem_util"] = u.memory
         except (AttributeError, OSError):
             pass
         m = self.Mem()
@@ -111,6 +175,9 @@ class _Nvml:
         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
         out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
         out["pcie_tx_mb"] = self._pcie_mb(0)
+        out["sm_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))     # NVML_CLOCK_SM
+        out["mem_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))    # NVML_CLOCK_MEM
+        out["throttle_reasons"] = self._ulonglong("nvmlDeviceGetCurrentClocksThrottleReasons")
         return out
 
     def _pcie_mb(self, counter):
@@ -609,7 +676,7 @@ def _dm_link_query():
           "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ')) }")
     try:
         done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=windows_no_window_flags())
     except (OSError, subprocess.SubprocessError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False
@@ -981,6 +1048,7 @@ class _Metal:
         self.index = index
         self._run = run or self._ioreg
         self.sensors = None
+        self._last_block = None
         if sensors is not None:
             self.attach_sensors(sensors)
         if run is None:                     # the real registry: read once per process for what does not change (a plan asked it six times)
@@ -1037,28 +1105,43 @@ class _Metal:
     def name(self):
         return self._name
 
+    @staticmethod
+    def _stat(block, key):
+        m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), block)
+        return float(m.group(1)) if m else None
+
     def read(self):
         b = self._block()
         if b is None:
+            self._last_block = (time.monotonic(), None)
             return {}
 
-        def num(key):
-            m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), b)
-            return float(m.group(1)) if m else None
-
         out = {}
-        u = num("Device Utilization %")
+        u = self._stat(b, "Device Utilization %")
         if u is None:                      # older chips report only the renderer and the tiler
-            r, t = num("Renderer Utilization %"), num("Tiler Utilization %")
+            r, t = self._stat(b, "Renderer Utilization %"), self._stat(b, "Tiler Utilization %")
             u = max(v for v in (r, t) if v is not None) if (r is not None or t is not None) else None
         out["util"] = int(u) if u is not None else None
-        used = num("In use system memory")
+        used = self._stat(b, "In use system memory")
         out["mem_used"] = int(used) if used is not None else None
         out["mem_total"] = metal_working_set()
         if self.sensors is not None:
             out["temp"] = self.sensors.gpu_temp()
             out["power"] = self.sensors.gpu_power()
+        self._last_block = (time.monotonic(), b)
         return out
+
+    def mem_alloc(self) -> int | None:
+        """macOS Metal: total GPU-allocated system memory (`Alloc system memory`, bytes), reusing the cached `_block()`."""
+        cached = getattr(self, "_last_block", None)
+        if cached is not None and time.monotonic() - cached[0] < self.FRESH_S:
+            b = cached[1]
+        else:
+            b = self._block()
+        if b is None:
+            return None
+        alloc = self._stat(b, "Alloc system memory")
+        return int(alloc) if alloc is not None else None
 
 
 # ------------------------------------------------------------------------------------------------ Intel Arc
@@ -1675,6 +1758,109 @@ class _CpuRamFallback:
             return None, None
 
 
+_DARWIN_LIBC = None
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        _DARWIN_LIBC = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    return _DARWIN_LIBC
+
+
+def read_swap(ps=None, *, platform=None, meminfo="/proc/meminfo", lib=None) -> tuple[int | None, int | None]:
+    """(swap_used_bytes, swap_total_bytes), or (None, None) when unavailable.
+
+    Uses `psutil.swap_memory()` when `ps` is provided; without `psutil`, falls back to macOS `vm.swapusage`
+    (struct xsw_usage via sysctlbyname) or Linux `/proc/meminfo` (SwapTotal / SwapFree)."""
+    if ps is not None:
+        try:
+            sm = ps.swap_memory()
+            used, total = int(sm.used), int(sm.total)
+            if used < 0 or total < 0:
+                return None, None
+            return used, total
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return None, None
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            buf = ctypes.create_string_buffer(32)
+            size = ctypes.c_size_t(len(buf))
+            if libc.sysctlbyname(b"vm.swapusage", buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None, None
+            if size.value < 24:
+                return None, None
+            if size.value >= 32:
+                total, _avail, used, _pagesize, _encrypted = struct.unpack("<QQQII", buf.raw[:32])
+            else:
+                total, _avail, used = struct.unpack_from("<QQQ", buf.raw, 0)
+            return int(used), int(total)
+        except (OSError, AttributeError, ValueError, TypeError, struct.error):
+            return None, None
+    if plat.startswith("linux"):
+        total_kb = free_kb = None
+        try:
+            with open(meminfo, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    if k == "SwapTotal":
+                        parts = v.split()
+                        if parts:
+                            total_kb = int(parts[0])
+                    elif k == "SwapFree":
+                        parts = v.split()
+                        if parts:
+                            free_kb = int(parts[0])
+                    if total_kb is not None and free_kb is not None:
+                        break
+        except (OSError, ValueError):
+            return None, None
+        if total_kb is None or free_kb is None or total_kb < 0 or free_kb < 0:
+            return None, None
+        return max(0, total_kb - free_kb) * 1024, total_kb * 1024
+    return None, None
+
+
+def read_memory_pressure(*, platform=None, psi_path="/proc/pressure/memory", lib=None) -> str | None:
+    """OS memory pressure level: "normal", "warn", "critical", or None when unavailable.
+
+    On macOS: `kern.memorystatus_vm_pressure_level` (1 -> normal, 2 -> warn, 4 -> critical).
+    On Linux: `/proc/pressure/memory` (`some avg10`: >= 25.0 -> critical, >= 5.0 -> warn, else normal)."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            lvl = ctypes.c_uint32(0)
+            size = ctypes.c_size_t(ctypes.sizeof(lvl))
+            if libc.sysctlbyname(b"kern.memorystatus_vm_pressure_level", ctypes.byref(lvl),
+                                 ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None
+            if size.value < ctypes.sizeof(lvl):
+                return None
+            return {1: "normal", 2: "warn", 4: "critical"}.get(lvl.value)
+        except (OSError, AttributeError, ValueError, TypeError):
+            return None
+    if plat.startswith("linux"):
+        try:
+            with open(psi_path, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("some "):
+                        m = re.search(r"\bavg10=([0-9]+(?:\.[0-9]+)?)\b", line)
+                        if m:
+                            avg10 = float(m.group(1))
+                            if avg10 >= 25.0:
+                                return "critical"
+                            if avg10 >= 5.0:
+                                return "warn"
+                            return "normal"
+        except (OSError, ValueError):
+            return None
+        return None
+    return None
+
+
 class Cgroup:
     """What a container may use, where that is less than the machine has.  Inside a container /proc and psutil
     describe the host: a pod with 25 CPUs and 120 GB of a 208-thread, 1 TB machine reads 208 and 1 TB, and the CPU
@@ -1761,10 +1947,9 @@ class Telemetry:
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
-        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
-        self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
-        self.gpu = self.gpus[0][1]
+        self._amd = bool(amd)
+        self._gpu_gen = 0
+        self.gpus, self.gpu, gpu_meta = self._init_gpu_readers(gpu_index, gpu_indices, self._amd)
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -1774,29 +1959,8 @@ class Telemetry:
         self.cgroup = Cgroup()
         n = os.cpu_count()
         self.quota = bool(self.cgroup.cpus and n and self.cgroup.cpus < n)   # a container with fewer CPUs
-        gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
-        win_amd = None
-        if gpu_name is None and amd and os.name == "nt":
-            # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
-            # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
-            cards = windows_amd_cards()
-            win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
-            gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
-        # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere
-        vram_total = None
-        if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
-            ws = metal_working_set()
-            vram_total = ws >> 20 if ws else None
         self.static = {
-            "gpu_name": gpu_name,
-            "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
-                                   if win_amd and all(c["vram_bytes"] for c in win_amd) else vram_total),
-            "gpu_count": len(self.gpus),
-            # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
-            # dashboard said "not readable (NVML)" or showed empty tiles with no word why
-            "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
-                         "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok()
-                         else getattr(self.gpu, "note", None)),
+            **gpu_meta,
             "cpu_name": _cpu_name(),
             "cores": None if self.quota else (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": max(1, round(self.cgroup.cpus)) if self.quota else n,
@@ -1808,6 +1972,58 @@ class Telemetry:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _init_gpu_readers(gpu_index=0, gpu_indices=None, amd=False):
+        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
+        gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        gpus = [(i, g) for i, g in gpus if g.ok()] or gpus[:1]
+        gpu = gpus[0][1]
+        gpu_name = " + ".join(g.name() or "?" for _, g in gpus) if gpu.ok() else None
+        win_amd = None
+        if gpu_name is None and amd and os.name == "nt":
+            # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
+            # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
+            cards = windows_amd_cards()
+            win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
+            gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
+        # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere
+        vram_total = None
+        if win_amd is None and isinstance(gpu, _Metal) and gpu.ok():
+            ws = metal_working_set()
+            vram_total = ws >> 20 if ws else None
+        meta = {
+            "gpu_name": gpu_name,
+            "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
+                                   if win_amd and all(c["vram_bytes"] for c in win_amd) else vram_total),
+            "gpu_count": len(gpus),
+            # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
+            # dashboard said "not readable (NVML)" or showed empty tiles with no word why
+            "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
+                         "driver); the engine's own VRAM figures are in its log" if amd and not gpu.ok()
+                         else getattr(gpu, "note", None)),
+        }
+        return gpus, gpu, meta
+
+    def set_gpus(self, gpu_index: int, gpu_indices: list[int] | None = None, amd: bool | None = None):
+        """Thread-safely rebind GPU readers and static metadata to new GPU indices, purging stale GPU samples."""
+        if amd is None:
+            with self.lock:
+                use_amd = self._amd
+        else:
+            use_amd = bool(amd)
+        gpus, gpu, gpu_meta = self._init_gpu_readers(gpu_index, gpu_indices, use_amd)
+        with self.lock:
+            self._gpu_gen += 1
+            self._amd = use_amd
+            self.gpus = gpus
+            self.gpu = gpu
+            self.static.update(gpu_meta)
+            for k in [k for k in self.now if k == "gpus" or k == "gpu_pcie_bottleneck" or k.startswith("gpu_")]:
+                self.now.pop(k, None)
+            for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb"):
+                if k in self.hist:
+                    self.hist[k].clear()
 
     def _disk(self):
         if not self.ps:
@@ -1827,8 +2043,14 @@ class Telemetry:
 
     def sample(self):
         s = {}
-        if self.gpu.ok():
-            reads = [(i, g.read()) for i, g in self.gpus]
+        lock = getattr(self, "lock", None)
+        if lock is not None:
+            with lock:
+                gpus, gpu = list(self.gpus), self.gpu
+        else:
+            gpus, gpu = list(self.gpus), self.gpu
+        if gpu.ok():
+            reads = [(i, g.read()) for i, g in gpus]
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):
@@ -1849,8 +2071,14 @@ class Telemetry:
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
-                             for (i, r), (_, reader) in zip(reads, self.gpus)]
+                             for (i, r), (_, reader) in zip(reads, gpus)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
+            if len(gpus) == 1:
+                mem_alloc_fn = getattr(gpus[0][1], "mem_alloc", None)
+                if callable(mem_alloc_fn):
+                    alloc = mem_alloc_fn()
+                    if isinstance(alloc, int) and not isinstance(alloc, bool):
+                        s["gpu_mem_alloc"] = alloc
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         if self.ps:
             try:
@@ -1869,6 +2097,14 @@ class Telemetry:
             used = cg.ram_used()
             if used is not None:
                 s["ram_used"], s["ram_total"] = used, cg.mem
+        try:
+            s["swap_used"], s["swap_total"] = read_swap(getattr(self, "ps", None))
+        except Exception:  # noqa: BLE001 - swap telemetry must never kill the sampler loop
+            s["swap_used"], s["swap_total"] = None, None
+        try:
+            s["memory_pressure"] = read_memory_pressure()
+        except Exception:  # noqa: BLE001 - memory pressure telemetry must never kill the sampler loop
+            s["memory_pressure"] = None
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:
@@ -1891,6 +2127,8 @@ class Telemetry:
         """
         complained = False
         while not self._stop.is_set():
+            with self.lock:
+                gen = self._gpu_gen
             try:
                 s = self.sample()
             except Exception as e:                    # noqa: BLE001 - a monitor must outlive its source
@@ -1900,6 +2138,8 @@ class Telemetry:
                 self._stop.wait(1.0)
                 continue
             with self.lock:
+                if self._gpu_gen != gen:
+                    continue
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):

@@ -344,6 +344,57 @@ class WindowsDetection(unittest.TestCase):
         self.assertEqual(calls[0][4], Path("C:/vs/vcvars64.bat"))
         self.assertTrue(calls[0][5].endswith(".bat"))
 
+    def test_hip_reader_build_sets_the_rocm_environment_beside_an_older_system_rocm(self):
+        """A system hipconfig (an older ROCm than ROCM_SYSTEM_MIN, so rocm_root picks the wheels) used to keep build_vision_hip
+        from setting HIP_PLATFORM when the engine was built earlier: cmake stopped with "Unexpected HIP_PLATFORM:"."""
+        seen = {}
+
+        def build(src, out, target, defs, *rest):
+            seen["platform"] = os.environ.get("HIP_PLATFORM")
+            raise RuntimeError("stop here")
+        env = {k: v for k, v in os.environ.items() if k not in ("HIP_PLATFORM", "ROCM_PATH", "HIP_PATH")}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(setup.shutil, "which", return_value="/opt/rocm/bin/hipconfig"), \
+                mock.patch.object(setup, "rocm_root", return_value=(Path(d) / "rocm", [str(Path(d) / "rocm" / "lib")])), \
+                mock.patch.object(setup, "rocm_clang", return_value=Path(d) / "rocm" / "llvm" / "bin" / "clang++"), \
+                mock.patch.object(setup, "build_vision_cpu", lambda eng, stamp, meta, llama, vsrc: stamp.write_text("{}")), \
+                mock.patch.object(setup, "cmake_build", build), mock.patch.object(setup, "warn"), mock.patch.object(setup, "say"):
+            eng = Path(d) / "engine-poly"
+            eng.mkdir()
+            setup.build_vision_hip(eng, eng / "BUILD.json", {}, None, "v1", ["gfx1100"], "gpu")
+        self.assertEqual(seen.get("platform"), "amd")
+
+    def test_poly_hip_readers_build_once_and_follow_the_folder(self):
+        """Inkling 2 Mini on an AMD card (Linux): the picture readers are built beside strata-poly when missing or when
+        tools/vision changed, and hip_reader settles the mode."""
+        built = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "source_hash", return_value="v2"), \
+                mock.patch.object(setup, "build_vision_hip", lambda *a: built.append(a[5:])), \
+                mock.patch.object(setup, "hip_reader", lambda eng, vision, gpu: (vision, "reader")):
+            eng = Path(d)
+            (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "vision": "none"}))
+            self.assertEqual(setup.poly_hip_readers(eng, "gpu", {"arch": "gfx1100"}, None), ("gpu", "reader"))
+            self.assertEqual(built, [(["gfx1100"], "gpu")])
+            for exe in (setup.VEXE, setup.HVEXE):
+                (eng / exe).write_text("")
+            (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "vision": "gpu", "vision_src": "v2"}))
+            setup.poly_hip_readers(eng, "gpu", {"arch": "gfx1100"}, None)
+            self.assertEqual(len(built), 1)                  # both readers there and tools/vision unchanged: no build
+            (eng / setup.HVEXE).unlink()
+            setup.poly_hip_readers(eng, "cpu", {"arch": "gfx1100"}, None)
+            self.assertEqual(len(built), 1)                  # the CPU reader alone needs no HIP reader
+            setup.poly_hip_readers(eng, "gpu", {"arch": "gfx1100"}, None)
+            self.assertEqual(len(built), 2)
+
+    def test_inkling_pictures_on_an_amd_card_are_opt_in_and_linux_only(self):
+        """The poly families' AMD rule: text answers unless --vision asks for pictures, and on Linux only (the readers come
+        from poly_hip_readers); the Windows HIP build has none yet."""
+        with mock.patch.object(setup, "WIN", False):
+            self.assertEqual([setup.poly_hip_pictures(v) for v in (None, "no", "none", "yes", "gpu", "cpu")],
+                             [False, False, False, True, True, True])
+        with mock.patch.object(setup, "WIN", True):
+            self.assertEqual([setup.poly_hip_pictures(v) for v in (None, "yes", "gpu", "cpu")], [False] * 4)
+
     def test_registry_alone(self):
         """No WMI answer: the registry's own list (which can hold a removed card)."""
         g = setup.amd_gpus_windows([], self.REGISTRY)

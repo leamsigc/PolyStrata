@@ -1,0 +1,3 @@
+prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf: 24.7 GB in 73 s (323 MB/s)
+prewarm Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf: 11.5 GB in 34 s (326 MB/s)
+standby normal 22.9 GB, standby reserve 26.7 GB, available 50,848 MB

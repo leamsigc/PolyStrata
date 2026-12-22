@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from strata_control import acquisition, longpath, paths
+from strata_control.childenv import windows_no_window_kwargs
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -575,7 +576,7 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
             continue
         try:
             done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                  **windows_no_window_kwargs())
         except (OSError, subprocess.SubprocessError):
             continue
         if done.returncode == 0 and (done.stdout or "").strip():
@@ -774,7 +775,7 @@ def _windows_adapters_cim_query() -> list[dict]:
         done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
                                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"],
                               capture_output=True, text=True, errors="replace", timeout=15, stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return []
     found = []
@@ -999,7 +1000,7 @@ def _smi_query_now(field_name: str) -> list[str]:
         return []
     try:
         done = subprocess.run([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], capture_output=True,
-                              timeout=8, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              timeout=8, text=True, errors="replace", **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return []
     return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []

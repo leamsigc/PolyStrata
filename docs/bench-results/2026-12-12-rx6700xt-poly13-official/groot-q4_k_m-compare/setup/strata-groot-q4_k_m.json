@@ -1,0 +1,36 @@
+{
+ "exe": "<poly12-checkout>/terminal/engine-poly/strata-poly",
+ "args": [
+  "--model",
+  "<poly12-data>/models/groot-Q4_K_M/GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf",
+  "--max-context",
+  "32768",
+  "--expert-profile",
+  "<poly12-data>/packs/groot-bartowski-q4_k_m/expert-profile.txt",
+  "--conversation-cache-mib",
+  "auto",
+  "--kv-whole"
+ ],
+ "cwd": "<poly12-checkout>/terminal",
+ "tokenizer": "<poly12-data>/packs/groot-bartowski-q4_k_m/tokenizer",
+ "model_name": "groot-19b-a3b-261023-q4_k_m",
+ "display_name": "Groot 19B-A3B 261023 Q4_K_M",
+ "log": "<poly12-checkout>/terminal/strata-groot-q4_k_m.log",
+ "lib_dirs": [
+  "<poly12-checkout>/terminal/engine-poly/rocm/lib"
+ ],
+ "port": 8099,
+ "backend": "hip",
+ "host": "127.0.0.1",
+ "args_written": [
+  "--model",
+  "<poly12-data>/models/groot-Q4_K_M/GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf",
+  "--max-context",
+  "32768",
+  "--expert-profile",
+  "<poly12-data>/packs/groot-bartowski-q4_k_m/expert-profile.txt",
+  "--conversation-cache-mib",
+  "auto",
+  "--kv-whole"
+ ]
+}

@@ -1,0 +1,47 @@
+{
+ "exe": "<poly12-checkout>/terminal/engine-poly/strata-poly",
+ "args": [
+  "--model",
+  "<poly12-data>/models/inkling-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "--max-context",
+  "32768",
+  "--expert-profile",
+  "<poly12-data>/packs/inkling-ud-q4_k_xl/expert-profile.txt",
+  "--conversation-cache-mib",
+  "auto",
+  "--attn-requant",
+  "q5_k",
+  "--loop-bf16",
+  "--tail-skip",
+  "4",
+  "--kv-whole"
+ ],
+ "cwd": "<poly12-checkout>/terminal",
+ "tokenizer": "<poly12-data>/packs/inkling-ud-q4_k_xl/tokenizer",
+ "model_name": "inkling-2-mini-ud-q4_k_xl",
+ "display_name": "Inkling 2 Mini UD-Q4_K_XL",
+ "log": "<poly12-checkout>/terminal/strata-inkling-ud-q4_k_xl.log",
+ "lib_dirs": [
+  "<poly12-checkout>/terminal/engine-poly/rocm/lib"
+ ],
+ "port": 8099,
+ "backend": "hip",
+ "host": "127.0.0.1",
+ "args_written": [
+  "--model",
+  "<poly12-data>/models/inkling-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "--max-context",
+  "32768",
+  "--expert-profile",
+  "<poly12-data>/packs/inkling-ud-q4_k_xl/expert-profile.txt",
+  "--conversation-cache-mib",
+  "auto",
+  "--attn-requant",
+  "q5_k",
+  "--loop-bf16",
+  "--tail-skip",
+  "4",
+  "--kv-whole"
+ ],
+ "reasoning_effort": 0.4
+}

@@ -188,6 +188,9 @@ reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.m
 A GPU built into the processor, such as Panther Lake's Arc B390, has no memory of its own: what the engine calls VRAM is the PC's
 RAM. On Linux the engine plans such a GPU as one pool of memory with the system (#6448). Discrete cards are not affected.
 
+Qwen3.6-35B-A3B also runs on the B390, on `strata-poly` built by hand (experimental): see
+[INTEL.md](INTEL.md#qwen36-35b-a3b-on-strata-poly-experimental).
+
 - **The cache is sized from the RAM.** The room is `MemAvailable`, plus the pages the GPU driver keeps pooled from an earlier
   load (`GPUReclaim` in `/proc/meminfo`; a kernel that reports 0 there, as 7.0 did in #2412, adds nothing), less a headroom left
   for the rest of the system (`STRATA_UMA_HEADROOM_GIB`, 6 GiB unless set). The start prints these figures in one line. Level

@@ -395,6 +395,61 @@ kernel void ink_control3_gate_t(constant Args& a [[buffer(0)]], uint2 grp [[thre
 template [[host_name("ink_control3_gate_f32")]] kernel decltype(ink_control3_gate_t<false>) ink_control3_gate_t<false>;
 template [[host_name("ink_control3_gate_bf16")]] kernel decltype(ink_control3_gate_t<true>) ink_control3_gate_t<true>;
 
+template <bool BF>
+inline float4 wval4_t(constant Args& a, int k, ulong i4) {
+    if (BF) {
+        const ushort4 u = P<ushort4>(a, k)[i4];
+        return as_type<float4>(uint4(u) << 16);
+    }
+    return P<float4>(a, k)[i4];
+}
+
+// Vectorized ink_control3_gate for rank % 4 == 0 && rank <= 128: 4 outputs per SIMD group (32 outputs per 256-thread TG),
+// 8 lanes per output loading ushort4/float4 (32 elements/iter -> 2 iterations for rank = 64 with 100% lane utilization).
+template <bool BF>
+kernel void ink_control3_gate_v4_t(constant Args& a [[buffer(0)]], uint2 grp [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const int n = a.n[0], rank = a.n[1], count = a.n[2], rank4 = rank >> 2;
+    const ulong roff = ulong(grp.y) * n, rch = ulong(grp.y) * rank;
+    threadgroup float4 sch4[3][32];
+    if (int(tid) < rank) {
+        for (int j = 0; j < count; ++j)
+            reinterpret_cast<threadgroup float*>(sch4[j])[tid] = P<float>(a, 6 + j)[rch + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint sub = lane >> 3, li = lane & 7u;
+    const int i = int(grp.x) * 32 + int(sg) * 4 + int(sub);
+    const bool active = i < n;
+    const ulong row4 = ulong(i) * ulong(rank4);
+    float g[3], f[3];
+    for (int j = 0; j < 3; ++j) {
+        if (j >= count) break;
+        float ga = 0.0f, fa = 0.0f;
+        if (active) {
+            for (int k4 = int(li); k4 < rank4; k4 += 8) {
+                const float4 ck = sch4[j][k4];
+                ga += dot(wval4_t<BF>(a, 9 + j, row4 + ulong(k4)), ck);
+                fa += dot(wval4_t<BF>(a, 12 + j, row4 + ulong(k4)), ck);
+            }
+        }
+        for (uint o = 4; o; o >>= 1) {
+            ga += simd_shuffle_xor(ga, o);
+            fa += simd_shuffle_xor(fa, o);
+        }
+        g[j] = ga;
+        f[j] = fa;
+    }
+    if (li || !active) return;
+    float c[3];
+    for (int j = 0; j < 3; ++j)
+        if (j < count) c[j] = P<float>(a, j)[roff + i];
+    for (int j = 0; j < 3; ++j)
+        if (j < count) P<float>(a, 15 + j)[roff + i] = gate_value(c[j], P<float>(a, 3 + j)[roff + i], g[j], f[j]);
+}
+template [[host_name("ink_control3_gate_f32_v4")]] kernel decltype(ink_control3_gate_v4_t<false>) ink_control3_gate_v4_t<false>;
+template [[host_name("ink_control3_gate_bf16_v4")]] kernel decltype(ink_control3_gate_v4_t<true>) ink_control3_gate_v4_t<true>;
+
 // ---- the short convolutions (ink_conv()) ----
 // Token t's convolved value of channel c: past[k] is the input k tokens back, from x or, before the call, the state.
 inline float conv_value(device const float* x, device const float* state, device const float* w,
@@ -541,8 +596,9 @@ kernel void ink_defer_add_rows(constant Args& a [[buffer(0)]], uint2 gid [[threa
         dst[idx] += d;
         return;
     }
-    const float y = d * (1.0f + prev_w[ulong(c) * taps + (taps - 1)]) * a.f[0];
-    dst[idx] += y;
+    // Match ink_defer_add's one-token dot product before adding the residual.
+    const float acc = fma(d, prev_w[ulong(c) * taps + (taps - 1)], 0.0f);
+    dst[idx] = fma(d + acc, a.f[0], dst[idx]);
     device float* st = P<float>(a, 3 + t);
     if (st) st[ulong(taps - 2) * channels + c] += d;
 }
@@ -557,7 +613,11 @@ kernel void ink_moe_conv_add(constant Args& a [[buffer(0)]], uint i [[thread_pos
     device const int* ids = P<int>(a, 3);
     float s = 0;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[k] * scale[ids[k]] : w[k];
+        const float w0 = w[k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(k) * channels + i];
     }
     device float* fo = P<float>(a, 4);
@@ -587,7 +647,11 @@ kernel void ink_moe_conv_add_rows(constant Args& a [[buffer(0)]], uint i [[threa
         float s = 0;
         const int base = t * used;
         for (int k = 0; k < used; ++k) {
-            const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+            const float w0 = w[base + k];
+            if (w0 == 0.0f) continue;
+            const int mid = ids ? ids[base + k] : 0;
+            if (ids && mid < 0) continue;
+            const float wk = scale ? w0 * scale[mid] : w0;
             s += wk * x[ulong(base + k) * channels + i];
         }
         const ulong idx = ulong(t) * channels + i;
@@ -611,7 +675,11 @@ kernel void ink_moe_sum_rows(constant Args& a [[buffer(0)]], uint idx [[thread_p
     float s = 0.0f;
     const int base = t * used;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+        const float w0 = w[base + k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[base + k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(base + k) * channels + i];
     }
     P<float>(a, 4)[idx] = 0.0f + s;
@@ -826,7 +894,11 @@ kernel void ink_moe_conv_mix_t(constant Args& a [[buffer(0)]], uint tid [[thread
         if (i >= n) break;
         float ms = 0;
         for (int k = 0; k < used; ++k) {
-            const float wk = mscale ? mw[k] * mscale[mids[k]] : mw[k];
+            const float w0 = mw[k];
+            if (w0 == 0.0f) continue;
+            const int mid = mids ? mids[k] : 0;
+            if (mids && mid < 0) continue;
+            const float wk = mscale ? w0 * mscale[mid] : w0;
             ms += wk * mx[ulong(k) * n + i];
         }
         const float f0 = 0.0f + ms;
@@ -1053,7 +1125,8 @@ kernel void ink_qkv(constant Args& a [[buffer(0)]], uint grp [[threadgroup_posit
         if (is_v) rms_head(head, dim, a.f[4], part, tid, nt);
         else clip_head(head, nullptr, a.f[0], dim, 0.0f, 1.0f, p, part, tid, nt);
         threadgroup_barrier(mem_flags::mem_device);
-        store_kv_head<FMT>(head, P<uchar>(a, is_v ? 15 : 14), ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
+        device uchar* cache = P<uchar>(a, is_v ? 15 : 14);
+        if (cache) store_kv_head<FMT>(head, cache, ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
         return;
     }
     b -= 2 * n_kv;
@@ -1106,9 +1179,11 @@ kernel void ink_qkv_win(constant Args& a [[buffer(0)]], uint grp [[threadgroup_p
                 v = y * f;
                 out[ulong(t) * channels + c] = v;
             }
-            long cell = (at ? at[0] : a.pos) + t;
-            if (ring > 0) cell %= ring;
-            store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            if (cache) {
+                long cell = (at ? at[0] : a.pos) + t;
+                if (ring > 0) cell %= ring;
+                store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            }
         }
         if (int(tid) < dim) conv_states(x, state, snap, a.stride, uint(a.n[7]), channels, taps, rows, c);
         return;
@@ -1163,29 +1238,35 @@ struct SituArgs {
 kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
         const int e = a.p[4] ? static_cast<device int*>(a.p[4])[r] : a.e[r];
-        if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
-        if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        if (e >= 0) {
+            if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
+            if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        }
     }
     const float gv = row[i] * sg;
     float u = row[a.n + i] * su;
     if (a.lb > 0.0f) u = a.lb * precise::tanh(u / a.lb);
     const float h = a.beta * precise::tanh(gv / a.beta) * sigm(gv) * u;
-    static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
+    if (a.p[1]) static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
     if (a.p[5]) q8_put(static_cast<device uchar*>(a.p[5]), r * a.n + i, h);
 }
 kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
         const int e = a.p[4] ? static_cast<device int*>(a.p[4])[r] : a.e[r];
-        if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
-        if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        if (e >= 0) {
+            if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
+            if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        }
     }
     const float gv = row[i] * sg;
     float u = row[a.n + i] * su;
@@ -1247,7 +1328,7 @@ inline void ink_kv_load(device const uchar* cache, long cell, int nkv, int dim, 
     }
 }
 
-template <int PER, int G, int FMT>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
+template <int PER, int G, int FMT, bool HOT = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
 kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[threadgroup(0)]],
                      uint3 grp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
@@ -1257,7 +1338,8 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const int g = int(grp.x) / n_gqa, gt = int(grp.x) % n_gqa, hp0 = gt * G, nh_tile = min(G, per - hp0);
     const int t = grp.y, z = grp.z;
     const long p = ink_pos(a, t);
-    long lo = window > 0 ? max(0L, p - window + 1) : 0, hi = p;
+    long lo = HOT ? 0L : (window > 0 ? max(0L, p - window + 1) : 0);
+    long hi = HOT ? (a.p[11] ? *P<long>(a, 11) : a.pos) : p;
     if (splits > 1) {
         const long span = (hi - lo + splits) / splits, first = lo + long(z) * span;
         hi = min(hi, first + span - 1);
@@ -1284,18 +1366,31 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     device const uchar* keys = P<uchar>(a, 3);
     device const uchar* vals = P<uchar>(a, 4);
     device const float* rel = P<float>(a, 5);
-    const long step = long(groups) * 4;
-    for (long j0 = lo + long(sg) * 4; j0 <= hi; j0 += step) {   // the same steps for the SIMD group's lanes
+    // A recorded decode sizes its launch for the room, not the current
+    // position. Keep the direct launch's order of keys within each SIMD
+    // group. Extra groups still participate in the barrier with an empty sum.
+    const uint active = !HOT && a.p[8] && a.n[0] == 1 && splits == 1
+        ? min(groups, max(uint(min(G, per)), uint((hi - lo + 16) / 16))) : groups;
+    const long step = long(active) * 4;
+    for (long j0 = lo + long(sg) * 4; sg < active && j0 <= hi; j0 += step) {
         const long j = j0 + slot;
         const bool valid = j <= hi;
         float k[PER], v[PER], rb[4];
         const long cell = ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
         ink_kv_load<PER, FMT>(keys, cell, nkv, dim, g, l8, k);
         ink_kv_load<PER, FMT>(vals, cell, nkv, dim, g, l8, v);
-        const long dist = p - j;
+        long dist;
+        if (HOT && a.p[12]) {
+            const int hot_W = a.n[11] >> 4;
+            const int slot_idx = int(j >> 4);
+            const int blk = (valid && slot_idx < hot_W) ? P<int>(a, 12)[g * hot_W + slot_idx] : -1;
+            dist = blk >= 0 ? (p - (long(blk) * 16 + (j & 15))) : long(extent);
+        } else {
+            dist = p - j;
+        }
         for (int c = 0; c < 4; ++c) {
             const int i = l8 * 4 + c;
-            rb[c] = valid && i < nrel && dist < extent ? rel[ulong(dist) * nrel + i] : 0.0f;
+            rb[c] = valid && i < nrel && (!HOT || dist >= 0) && dist < extent ? rel[ulong(dist) * nrel + i] : 0.0f;
         }
         for (int hp = 0; hp < nh_tile; ++hp) {
             float d = 0;
@@ -1383,10 +1478,14 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     }
 }
 #define INK_ATTN_GF(G, FMT) \
-    template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT>) ink_attn<16, G, FMT>; \
-    template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT>) ink_attn<8, G, FMT>;
+    template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT, false>) ink_attn<16, G, FMT, false>; \
+    template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT, false>) ink_attn<8, G, FMT, false>;
 #define INK_ATTN_G(G) INK_ATTN_GF(G, 0) INK_ATTN_GF(G, 1) INK_ATTN_GF(G, 2) INK_ATTN_GF(G, 3)
 INK_ATTN_G(1) INK_ATTN_G(2) INK_ATTN_G(3) INK_ATTN_G(4)
+#define INK_ATTN_HOT(G) \
+    template [[host_name("ink_attn_128_g_" #G "_0_hot")]] kernel decltype(ink_attn<16, G, 0, true>) ink_attn<16, G, 0, true>; \
+    template [[host_name("ink_attn_64_g_" #G "_0_hot")]] kernel decltype(ink_attn<8, G, 0, true>) ink_attn<8, G, 0, true>;
+INK_ATTN_HOT(1) INK_ATTN_HOT(2) INK_ATTN_HOT(3) INK_ATTN_HOT(4)
 
 // Single- and multi-token (up to 8 rows) fused attention + split join for dim=128 with GQA head grouping:
 // one threadgroup per (kv_head * gqa_tile, row) (grid n_kv * n_gqa x rows).

@@ -3,6 +3,7 @@
 
 #include "engine.hpp"
 #include "gguf_types.hpp"
+#include "vram_physical.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -68,6 +69,7 @@ size_t ExpertCard::claim(int reserve_mib, size_t most) {
     OnDevice on(device_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "--expert-gpu");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     const size_t reserve = (size_t) std::max(reserve_mib, 0) << 20;
     if (free_b <= reserve + kTail || most == 0) return 0;
     arena_bytes_ = std::min(free_b - reserve - kTail, most);

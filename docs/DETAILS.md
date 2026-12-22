@@ -260,6 +260,53 @@ Every object has `"schema_version": 1` and an `"event"`:
 
 New fields may be added to an event; a reader should ignore fields it does not know.
 
+### All of the card's VRAM on a card without a display (`--vram-physical`)
+
+On Windows the system gives each program a budget of graphics memory, and the free figure CUDA reports is what is left
+of that budget, not what the card has. On a laptop whose screen runs on the processor's graphics, the NVIDIA card
+drives no display, yet the budget still leaves part of it unused: on an RTX 4060 Laptop 8 GB the budget was 7,188 of
+8,188 MiB, and the engine filled the card to about 7.1 GB where llama.cpp reached about 7.7 GB
+([#579](https://github.com/simplexai-labs/PolyStrata/issues/579)). A 6 GB RTX 4050 Laptop showed that the memory past
+the budget is real VRAM: written at full speed (160 to 190 GB/s) for two minutes, and none of it moved to system RAM.
+
+`--vram-physical` (strata-poly, Windows, NVIDIA; `STRATA_VRAM_PHYSICAL=1`) reads the card's own free VRAM from the
+NVIDIA driver (NVML, the figure `nvidia-smi` shows) and sizes the expert cache from it, with `--kv-whole` or with
+`--vram-pool`. The runtime check that gives experts back when VRAM runs short reads the same figure, so the cache is
+not shrunk back to the budget later. `--vram-reserve-mib` (256 MiB at least) stays free on the card, as without the
+switch. `--vram-pool-physical` and `STRATA_VRAM_POOL_PHYSICAL=1`, the earlier names, do the same.
+
+Measured on that RTX 4060 Laptop 8 GB (display on the processor's graphics) with Qwen4-35B-A3B UD-IQ4_XS, 128K context,
+q8_0 attention cache, `--vram-reserve-mib 256`, a 3,618-token prompt and 150 tokens written:
+
+| | Without | With `--vram-physical` |
+|---|---|---|
+| `--kv-whole`: experts in VRAM | 1,278 (2.0 GiB) | 1,612 (2.6 GiB) |
+| `--kv-whole`: most VRAM used (`nvidia-smi`) | 7,127 MiB | 7,773 MiB |
+| `--vram-pool`: experts in VRAM | 2,262 (3.6 GiB) | 2,733 (4.3 GiB) |
+| `--vram-pool`: most VRAM used (`nvidia-smi`) | 6,989 MiB | 7,755 to 7,763 MiB |
+| `--vram-pool`: prompt read, three runs | 613, 641, 674 tokens/s | 658, 672, 670 tokens/s |
+| `--vram-pool`: writing, three runs | 47.8, 48.3, 46.1 tokens/s | 48.1, 50.3, 49.8 tokens/s |
+
+Writing speed moves from run to run with how many guessed tokens come out right, so read it as no slower, not as a
+fixed gain.
+
+With `--vram-pool`, Windows would not map the last 186 MiB of the VRAM the engine had set aside at the start, once
+the engine was past its budget. The card had that memory: the same amount set aside again at that moment was
+written at full speed (241 GB/s). So the engine sets those pieces aside again, once, and says so in the log:
+
+```
+strata-poly: --vram-physical: Windows would not map 186 MiB of the pool's handles for the expert cache; 186 MiB made again
+```
+
+Use it only on a card that drives no display. A card with a screen on it needs the budget: past it, Windows moves
+memory to system RAM and the answers slow down. If NVML does not answer, the engine says so and keeps CUDA's figure.
+On an AMD card under Windows the switch ignores the budget as before, but the free figure stays the driver's own.
+The start log says which figures it read:
+
+```
+strata-poly: --vram-physical: the card's free VRAM is read from NVML: ... of 8188 MiB free now (CUDA's figure, capped by the Windows budget: ... MiB)
+```
+
 ## Memory modes
 
 ### KV cache
@@ -564,8 +611,9 @@ key, MCP and program keys are not editable there.
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
-| `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
+| `reasoning_loop_recovery` | `false` (off) | `"stop"` ends a reply that repeats whole passages. `"recover"` (or `true`) retries once with a lower thinking level. Both check every 512 output tokens. `"wrap"` also looks for repeated short lines like “Wait.” every 128 output tokens. It closes thinking once and lets the same request answer or call a tool without changing sampling (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
+| `degenerate_loop_guard` | on | Ends a reply as `"length"` when, while it answers or writes a tool call (never while it thinks), the model repeats broken tool-call or structural tags in a loop: 8 or more such tags in a row, an exact repeating run of tokens that carries such tags or follows broken `<tool_call>` markup, or 4 or more closing thinking tags and nested `<tool_call>` tags inside one unclosed call. The log says `degenerate loop guard`. `false`, or `STRATA_DEGENERATE_LOOP_GUARD=0`, turns it off. |
 | `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
@@ -585,6 +633,11 @@ key, MCP and program keys are not editable there.
 | `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
+
+To try loop wrap-up, set `"reasoning_loop_recovery": "wrap"` outside `"args"` in the model's config. The short-line check
+skips fenced and indented code, JSON, and list lines. The passage check can still mistake useful repetition for a loop.
+Wrap-up needs room for the closing text and an answer within the request's output cap. After a wrap, `/status` and the
+API request monitor (when enabled) show the recovery count and both scores for that request.
 
 ### Streaming and tool calls
 
@@ -623,6 +676,18 @@ key, MCP and program keys are not editable there.
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- With `strata-poly --tokens`, use `--json-object` to generate a JSON object or `--json-schema @schema.json`
+  to constrain each token to a schema. You can also pass the schema as a string. For a model that starts in
+  thinking mode, `--grammar-trigger ID` starts the constraint after the end-of-thinking token. A token limit
+  can still cut the JSON short. The engine needs a GGUF vocabulary and a valid stop token.
+  Use `--no-grammar` or `STRATA_POLY_GRAMMAR=0` to disable XGrammar.
+- In the `strata-poly --serve` line protocol, `grammar=1` means the engine accepts `GCOMP`. Send
+  `GCOMP <id> <json_object|json_schema> <0|1> <byte_len>` followed by a newline and exactly that many payload
+  bytes (up to 512 KiB). Use length zero for `json_object`. The flag selects strict schema handling.
+  After `GCOMP_OK`, pass `grammar=<id>` to `GEN` or `BGEN`. Each request gets its own state.
+  In the Python server, `STRATA_CONSTRAINED_DECODING` (default `1`) enables engine-side XGrammar decoding when the
+  engine advertises `grammar=1` (`=0` falls back to prompt-and-validate), and `STRATA_TOOL_CALL_GRAMMAR` (default `1`)
+  enables token-triggered structural-tag grammar for Qwen XML tool calls when `grammar_tool=1` (`=0` disables it).
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
@@ -1121,6 +1186,15 @@ Tests: `serve/test_web_*.py` and `serve/test_web_i18n.js` (Node), and a browser 
 
 ### API request monitor
 
+The Monitor's list of recent requests shows the average writing speed of those requests (`Avg N.N tok/s`): all their
+written tokens over all their writing time. Its tooltip adds the prompt-reading speed.
+
+`GET /v1/trace` returns the engine's last trace events (`polystrata.trace/v1`) for profilers and
+`tools/bench_m4_quick.py`: `pin_restore`, `prefill_chunk`, `decode_window` (with `"batch": true` for the steps of a
+`--batch` engine) and `request_done`. `?since_ms=` and `?until_ms=` narrow it. The engine writes the events only with
+`--trace-events` or `STRATA_TRACE_EVENTS=1`; without them the endpoint builds `request_done` events from the request
+history (`"source": "history_fallback"`). It takes the same key as `/v1/telemetry`.
+
 Off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or
 `terminal/serve/server.py --api-monitor`; otherwise the two endpoints answer 404. Open `/api-monitor`, or the web page's
 Requests tab, which opens it in a tab of its own, to look at the API traffic without opening a chat. It shows the model
@@ -1400,6 +1474,9 @@ them on your own card.
 | `STRATA_VNNI_TIER=1` | Native packs on CPUs with AVX-512 F/DQ/BW/VL and VNNI, without VBMI (e.g. Cascade Lake) | Enables the 512-bit VNNI Q2_0, supported i-quant and Q5_0 rows, and activation quantizer. Set it in the engine's environment before starting. `STRATA_FORCE_AVX2=1` and `STRATA_FORCE_ISA=avx2\|avx\|sse` still cap dispatch. NVFP4 and trellis rows, and the canonical Q2_0 pack, still require VBMI. | Off by default: these rows round differently from the AVX-2 rows. No speed gain is assumed. |
 | `STRATA_PREFILL_EQUAL=1` | CUDA | A prompt segment is read in chunks of equal size, not full chunks and a short last one. Changes rounding. | |
 | `STRATA_OWNED_PRICE=exact` | CUDA | The cache sizing prices the prompt path's own buffers by their real allocation. | |
+| `--stage-ring 1` (`STRATA_POLY_STAGE_RING=1`) | `strata-poly` | A prompt batch's staged experts go through the staging buffer's two halves in turn, each half copied while the other is multiplied. No more VRAM; needs `--stage-ahead`. | |
+| `STRATA_POLY_SME_PREFILL=auto` (or `1`, `0`) | `strata-poly`, Macs whose CPU has SME (M4 and newer) | `auto` lets the CPU's SME units take a share (0.15) of the experts of short prompt reads (24 to 1,024 tokens) with `--prefill-cache-bias` when read-ahead is off; on an older Mac it stays off. `1` takes a share (0.25, `STRATA_POLY_SME_SHARE`) of every read of 64 rows or more. | Not measured here. |
+| `--swap-adaptive` (`STRATA_METAL_SWAP_ADAPTIVE=1`) | `strata-poly`, Metal | Throttles bursts of expert-cache swaps by how much host RAM is available, to avoid swap stalls on unified memory. `run-qwen4.sh` passes it on Macs of 24 GB or less in the Linger modes. | |
 | `--lookup-max-t N` (up to 16), `--lookup-sizes A,B` | CUDA, one conversation on one GPU (a layer split, batch and pipelined windows stay at 8) | Prompt-lookup windows up to N tokens while the MTP keeps `--spec`. A window past 8 tokens runs as two groups of 8; each size is a CUDA graph of its own (about 20-35 MiB), a size that finds no VRAM is dropped. Same answers on file rewrites. On by default at 12 in the serve engine of the 8-row CUDA build on one GPU (no batch, DFlash2 or layer split); `--lookup-max-t 0` or `STRATA_LOOKUP_MAX_T=0` turns it off. | File rewrites and the edit turns of an agent loop decode +11 to +14% (RTX A6000 IQ3_S, greedy and sampled), +13 to +18% on a Tesla P100 IQ3_XXS; ordinary prose and code are within 1% at 12. 16 gains 1-3 points more on rewrites and costs 3-4% on some prose. A wide-window build (`-DSTRATA_WINDOW_MAX_T=12` or 16) gains less (+7 to +9%) and is not needed. |
 | `STRATA_PF_GROUP_SCRATCH=1`, `STRATA_PF_HC_REGION=1` | CUDA, prompt path on MMQ (not the fused int8 experts) | The prompt path's gate/up output, SwiGLU and q8_1 copy hold one expert group's rows, and the hyper-connection read's scratch shares the attention/MoE region. Same bits at an equal chunk. A line at start says when they took effect or why GROUP_SCRATCH is ignored. | Frees 0.3-0.5 GiB of borrowed cache slots so `--prefill auto` can pick a bigger chunk; the speed gain showed only with `STRATA_PREFILL_CPU_SHARE=0` (+7 to +11% on an emulated 8 GB card), because the bigger chunk leaves the CPU-share range. |
 | `STRATA_PW_WITH_BATCH=1` | CUDA/HIP layer split with `--pipeline-windows 2` and `--batch` slots | A request that is alone keeps the pipelined windows beside the batch slots; batch windows run without them. | 2x RTX A6000 IQ3_S: lone request +14% on code, +9% on a file rewrite, +3% on a long decode; two requests at once not slower. The second verifier takes about 270 MiB of the first card. |

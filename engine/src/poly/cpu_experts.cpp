@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -10,9 +11,11 @@
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/fp16.hpp"
+#include "strata/quant/isa.hpp"
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -22,6 +25,20 @@
 #include <utility>
 
 namespace strata::poly {
+#ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
+namespace detail {
+void cpu_iq2xs_avx2_dot_rows(int n, int rows, float* s, const void* w, const void* const* a);
+}  // namespace detail
+#endif
+
+quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
+    if (type == quant::Type::IQ2_XS && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
+        return detail::cpu_iq2xs_avx2_dot_rows;
+#endif
+    return quant::dot_rows_kernel(type, arith);
+}
+
 namespace {
 
 // Rows of gate and up, and of down, a task.  With fewer tasks than several a thread, the last round left threads
@@ -30,7 +47,28 @@ constexpr int kRowsPerTask = 32;
 constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
-constexpr int kSpinsBeforeSleep = 20000;   // about a millisecond of pause instructions
+constexpr int kSpinsBeforeSleep = 20000;   // legacy fallback (~0.3-1 ms of pause instructions)
+constexpr int kSpinCheckBatch = 256;       // check steady_clock every 256 pauses (~5-10 us, negligible overhead)
+
+// Time-based hybrid spin-wait budget in microseconds (STRATA_POLY_CPU_SPIN_US).
+// Bridges GPU layer/draft gaps (0.5-2.0 ms) so Windows 11 workers avoid OS WaitOnAddress wake jitter across 40 layers/step.
+// Set STRATA_POLY_CPU_SPIN_US=0 to revert to legacy fixed kSpinsBeforeSleep.
+int64_t cpu_spin_us() noexcept {
+    static const int64_t us = []() -> int64_t {
+        const char* v = std::getenv("STRATA_POLY_CPU_SPIN_US");
+        if (v && *v) {
+            const long long n = std::atoll(v);
+            if (n <= 0) return 0;
+            return n > 20000 ? 20000 : static_cast<int64_t>(n);
+        }
+#if defined(_WIN32)
+        return 2500;
+#else
+        return 0;
+#endif
+    }();
+    return us;
+}
 
 namespace Q = strata::quant;
 
@@ -72,6 +110,7 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
+    int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
@@ -81,6 +120,7 @@ struct Rows {
 
 Rows rows_of(int type) {
     Rows r;
+    r.weight_type = type;
     const Q::TypeInfo* t = Q::type_info(type);
     if (t == nullptr) return r;
     if (t->type == Q::Type::F32 || t->type == Q::Type::F16 || t->type == Q::Type::BF16) {
@@ -95,7 +135,7 @@ Rows rows_of(int type) {
     const Q::ActKernel* act = Q::act_kernel(t->act, arith);
     if (dot == nullptr || act == nullptr) return r;
     r.dot = dot->fn;
-    r.dots = Q::dot_rows_kernel(t->type, arith);
+    r.dots = cpu_dot_rows(t->type, arith);
     // the layer's four-row kernel of dot's own level only: one of another level (AVX-512 beside the AVX2 Q4_K the
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
@@ -110,13 +150,39 @@ Rows rows_of(int type) {
 
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
-constexpr int kUses = 8;   // an expert's uses taken together by the gate and up products
+constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
+
+std::atomic<int> g_cpu_iq8_override{-1};
 
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
+int cpu_iq8_min_m(int type, bool has_dots) noexcept {
+    static const int env_min_m = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_MIN_M");
+        if (v && *v) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= kUses) return n;
+        }
+        return 0;
+    }();
+    if (env_min_m > 0) return env_min_m;
+    // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
+    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
+    // (Q3_K, IQ2_XXS, IQ3_XXS, IQ2_S) use t.dots for m=2..4 and switch to single-pass 8-row at m >= 5.
+    if (!has_dots || type == 12 || type == 13 || type == 14 || type == 17 || type == 21 || type == 23) return 2;
+    return 5;
+}
+
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+    if (m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
+        cpu_iq8_supported(t.weight_type)) {
+        for (int q = 0; q < nr; ++q) {
+            cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
+        }
+        return;
+    }
     if (nr == 4 && t.x4 && !(m > 1 && t.dots)) {
         for (int k = 0; k < m; ++k) {
             float o[4];
@@ -133,6 +199,58 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 }
 
 }  // namespace
+
+bool cpu_iq8_enabled() noexcept {
+    const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+}
+
+void cpu_iq8_override(int mode) noexcept {
+    g_cpu_iq8_override.store(mode, std::memory_order_relaxed);
+}
+
+bool cpu_iq8_supported(int type) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    if (!Q::isa_ok(Q::Isa::Avx2)) return false;
+    switch (type) {
+        case 11:  // Q3_K
+        case 12:  // Q4_K
+        case 13:  // Q5_K
+        case 14:  // Q6_K
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 18:  // IQ3_XXS
+        case 21:  // IQ3_S
+        case 22:  // IQ2_S
+        case 23:  // IQ4_XS
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_iq8_dot_rows_avxvnni(type, n, m, out, w_row, act_rows);
+        return;
+    }
+#endif
+    detail::cpu_iq8_dot_rows_avx2(type, n, m, out, w_row, act_rows);
+#else
+    (void) type; (void) n; (void) m; (void) out; (void) w_row; (void) act_rows;
+#endif
+}
 
 CpuDotX4 cpu_dot_x4(int type) {
     const Rows r = rows_of(type);
@@ -294,7 +412,9 @@ void Workers::loop(int i) {
     // Keep Workers at normal priority: Workers::run() busy-spins at normal priority waiting on b.left,
     // so demoting workers to THREAD_PRIORITY_BELOW_NORMAL causes priority inversion on Windows.
     std::atomic<int>& busy = busy_[(size_t) i].on;
+    const int64_t spin_us = cpu_spin_us();
     int idle = 0;
+    std::chrono::steady_clock::time_point idle_t0{};
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
     while (!quit_.load(std::memory_order_relaxed)) {
         const uint32_t now = posted_.load(std::memory_order_acquire);
@@ -313,7 +433,20 @@ void Workers::loop(int i) {
             }
             seen = now;
         }
-        if (++idle < kSpinsBeforeSleep) {
+        if (spin_us > 0) {
+            if (idle == 0) idle_t0 = std::chrono::steady_clock::now();
+            ++idle;
+            if ((idle & (kSpinCheckBatch - 1)) != 0) {
+                strata_cpu_pause();
+                continue;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - idle_t0).count();
+            if (elapsed < spin_us) {
+                strata_cpu_pause();
+                continue;
+            }
+        } else if (++idle < kSpinsBeforeSleep) {
             strata_cpu_pause();
             continue;
         }
@@ -361,8 +494,10 @@ Aside::~Aside() {
 // few hundred microseconds after the last while a model answers.
 void Aside::loop() {
     // Keep Aside at normal priority: Aside::finish() busy-spins at normal priority waiting on done_.
+    const int64_t spin_us = cpu_spin_us();
     uint32_t seen = 0;
     int idle = 0;
+    std::chrono::steady_clock::time_point idle_t0{};
     while (true) {
         const uint32_t now = posted_.load(std::memory_order_acquire);
         if (quit_.load(std::memory_order_relaxed)) return;
@@ -377,7 +512,20 @@ void Aside::loop() {
             idle = 0;
             continue;
         }
-        if (++idle < kSpinsBeforeSleep) {
+        if (spin_us > 0) {
+            if (idle == 0) idle_t0 = std::chrono::steady_clock::now();
+            ++idle;
+            if ((idle & (kSpinCheckBatch - 1)) != 0) {
+                strata_cpu_pause();
+                continue;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - idle_t0).count();
+            if (elapsed < spin_us) {
+                strata_cpu_pause();
+                continue;
+            }
+        } else if (++idle < kSpinsBeforeSleep) {
             strata_cpu_pause();
             continue;
         }
@@ -615,42 +763,59 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 }
             }
         } else {
-            // Four weight rows at a time (Rows::x4, a format's four-row kernel), the last few one by one.
-            for (int r = r0; r < r1;) {
-                const int nr = r + 4 <= r1 ? 4 : 1;
-                const uint8_t* gate = e.gate + (size_t) r * gu_row;
-                const uint8_t* up = e.up + (size_t) r * u_row;
-                for (int i = i0; i < i1;) {
-                    const int m = std::min(kUses, i1 - i);
-                    float gs[4][kUses], us[4][kUses];
-                    const void *as[kUses], *aus[kUses];
-                    for (int k = 0; k < m; ++k) {
-                        as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
-                        aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
-                    }
-                    products(tg, n_embd, nr, m, gs, gate, gu_row, as);
-                    products(tu, n_embd, nr, m, us, up, u_row, aus);
-                    for (int k = 0; k < m; ++k, ++i) {
-                        const int j = byp[i];
-                        for (int q = 0; q < nr; ++q) {
-                            float g = gs[q][k] * e.gate_scale, uv = us[q][k] * e.up_scale;
-                            float& hv = hp[(size_t) j * n_ff + r + q];
-                            if (situ_beta > 0.f) {
-                                if (situ_lb > 0.f) uv = situ_lb * std::tanh(uv / situ_lb);
-                                hv = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
-                                continue;
+            // Stream each task's contiguous gate rows first and then its contiguous up rows (instead of ping-ponging
+            // between gate and up ~1 MB apart every 4 rows), keeping each matrix on a sequential prefetcher stream and
+            // hoisting the activation mode branch outside the inner row loop.
+            const int span = r1 - r0;
+            for (int i = i0; i < i1;) {
+                const int m = std::min(kUses, i1 - i);
+                float gs_tile[kRowsPerTask][kUses], us_tile[kRowsPerTask][kUses];
+                const void *as[kUses], *aus[kUses];
+                for (int k = 0; k < m; ++k) {
+                    as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
+                    aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
+                }
+                for (int q = 0; q < span;) {
+                    const int nr = q + 4 <= span ? 4 : 1;
+                    products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
+                    q += nr;
+                }
+                for (int q = 0; q < span;) {
+                    const int nr = q + 4 <= span ? 4 : 1;
+                    products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (r0 + q) * u_row, u_row, aus);
+                    q += nr;
+                }
+                for (int k = 0; k < m; ++k, ++i) {
+                    const int j = byp[i];
+                    float* dst = hp + (size_t) j * n_ff + r0;
+                    if (situ_beta > 0.f) {
+                        if (situ_lb > 0.f) {
+                            for (int q = 0; q < span; ++q) {
+                                const float g = gs_tile[q][k] * e.gate_scale;
+                                const float uv = situ_lb * std::tanh((us_tile[q][k] * e.up_scale) / situ_lb);
+                                dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
                             }
-                            if (gelu) {
-                                hv = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
-                                continue;
+                        } else {
+                            for (int q = 0; q < span; ++q) {
+                                const float g = gs_tile[q][k] * e.gate_scale;
+                                const float uv = us_tile[q][k] * e.up_scale;
+                                dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
                             }
-                            g = std::min(g, limit);
-                            uv = std::clamp(uv, -limit, limit);
-                            hv = g / (1.f + std::exp(-g)) * uv;
+                        }
+                    } else if (gelu) {
+                        for (int q = 0; q < span; ++q) {
+                            const float g = gs_tile[q][k] * e.gate_scale;
+                            const float uv = us_tile[q][k] * e.up_scale;
+                            dst[q] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
+                        }
+                    } else {
+                        for (int q = 0; q < span; ++q) {
+                            const float g = std::min(gs_tile[q][k] * e.gate_scale, limit);
+                            const float uv = std::clamp(us_tile[q][k] * e.up_scale, -limit, limit);
+                            dst[q] = g / (1.f + std::exp(-g)) * uv;
                         }
                     }
                 }
-                r += nr;
             }
         }
         // the last of the run's tasks sees every other one's rows (release by each, acquire by the last)
@@ -669,7 +834,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
-        return v && std::strcmp(v, "1") == 0;
+        return !(v && v[0] == '0');
     }();
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
@@ -706,20 +871,37 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         }
                     }
                 } else {
+                    const int run_len = i1 - i0;
                     for (int r = r0; r < r1;) {
                         const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                         const uint8_t* down = e.down + (size_t) r * d_row;
-                        for (int i = i0; i < i1; ++i) {
-                            const int j = byp[i];
-                            const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                            if (nr == 4) {
-                                float o[4];
-                                td.x4(n_ff, o, down, d_row, hj);
-                                for (int q = 0; q < 4; ++q) tile_one[(size_t) (r - r0 + q) * n + j] = o[q];
-                            } else {
-                                float o1 = 0.f;
-                                td.dot(n_ff, &o1, down, hj);
-                                tile_one[(size_t) (r - r0) * n + j] = o1;
+                        if (multirow_down && rows > 1 && td.dots && run_len > 1) {
+                            for (int q = 0; q < nr; ++q) {
+                                const uint8_t* drow = down + (size_t) q * d_row;
+                                float* dst = tile_one.data() + (size_t) (r - r0 + q) * n;
+                                for (int i = i0; i < i1;) {
+                                    const int m = std::min(kUses, i1 - i);
+                                    const void* a[kUses];
+                                    float o[kUses];
+                                    for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                                    td.dots(n_ff, m, o, drow, a);
+                                    for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = o[k];
+                                    i += m;
+                                }
+                            }
+                        } else {
+                            for (int i = i0; i < i1; ++i) {
+                                const int j = byp[i];
+                                const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                                if (nr == 4) {
+                                    float o[4];
+                                    td.x4(n_ff, o, down, d_row, hj);
+                                    for (int q = 0; q < 4; ++q) tile_one[(size_t) (r - r0 + q) * n + j] = o[q];
+                                } else {
+                                    float o1 = 0.f;
+                                    td.dot(n_ff, &o1, down, hj);
+                                    tile_one[(size_t) (r - r0) * n + j] = o1;
+                                }
                             }
                         }
                         r += nr;
@@ -738,47 +920,71 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             return;
         }
 
-        static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
-        one.resize((size_t) 4 * n);
-        for (int r = r0; r < r1;) {
-            const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
-            for (int u = 0; u < n_run; ++u) {
-                const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
-                    for (int i = runp[u]; i < runp[u + 1];) {
-                        const int m = std::min(kUses, runp[u + 1] - i);
+        static thread_local std::vector<float> one;   // an output value of every use across this task's rows [r0, r1)
+        one.resize((size_t) span * (size_t) n);
+        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
+        // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
+        // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
+        for (int u = 0; u < n_run; ++u) {
+            const uint8_t* down_base = experts[byp[runp[u]]].down;
+            const int i0 = runp[u], i1 = runp[u + 1];
+            for (int r = r0; r < r1;) {
+                const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
+                const int q0 = r - r0;
+                const uint8_t* down = down_base + (size_t) r * d_row;
+                if (iq8_down && i1 - i0 >= cpu_iq8_min_m(d_type, td.dots != nullptr)) {
+                    for (int i = i0; i < i1;) {
+                        const int m = std::min(kUses, i1 - i);
                         const void* a[kUses];
-                        float o[kUses];
                         for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) one[(size_t) byp[i + k]] = o[k];
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            cpu_iq8_dot_rows(d_type, n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
+                        }
                         i += m;
                     }
+                    r += nr;
                     continue;
                 }
-                for (int i = runp[u]; i < runp[u + 1]; ++i) {
+                if (multirow_down && rows > 1 && td.dots && i1 - i0 > 1) {
+                    for (int i = i0; i < i1;) {
+                        const int m = std::min(kUses, i1 - i);
+                        const void* a[kUses];
+                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            td.dots(n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
+                        }
+                        i += m;
+                    }
+                    r += nr;
+                    continue;
+                }
+                for (int i = i0; i < i1; ++i) {
                     const int j = byp[i];
                     const uint8_t* hj = hqp + (size_t) j * h_bytes;
                     if (nr == 4) {
                         float o[4];
                         td.x4(n_ff, o, down, d_row, hj);
-                        for (int q = 0; q < 4; ++q) one[(size_t) q * n + j] = o[q];
+                        for (int q = 0; q < 4; ++q) one[(size_t) (q0 + q) * n + j] = o[q];
                     } else {
-                        td.dot(n_ff, one.data() + j, down, hj);
+                        td.dot(n_ff, one.data() + (size_t) q0 * n + j, down, hj);
                     }
                 }
+                r += nr;
             }
-            // a token's sum in the order its experts were given: the order it has in a call of its own
-            for (int q = 0; q < nr; ++q) {
-                const float* s = one.data() + (size_t) q * n;
-                int j = 0;
-                for (int row = 0; row < rows; ++row) {
-                    float acc = 0.f;
-                    for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r + q] = acc;
-                }
+        }
+        // a token's sum in the order its experts were given: the order it has in a call of its own
+        for (int q = 0; q < span; ++q) {
+            const float* s = one.data() + (size_t) q * n;
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float acc = 0.f;
+                for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
+                out[(size_t) row * n_embd + r0 + q] = acc;
             }
-            r += nr;
         }
     });
 }

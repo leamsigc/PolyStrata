@@ -253,8 +253,9 @@ void Lfm2Moe::load_card_rows(const uint8_t* src, int64_t from, int64_t count, in
 
 // The gated short convolution: one projection gives B, C and x; C times the convolution of B * x goes through the
 // output projection.
-void Lfm2Moe::conv(Block& B, int n) {
-    lin(B.in_proj, xn_, proj_, n, xq_);
+void Lfm2Moe::conv(Block& B, int n, const void* xq_in, bool xq_is_half) {
+    if (xq_is_half) lin_half(B.in_proj, xn_, proj_, n, xq_in);
+    else lin(B.in_proj, xn_, proj_, n, xq_in);
     if (rows_of_) {   // step(): each row with its own sequence's convolution state
 #if !defined(STRATA_GPU_METAL)
         // every sequence in one launch, each its rows in turn on its own state, as a call of its own runs them
@@ -288,16 +289,22 @@ void Lfm2Moe::conv(Block& B, int n) {
 }
 
 // The attention: queries and keys normed a head and turned by the position, the keys and values into the caches.
-void Lfm2Moe::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);
+void Lfm2Moe::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, at ? at + 1 : nullptr);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, at ? at + 1 : nullptr);
-    lin(B.wv, xn_, v_, n, xq_);
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, at ? at + 1 : nullptr);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, at ? at + 1 : nullptr);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);
+    }
     const bool is_q8 = q8();
     if (is_q8) {
         const int width = n_kv_ * head_dim_;
@@ -335,10 +342,16 @@ void Lfm2Moe::attn(Block& B, int64_t pos, int n) {
 
 // step()'s rows, each of its own sequence: the products for all of them at once, and a row at a time the turn (it
 // takes one position and counts on from it), the stored keys and values and the attention, in the row's sequence.
-void Lfm2Moe::attn_rows(Block& B, int n) {
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    lin(B.wv, xn_, v_, n, xq_);
+void Lfm2Moe::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);
+    }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
     const bool is_q8 = q8();
@@ -414,11 +427,9 @@ void Lfm2Moe::attn_rows(Block& B, int n) {
 // The recordings of an attention layer's head are numbered by the rows they are sized for.
 int Lfm2Moe::head_key(int il, int n) const { return blocks_[(size_t) il].attn ? room_key(n) : 0; }
 
-void Lfm2Moe::dense_ffn(Block& B, int il, int n) {
-    lin(B.ffn_gate, xn_, g_, n, xq_);
-    lin(B.ffn_up, xn_, u_, n, xq_);
-    swiglu_clamp(g_, u_, h_, n * n_ff_, clamp_shexp_[(size_t) il], st_);
-    lin(B.ffn_down, h_, fo_, n);
+void Lfm2Moe::dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half) {
+    dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, xn_, xq_in, xq_is_half, fo_, n, /*gelu=*/false,
+                    clamp_shexp_[(size_t) il]);
 }
 
 // A layer from its input to its router's copy (a dense layer: to its end).  A prompt batch's MoE (moe_rows) does
@@ -426,20 +437,44 @@ void Lfm2Moe::dense_ffn(Block& B, int il, int n) {
 // a token's step is mostly small launches.
 void Lfm2Moe::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
-    const int threads = sum_threads(n_embd_);
-    kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    if (B.attn) attn(B, pos_, n);
-    else conv(B, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        if (B.attn) attn(B, pos_, n, attn_xq, attn_half);
+        else conv(B, n, attn_xq, attn_half);
+    }
     dbg("attn", il, ao_, n_embd_);
 
-    kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
     if (!L.moe) {
-        dense_ffn(B, il, n);
+        {
+            SameX same(*this);
+            bool ffn_half = false;
+            const void* const ffn_xq = norm_proj_in(r_, ao_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+            dbg("ffn_in", il, xn_, n_embd_);
+            dense_ffn(B, il, n, ffn_xq, ffn_half);
+        }
         dbg("ffn", il, fo_, n_embd_);
         axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
-    } else if (!batched(L, n)) {
+    } else if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool ffn_half = false;
+            (void) norm_proj_in(r_, ao_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
         moe_router(L, n);
     }
 }
@@ -478,7 +513,7 @@ void Lfm2Moe::route(int il, const float* logits, int32_t, int* ids, float* w, fl
 
 bool Lfm2Moe::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 

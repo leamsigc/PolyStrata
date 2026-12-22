@@ -1,0 +1,28 @@
+== repeat start 21:55:26
+GPU idle check: VRAM used 15 MiB 21:55:26
+######## P11-qwen4-rep1: <host>-poly11-update-20261206 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 21:55:26
+setup exit 0 21:55:27
+== P11-qwen4-rep1 strata_bench 21:55:39
+strata_bench exit 0 21:59:58
+== P11-qwen4-rep1 done (stop=0) 21:59:59
+GPU idle check: VRAM used 15 MiB 21:59:59
+######## P12-qwen4-rep1: <host>-poly12-update-20261207 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 21:59:59
+setup exit 0 22:00:00
+== P12-qwen4-rep1 strata_bench 22:00:08
+strata_bench exit 0 22:04:23
+== P12-qwen4-rep1 done (stop=0) 22:04:25
+GPU idle check: VRAM used 15 MiB 22:04:25
+######## P11-qwen4-rep2: <host>-poly11-update-20261206 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 22:04:25
+setup exit 0 22:04:26
+== P11-qwen4-rep2 strata_bench 22:04:34
+strata_bench exit 0 22:08:49
+== P11-qwen4-rep2 done (stop=0) 22:08:51
+GPU idle check: VRAM used 15 MiB 22:08:51
+######## P12-qwen4-rep2: <host>-poly12-update-20261207 setup.py --family qwen4 --model UD-Q4_K_XL --context 65536 22:08:51
+setup exit 0 22:08:52
+== P12-qwen4-rep2 strata_bench 22:09:00
+strata_bench exit 0 22:13:12
+== P12-qwen4-rep2 done (stop=0) 22:13:13
+GPU idle check: VRAM used 15 MiB 22:13:13
+poly.11 qwen4 pack expert profile restored to its pre-job state 22:13:13
+== repeat finished (stop=0); production NOT restored (Bench mode) 22:13:13

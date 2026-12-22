@@ -155,6 +155,72 @@ both old and replacement buffers. If that cannot fit, the request reports an all
 does not silently shorten the selected context. Explicit `--kv-whole` still allocates the full KV
 capacity. A frozen expert split is never resized to make room for KV growth.
 
+### Qwen4-35B-A3B and `run-qwen4.sh`
+
+`terminal/tools/run-qwen4.sh` starts `Qwen4-35B-A3B` on a Mac with one command, for chat and agent apps such as Linger.
+It reads how much unified memory the Mac has and picks the settings for it:
+
+```sh
+./terminal/tools/run-qwen4.sh --model ~/models/qwen4-gsq-rco-iq3_xxs --mode linger
+```
+
+`--dry-run` prints the chosen tier, the server's config and the engine's options, and writes and starts nothing.
+`--help` lists every option. The launcher is opt-in: setup does not use it.
+
+What `--mode linger` picks:
+
+| Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
+| --- | --- | --- | --- | --- |
+| 18 GB or less | 24,576 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
+| 19 to 47 GB | 32,768 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
+| 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
+| 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
+
+Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
+time (or 512 on Apple M5 and newer when `STRATA_METAL_AUTOTUNE` is not disabled) and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
+`--window 2` otherwise. From 32 GB it maps the PLE table (`--ple-mmap`) and omits `--prompt-batch` unless you
+pass one. With `--prompt-batch` omitted, `STRATA_METAL_AUTOTUNE` on, Metal optimization on, at least 4096
+tokens of context and the small-RAM cap inactive, Apple10 Macs with at least 64 GiB raise the default 1024 to
+4096 (passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keeps 1024).
+The tiers of 24 GB and more were sized from the memory rules and await measurements on those Macs.
+
+The launcher uses `terminal/data/draft_vocab.bin` by default on Macs with 24 GB of memory or less when
+available, and leaves it off at 32 GB and above. Pass `--draft-vocab` or `--no-draft-vocab`, or set
+`USE_DRAFT_VOCAB=1` or `0`, to override it. The flags take priority over that setting.
+The launcher leaves staging and expert aggregation to the engine unless you pass `--stage-fit`,
+`--no-stage-fit`, `--moe-agg` or `--no-moe-agg`. To fix the buffer size, use `--stage-mib N` with a
+positive number of MiB. The launcher rejects combining it with `--stage-fit`.
+
+Only on Apple M5 Ultra (when `STRATA_METAL_AUTOTUNE` is not disabled), the launcher supplies these values for
+unset variables. It preserves explicit values, including zero. The thresholds leave both dense and MoE INT8
+computation off by default.
+
+- `STRATA_METAL_DENSE_I8_MIN_N=256` and `STRATA_METAL_DENSE_I8_MIN_K=512`
+- `STRATA_POLY_MTP_WINDOW=4` and `STRATA_METAL_MOE_DQ_MIN_ROWS=640`
+
+When parking conversations, `strata-poly` reserves 1/16 of unified memory on Apple Silicon Macs below
+32 GiB, with a minimum of 512 MiB. A 16 GiB Mac reserves 1024 MiB. Other hosts and Macs with unknown
+memory keep the 2560 MiB default. Set `--conversation-cache-min-free-mib N` to override it.
+
+Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
+`--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
+`--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+`--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
+`GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
+what each one passes.
+
+The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA_METAL_GR_FUSED=1` in every mode, and
+`STRATA_METAL_STAGE_SORT=1` and `STRATA_METAL_STAGERS=8` in the two Linger modes. Set any of them to `0` before
+starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
+a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
+A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
+A `strata-poly` that does not advertise Metal `nvfp4` support in `--help` falls back from `--kv nvfp4` to `--kv q8_0`.
+
+The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the
+default). `STRATA_PLE_DIRECT=1`, `0` or `auto` sets the same when no flag is given; `auto` reads from disk when the
+Mac's memory is less than the table plus 8 GiB.
+
 ### Additional Qwen and ready-pack choices
 
 `qwen`, `swift`, `coder`, `unsloth` and `nvfp4` use the original `strata` Metal engine. This includes
@@ -584,3 +650,139 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
 | CUDA GPU experts -> CUDA CPU experts (noise floor) | 95.80% | 0.0186 | 0.195 | 4.462 / 4.477 |
 | CUDA GPU experts -> Mac | 95.46% | 0.0207 | 0.241 | 4.486 / 4.477 |
 | CUDA CPU experts -> Mac | 95.38% | 0.0187 | 0.272 | 4.486 / 4.462 |
+
+### Partial-cache `strata-poly` decode controls
+
+- **Adaptive wider window on partial-cache Macs (`--partial-window N`, `0` = off, `3..8`):** Opt-in. On
+  partial-cache Metal unified memory, `--window` defaults to `2` to keep snapshot memory and CPU misses low
+  (override with `--window N` or `STRATA_AUTO_WINDOW=0`). `--partial-window N` widens the verify window to
+  `N` (clamped to `4` on non-spread recurrent models) so conversation repeats (`--lookup`, on by default) can
+  speculate up to `N` tokens while MTP drafting starts at `2` per answer, widens toward `min(N, 4)` after
+  consecutive full accepts, and backs off to `2` if acceptance drops or CPU cold-expert misses spike.
+- **16-bit rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Opt-in (default `f32`, byte-identical).
+  Halves speculative GDN rollback snapshot VRAM; `fp16` auto-switches permanently to `bf16` on overflow with
+  zero reallocation. Recommended alongside `--partial-window`.
+- **Direct Metal doorbell chunking (`STRATA_METAL_BELL_DIRECT`):** On by default for Qwen4 when
+  `--defer-rank >= 0` on eligible unrecorded calls, including BasinKV with UVA. Set
+  `STRATA_METAL_BELL_DIRECT=0` to turn it off.
+- **Expert profile blending (`terminal/tools/blend_poly_profile.py`):** To extract what a workload run added
+  to a base `--expert-profile` file and blend it with a chosen weight, use
+  `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a new file while the
+  server is stopped).
+
+### Automatic Metal tuning for `strata-poly`
+
+At startup, the engine reports the GPU family, core count and memory. It uses the core count to choose
+how much work to give each group of GPU threads. `STRATA_METAL_AUTOTUNE` defaults to `1`. Set it to `0`
+to turn off automatic feature selection. Individual settings take priority. Automatic `prompt_batch=4096`
+on Apple10 Macs with at least 64 GiB of RAM also follows `STRATA_METAL_AUTOTUNE` when `--prompt-batch` is
+omitted; passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keeps `1024`.
+
+- `STRATA_METAL_SERVE_WARMUP` follows autotune. Set it to `0` to skip the one-token graph warmup before serving.
+- With `--metal-optimize` and autotune, `STRATA_METAL_ZERO_COPY_RES` lets the GPU work directly on pinned
+  residual rows during long prompts. The engine copies the rows if it cannot map them.
+- `STRATA_METAL_MUL_AT` groups cached experts even when their slots are apart. It follows optimized autotune.
+  `STRATA_METAL_DEDUP_256` allows up to 256 expert picks per group on Apple10 or, with autotune, on GPUs with
+  at least 16 cores. Set it to `0` for 64 picks.
+- `STRATA_METAL_PREFILL_FUSE` follows autotune. It sets the defaults for `STRATA_METAL_MM_16X32` on short
+  matrix products and `STRATA_METAL_GEMM_AUTO_TILE` on Apple10. `STRATA_METAL_GEMM64` selects Apple10
+  dense tiles when automatic tile selection does not apply. It follows MoE MPP or MPP verification.
+- `STRATA_METAL_IQ3S_K1` follows autotune for IQ3_S and IQ2_XXS experts. On Apple10, autotune also enables
+  `STRATA_METAL_IQ3_MMA` and `STRATA_METAL_Q8_KS4` for supported IQ3 and Q8_0 products.
+- On Apple10, `STRATA_METAL_MULR16=1` uses 16 rows for selected large Q8_0 and Q6_K matrices. This is the
+  autotuned default. Use `0` for eight rows or `all` to test every supported shape.
+- On Apple10, `STRATA_METAL_SMALL_N_MMVQ` selects vector products for small outputs during batched steps.
+  With autotune the output limit is 4096. Set it to `0` to disable it or supply a limit from 256 to 16384.
+- `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
+  and the buffers fit. This option is off by default.
+- For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.
+
+### Long prompts on Metal
+
+With `--metal-optimize` and autotuning on, the engine can reuse weights across prompt batches.
+You can turn each feature off separately.
+
+- In balanced memory mode, `--stage-fit` sizes the staging buffer for uncached experts in the main
+  model. A larger draft layer does not increase the target. Use `--no-stage-fit` or
+  `STRATA_METAL_STAGE_FIT=0` to disable it. A positive `--stage-mib` overrides automatic sizing.
+- `--moe-agg` groups tokens from several batches by expert. Use `--no-moe-agg` or
+  `STRATA_METAL_MOE_AGG=0` to disable it. The two environment switches for these options take
+  priority over the matching flags.
+- The staging ring overlaps copying and computation. On Metal, the engine uses the first setting available
+  in this order. It checks `--stage-ring 0|1`, then `STRATA_METAL_STAGE_RING` (`0/1`, `off/on` or `false/true`),
+  then `STRATA_POLY_STAGE_RING` (`0/1`). Otherwise it follows Metal optimization, which is on by default.
+- `STRATA_METAL_MOE_AGG_WINDOW` defaults to 8192 tokens. Set it to `auto` for 16384 tokens on
+  Macs with at least 64 GiB of RAM and 8192 elsewhere. Fixed sizes run from 4096 to 32768 in
+  steps of 1024. `STRATA_METAL_MOE_DQ_MIN_ROWS` sets the minimum rows per expert for separate
+  dequantization. Positive values below 128 count as 128. Zero turns it off. With the setting
+  unset, the engine can time both paths when all experts are cached.
+- `STRATA_METAL_DQ_CACHE=0` disables the per-layer cache of dequantized weights.
+  `STRATA_METAL_DQ_CACHE_MIB` sets its size from 0 to 4096 MiB. The default is 64 MiB with up to
+  12 GiB of RAM, 96 MiB with up to 24 GiB and 128 MiB above that. `STRATA_METAL_DQ_CACHE_I8`
+  defaults to `1` and allows INT8 cache entries. It does not enable INT8 computation.
+- On Apple10, the engine checks the Metal 4 tensor layout before using Metal Performance
+  Primitives (MPP) for supported models with all experts cached. `STRATA_METAL_MOE_MPP=0`
+  disables this path.
+  For comparisons, `STRATA_METAL_MOE_MPP_TG=0` selects the earlier kernels and
+  `STRATA_METAL_MOE_MPP_COMBINE=0` separates the final sum. `STRATA_METAL_MPP_VERIFY=1`
+  also enables MPP for supported verification and dense products. `STRATA_METAL_MPP_MOE_MIN`
+  sets the minimum verification rows from 4 to 64, with a default of 8.
+- On Macs with SME2, `STRATA_METAL_SME_LONG=1` lets CPU and GPU experts run together for
+  long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
+  limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
+  the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
+- `STRATA_METAL_BASINKV_QSA_PREFILL` controls QSA-sparse BasinKV prefill for Qwen4 on Metal when
+  `--basinkv --basinkv-qsa` is active. It is off by default (unset, `auto`, `0`, `off`, `false`,
+  or `no`) because 8-probe block selection degrades multi-key recall on long contexts (such as
+  NVIDIA RULER). Set `STRATA_METAL_BASINKV_QSA_PREFILL=1` (or `on` / `true` / `yes`) to opt in
+  to QSA-sparse prefill past the 4,096-token staging window while keeping the sink, local
+  context, and current pack. For smaller KV memory on Qwen4 with native per-token QSA accuracy,
+  prefer `--kv nvfp4`.
+- `STRATA_METAL_MAX_READ_MIB` caps the host residual buffer used for multi-batch prompt reads on
+  Metal. The default (`auto`) uses `total_ram / 64`, clamped to 64..2048 MiB (so 128 GiB and above
+  stay at 2048 MiB). Set `0` to keep the full 2048 MiB cap, or an integer in 64..2048 MiB.
+- `STRATA_POLY_STAGE_UNCACHED` controls uncached (`F_NOCACHE` on macOS, `O_DIRECT` on Linux) reads
+  for unkept cold experts during prompt staging. The default (`auto`) turns it on in Metal unified
+  memory when experts outside VRAM do not fit free RAM, keeping hot cached and pool experts warm
+  while preventing cyclic prompt scans from filling the OS file cache. Set `0` to disable it or `1`
+  to force it on platforms that support uncached reads.
+
+### Optional INT8 prompt processing on Apple10
+
+Both modes are off by default. They require Metal 4 and Metal optimization. INT8 rounds
+weights and activations, so answers can change. Set either mode to `0` to turn it off.
+
+- `STRATA_METAL_DENSE_I8=row` uses one scale per row for dense projections. `1` also
+  selects `row`. Use `k256` for a separate scale per block of 256 input values.
+  The batch needs at least 128 rows. `STRATA_METAL_DENSE_I8_MIN_N` sets the minimum
+  output width and `STRATA_METAL_DENSE_I8_MIN_K` sets the minimum input width. Both
+  default to 1024. `STRATA_METAL_DENSE_I8_MAX_K` defaults to `0` (no extra limit).
+  Row mode supports input widths up to 131072.
+- `STRATA_METAL_DENSE_I8_XCACHE` defaults to `1`. Projections that share the same
+  input can reuse its INT8 copy. Set it to `0` to convert the input for each product.
+  The per-layer weight cache has its own switch, `STRATA_METAL_DQ_CACHE_I8`.
+- With `--moe-agg`, `STRATA_METAL_MOE_I8=row` (or `1`) uses per-row scales for the
+  gate, up and down projections of eligible experts. Use `gu` to keep the down
+  projection in FP16, or `k256` to use blocks of 256 for the down projection only.
+  Eligible INT8 batches take priority over automatic MPP routing.
+  `STRATA_METAL_MOE_I8_MIN_ROWS` defaults to 128 rows per expert. Positive values
+  below 64 count as 64. Zero disables the INT8 split.
+- For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
+  bypass the Apple10 check for their respective modes. Both default to `0`.
+  They still require a mode to be selected and Metal 4 matrix support.
+
+### Compare two builds on a 5,000-token prompt
+
+`tools/bench_m4_5k_prefill.py` runs one engine at a time. Stop any running `strata-poly` first.
+Use the same Qwen4 GGUF for both builds. For example, preview the two baseline cases with
+
+```sh
+python3 tools/bench_m4_5k_prefill.py --baseline-exe /path/to/old/strata-poly \
+  --candidate-exe /path/to/new/strata-poly --model /path/to/model.gguf \
+  --cases p0_base,p1_base --dry-run
+```
+
+Remove `--dry-run` to measure prompt and decode speeds, peak memory and token agreement.
+The default prompt uses synthetic token IDs. Pass `--tokens-file PATH` for your own IDs or
+`--tokenizer-dir DIR` with a `vocab.json` to encode the built-in document. Use `--list-cases`
+to see the other configurations. Each case clears inherited `STRATA_*` settings before applying its own.

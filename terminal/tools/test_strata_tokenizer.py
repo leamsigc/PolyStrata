@@ -533,3 +533,43 @@ class Qwen4GoldenTokenizer(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 plain = [tuple(x) for x in case.get("plain", ())]
                 self.assertEqual(enc.encode(case["text"], plain=plain), case["ids"])
+
+
+class ShortTokenTypes(unittest.TestCase):
+    """Packs can append vocab ids past the end of token_type.json (#744)."""
+
+    def test_direct_and_added_special_ids_past_token_types(self):
+        # 1. Ordinary direct vocab word past len(token_types) with ignore_merges=True must not IndexError.
+        tk = ST.Tokenizer(["a", "hello"], [], [1], "qwen4")
+        self.assertEqual(tk.encode("hello", parse_special=True), [1])
+        self.assertEqual(tk.decode([1]), "hello")
+
+        # 2. Added control (<|im_end|>) and user-defined (<think>) tokens past token_types behave cleanly.
+        im = "<|im_end|>"
+        think = "<think>"
+        wide = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + [im, think]
+        tk2 = ST.Tokenizer(wide, [], [1] * 256, "qwen4")
+        self.assertEqual(tk2.encode(im, parse_special=True), [256])
+        self.assertEqual(tk2.decode([256]), im)
+        self.assertEqual(tk2.token_bytes(256), im.encode("utf-8"))
+
+        # Security (#537): control token past token_types must NOT become id 256 when parse_special=False
+        # or inside a plain span!
+        self.assertNotEqual(tk2.encode(im, parse_special=False), [256])
+        self.assertNotEqual(tk2.encode(im, parse_special=True, plain=[(0, len(im))]), [256])
+
+        # Inside a longer prompt, added control and always-special tokens emit single ids cleanly.
+        prompt = "hello " + think + "go" + im
+        ids = tk2.encode(prompt, parse_special=True)
+        self.assertIn(256, ids)
+        self.assertIn(257, ids)
+        self.assertEqual(tk2.decode(ids), prompt)
+
+        ids_plain = tk2.encode(prompt, parse_special=False)
+        self.assertIn(257, ids_plain)
+        self.assertNotIn(256, ids_plain)
+
+        # Ordinary piece with '<' is not registered as special, and raw token_bytes is bounds-safe.
+        self.assertNotIn("<", tk2.special_tokens)
+        raw_tk = ST.Tokenizer(["\u2581a", im], [], [1], "gemma4")
+        self.assertEqual(raw_tk.token_bytes(1), im.encode("utf-8"))

@@ -23,9 +23,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service, SessionRefused, model_settings,
-                          StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
-                          prompt_tokens_seen,
+                          PP_DONE_TAIL, QueueCancelled, Service, SessionRefused, _cli_pin_dir_from_args,
+                          configured_pin_dir, model_settings, StrataEngine, api_key_of, engine_args, key_matches,
+                          layer_split_value, parse_strata_pin, prompt_progress, prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
 from types import SimpleNamespace  # noqa: E402
 
@@ -675,6 +675,7 @@ class VisionTempFiles(unittest.TestCase):
     def test_no_console_window_on_windows(self):
         import subprocess
         from serve.server import popen
+        from strata_control import childenv
         with mock.patch.object(subprocess, "Popen") as p:
             popen("the PolyStrata engine", ["strata.exe"], stdin=subprocess.PIPE)
         kw = p.call_args.kwargs
@@ -682,9 +683,15 @@ class VisionTempFiles(unittest.TestCase):
             self.assertTrue(kw["creationflags"] & subprocess.CREATE_NO_WINDOW)   # others may be added (lifeline)
         else:
             self.assertNotIn("creationflags", kw)
-        with mock.patch.object(subprocess, "Popen") as p:          # a caller's own flags are kept
-            popen("x", ["x"], creationflags=0)
-        self.assertFalse(p.call_args.kwargs["creationflags"] & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        extra = childenv.CREATE_BREAKAWAY_FROM_JOB
+        with mock.patch.object(subprocess, "Popen") as p:          # caller flags are preserved and OR'd with CREATE_NO_WINDOW on Windows
+            popen("x", ["x"], creationflags=extra)
+        if os.name == "nt":
+            flags = p.call_args.kwargs["creationflags"]
+            self.assertTrue(flags & childenv.CREATE_NO_WINDOW)
+            self.assertTrue(flags & extra)
+        else:
+            self.assertEqual(p.call_args.kwargs["creationflags"], extra)
 
 
 class ListenProblem(unittest.TestCase):
@@ -1350,6 +1357,22 @@ class ToolCallRecoverySwitch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 tool_call_recovery_setting({"tool_call_recovery": bad})
 
+    def test_model_settings_preserves_tool_call_recovery_default_true(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertIs(model_settings({})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": True})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": False})["tool_call_recovery"], False)
+        for bad in ("yes", "false", 0, 1, None):
+            with self.assertRaises(ValueError):
+                model_settings({"tool_call_recovery": bad})
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+        svc.apply_settings(model_settings({"tool_call_recovery": False}))
+        self.assertIs(svc.tool_call_recovery, False)
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+
     def test_a_fresh_service_reads_the_call_without_being_told(self):
         tok = ByteTokenizer()
         script = "</think>\n\n<function=write>\n" + ToolCallRecovery.PARAMS
@@ -1908,6 +1931,35 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec, msgs_c, expect_ignored in (
+                ({"messages": 1}, msgs, True),
+                ({"message": 0, "chars": 3}, msgs, True),
+                ({"message": 0, "chars": 3}, [{"role": "user", "content": "Hello there, friend"}], False),
+            ):
+                req = {"strata_prefix": spec}
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if expect_ignored:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+                else:
+                    self.assertIn("tokens", req["strata_prefix"], spec)
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"
@@ -2163,6 +2215,138 @@ class WarmStart(unittest.TestCase):
         self.started(self.service(engine))
         self.assertEqual(([n for _, n, _ in engine.calls], engine.sessions), ([1], []))
 
+    def test_pinned_start_in_batch_mode_atomic_and_cancel_safe(self):
+        """A single --batch engine with named pin support runs prefill_only + PIN_CUR atomically under ctl, reloads
+        via PIN_LOAD when idle, skips when slots are busy, and never calls PIN_CUR when interrupted by warm_stop."""
+        self.ask(self.prompt("S" * 3000))
+        kept = json.loads(self.path.read_text(encoding="utf-8"))
+        stale = self.dir / "strata-m.warm-start-0123456789abcdef.bin"
+        stale.write_bytes(b"stale")
+
+        engine = BatchPinningEngine(self.tok, "ok", max_context=1 << 20)
+        out = self.started(self.service(engine))
+        files = sorted(self.dir.glob("strata-m.warm-start-*.bin"))
+        self.assertEqual(len(files), 1)
+        self.assertNotEqual(files[0], stale)
+        self.assertFalse(stale.exists())
+        # Prefill + PIN_CUR both ran while holding ctl continuously (zero TOCTOU window)
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.ctl_locked_log, ["prefill", "pin_cur"])
+        self.assertEqual(engine.pin_calls, [("pin_cur", "_warm_start", "ram", str(files[0]), True)])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn(f"the {len(kept)}-token prompt start is pinned", out)
+
+        # Next start: file exists -> reloads via pin_load under ctl without prefilling
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [])
+        self.assertEqual(engine.ctl_locked_log, ["pin_load"])
+        self.assertEqual(engine.pin_calls, [("pin_load", "_warm_start", str(files[0]))])
+        self.assertFalse(engine.ctl.locked())
+
+        # Busy batch slot -> pin_start() skips cleanly without calling pin_load or pin_cur
+        engine.pin_calls.clear()
+        engine.slot_busy = [True, False]
+        svc = self.service(engine)
+        svc.warm_ids = kept
+        self.assertFalse(svc.pin_start())
+        self.assertFalse(svc.pin_start(make=True))
+        self.assertEqual(engine.pin_calls, [])
+        engine.slot_busy = [False, False]
+
+        # Interrupted mid-prefill (user request sets warm_stop): must abort without calling pin_cur
+        files[0].unlink()
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        engine.cancel_during_prefill = True
+        out_cancel = self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.pin_calls, [])
+        self.assertEqual(list(self.dir.glob("strata-m.warm-start-*.bin")), [])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn("stopped for a request", out_cancel)
+
+    def test_system_turn_end_across_all_template_formats(self):
+        """_system_turn_end() returns the leading system/tools boundary for ChatML/Gemma/GLM/Qwen4/DSML/Inkling
+        and returns None for user-only prompts and Laguna."""
+        # 1) ChatML (function): system turn vs user-only (raw prompt starting with <|im_start|>user)
+        sys_ids = self.svc.encode_prompt(
+            [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Hi"}], None, {}
+        )
+        end = self.svc._system_turn_end(sys_ids)
+        self.assertIsNotNone(end)
+        self.assertTrue(self.tok.decode(sys_ids[end:]).startswith("<|im_start|>user\nHi"))
+        user_only = self.tok.encode("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        self.assertIsNone(self.svc._system_turn_end(user_only))
+
+        # 2) Gemma: <|turn>system vs <|turn>user
+        class FormatTok(ByteTokenizer):
+            SPECIALS = list(ByteTokenizer.SPECIALS) + [
+                "<bos>", "<|turn>", "<turn|>",
+                "<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>",
+                "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>",
+                "<|message_system|>", "<|message_user|>", "<|message_model|>",
+                "<assistant>",
+            ]
+
+            def __init__(self, pre):
+                super().__init__()
+                self.pre = pre
+                self.special_ids = {"tokenizer.ggml.bos_token_id": self.encode("<｜begin▁of▁sentence｜>", parse_special=True)[0]}
+
+        gemma_tok = FormatTok("gemma4")
+        gemma_svc = Service(SamplingEngine(gemma_tok, "ok"), gemma_tok, None)
+        g_sys = gemma_tok.encode("<bos><|turn>system\nRules<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        g_end = gemma_svc._system_turn_end(g_sys)
+        self.assertIsNotNone(g_end)
+        self.assertTrue(gemma_tok.decode(g_sys[g_end:]).startswith("<|turn>user\nHi"))
+        g_usr = gemma_tok.encode("<bos><|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        self.assertIsNone(gemma_svc._system_turn_end(g_usr))
+
+        # 3) GLM: <|system|> and <|developer|> vs <|user|>
+        glm_tok = FormatTok("glm5")
+        glm_svc = Service(SamplingEngine(glm_tok, "ok"), glm_tok, None)
+        gl_sys = glm_tok.encode("<|system|>\nRules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_sys[glm_svc._system_turn_end(gl_sys):]).startswith("<|user|>"))
+        gl_dev = glm_tok.encode("<|developer|>\nDev rules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_dev[glm_svc._system_turn_end(gl_dev):]).startswith("<|user|>"))
+        gl_usr = glm_tok.encode("<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertIsNone(glm_svc._system_turn_end(gl_usr))
+
+        # 4) DeepSeek V4 (dsml): system precedes <｜User｜>; BOS-only or user-at-0 returns None
+        dsml_tok = FormatTok("deepseek-v3")
+        dsml_svc = Service(SamplingEngine(dsml_tok, "ok"), dsml_tok, None)
+        d_sys = dsml_tok.encode("<｜begin▁of▁sentence｜>System instructions\n\n<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        d_end = dsml_svc._system_turn_end(d_sys)
+        self.assertIsNotNone(d_end)
+        self.assertTrue(dsml_tok.decode(d_sys[d_end:]).startswith("<｜User｜>Hi"))
+        d_bos_only = dsml_tok.encode("<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_bos_only))
+        d_no_bos = dsml_tok.encode("<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_no_bos))
+
+        # 5) Inkling 2: user-first returns None; system + effort returns effort boundary
+        ink_tok = FormatTok("inkling2")
+        ink_svc = Service(SamplingEngine(ink_tok, "ok"), ink_tok, None)
+        i_usr = ink_tok.encode("<|message_user|>Hi<|message_model|>", parse_special=True)
+        self.assertIsNone(ink_svc._system_turn_end(i_usr))
+        i_sys = ink_tok.encode(
+            "<|message_system|>Rules<|message_system|>Thinking effort level: high<|message_user|>Hi",
+            parse_special=True,
+        )
+        i_end = ink_svc._system_turn_end(i_sys)
+        self.assertIsNotNone(i_end)
+        self.assertTrue(ink_tok.decode(i_sys[i_end:]).startswith("<|message_system|>Thinking effort level:"))
+
+        # 6) Laguna: always None
+        lag_tok = FormatTok("laguna")
+        lag_svc = Service(SamplingEngine(lag_tok, "ok"), lag_tok, None)
+        l_ids = lag_tok.encode("<system>Rules<user>Hi<assistant>ok<assistant>", parse_special=True)
+        self.assertIsNone(lag_svc._system_turn_end(l_ids))
+
 
 class PinningEngine(SamplingEngine):
     """strata-poly's session files, as Service.pin_start uses them: SAVE writes the file, PIN takes one it wrote."""
@@ -2179,6 +2363,56 @@ class PinningEngine(SamplingEngine):
         if action == "save":
             Path(path).write_bytes(json.dumps(self.calls[-1][0]).encode())
         elif not Path(path).read_bytes().startswith(b"["):
+            raise SessionRefused("invalid", "the file was saved by another engine version")
+        return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
+
+
+class BatchPinningEngine(PinningEngine):
+    """Single --batch engine with named PIN_CUR/PIN_LOAD + ctl/slot_busy for atomic warm_start tests."""
+
+    batch = 2
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.info = {"sessions": 1, "pinned_tokens": 0, "pinned_slots": 0}
+        self.ctl = threading.Lock()
+        self._ctl_held = False
+        self.slot_cv = threading.Condition()
+        self.slot_busy = [False, False]
+        self.prefills = []
+        self.pin_calls = []
+        self.ctl_locked_log = []
+        self.cancel_during_prefill = False
+        self.last_prefill_ids = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        if prefill_only:
+            self.prefills.append((list(ids), prefill_only))
+            if self.ctl.locked() and self._ctl_held:
+                self.ctl_locked_log.append("prefill")
+            self.last_prefill_ids = list(ids)
+            if self.cancel_during_prefill:
+                cancel.set()
+                self.last = {"finish": "cancel"}
+                yield None
+                return
+            self.last = {"finish": "stop"}
+            return
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+    def pin_cur(self, name, resident="ram", path=None, save=None):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_cur")
+        self.pin_calls.append(("pin_cur", name, resident, path, save))
+        if path and save:
+            Path(path).write_bytes(json.dumps(self.last_prefill_ids).encode())
+        return {"tokens": len(self.last_prefill_ids), "bytes": Path(path).stat().st_size if path else 0, "ms": 1.0}
+
+    def pin_load(self, name, path):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_load")
+        self.pin_calls.append(("pin_load", name, path))
+        if not Path(path).read_bytes().startswith(b"["):
             raise SessionRefused("invalid", "the file was saved by another engine version")
         return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
 
@@ -2565,8 +2799,9 @@ class IncrementalPrompts(unittest.TestCase):
             msgs.append({"role": "user", "content": f"question {turn} <|im_end|> é你 " * (turn + 1)})
             status, b = self.post("/v1/chat/completions", {"model": "m", "max_tokens": 64, "messages": msgs})
             self.assertEqual(status, 200, b)
-            prompt = self.svc.template.render(msgs)
-            self.assertEqual(self.engine.last_ids, full.encode_prompt(msgs, None, {}))
+            expected_msgs = self.svc._restore_reasoning(msgs)
+            prompt = self.svc.template.render(expected_msgs)
+            self.assertEqual(self.engine.last_ids, full.encode_prompt(expected_msgs, None, {}))
             if turn:
                 self.assertGreater(self.svc.prompts.last_reused, len(prompt) // 3)
             msgs.append({"role": "assistant", "content": b["choices"][0]["message"]["content"]})
@@ -3372,6 +3607,25 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(p, off), "")
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
+
+    def test_unknown_cli_option_is_surfaced_even_above_long_usage_wall(self):
+        """#560: an invalid CLI flag printed above a long --help wall still appears in start_failure_hint()."""
+        usage_wall = "\n".join(f"  --flag-{i}  description {i}" for i in range(120))
+        p, off = self.log("strata-poly: unknown option --spec\nusage: strata-poly ...\n" + usage_wall + "\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("strata-poly: unknown option --spec", h)
+        self.assertIn("--help", h)
+
+        p2, off2 = self.log("strata-poly: --kv badfmt: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n")
+        self.assertIn("--kv badfmt: unknown format", start_failure_hint(p2, off2))
+
+        p3, off3 = self.log("strata-poly: --draft-model needs a value\n")
+        self.assertIn("--draft-model needs a value", start_failure_hint(p3, off3))
+
+        # Earlier start's bad flag before offset must not leak into this start
+        p4, off4 = self.log("strata serve: cannot open the pack\n",
+                            before="strata-poly: unknown option --spec\n")
+        self.assertEqual(start_failure_hint(p4, off4), "")
 
 
 class DesktopVramNote(unittest.TestCase):
@@ -4401,8 +4655,12 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [
+            {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500,
+             "phase": "generating", "prefill_done": 500, "prefill_total": 500, "queued_requests": 0},
+            {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77,
+             "phase": "idle", "prefill_done": 0, "prefill_total": 0, "queued_requests": 0},
+        ])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -4454,7 +4712,10 @@ class WebApp(unittest.TestCase):
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
-                                                     "n_prompt_tokens": 0}])
+                                                     "n_prompt_tokens": 0,
+                                                     "phase": "prefilling" if busy else "idle",
+                                                     "prefill_done": 0, "prefill_total": 0,
+                                                     "queued_requests": 0}])
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
@@ -5727,7 +5988,7 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertEqual(len(self.engine.prompts), 1)
                 offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                self.assertEqual(offered, extra.get("tool_choice") != "none")   # "none": no tools in the prompt
+                self.assertTrue(offered)   # "none" keeps the tools prefix to preserve the KV cache
 
     def test_a_call_cut_by_max_tokens_is_not_a_tool_call(self):
         code, b = self.openai(tool_choice="required", max_tokens=5, **self.NO_THINKING)
@@ -5774,7 +6035,7 @@ class ForcedToolChoice(unittest.TestCase):
                         stop = json.loads(raw)["stop_reason"]
                     self.assertEqual(stop, want)
                     offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                    self.assertEqual(offered, choice["type"] != "none")
+                    self.assertTrue(offered)   # {"type": "none"} keeps the tools prefix to preserve the KV cache
 
 
 class StatusHandover(unittest.TestCase):
@@ -8230,19 +8491,25 @@ class _MultiPinMockEngine(MockEngine):
 
     def pin_cur(self, name, resident="ram", path=None, save=None):
         self.pins[name] = list(self.cur_ids)
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
         if path:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_text(json.dumps(self.cur_ids), encoding="utf-8")
-        return {"tokens": len(self.cur_ids), "bytes": len(self.cur_ids) * 64, "ms": 1.0}
+        return {"tokens": len(self.cur_ids), "bytes": 0 if resident in ("disk", "spill") else len(self.cur_ids) * 64, "ms": 1.0}
 
-    def pin_load(self, name, path):
+    def pin_load(self, name, path, resident="ram"):
         ids = json.loads(Path(path).read_text(encoding="utf-8"))
         self.pins[name] = ids
-        return {"tokens": len(ids), "bytes": len(ids) * 64, "ms": 1.0}
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
+        return {"tokens": len(ids), "bytes": 0 if resident in ("disk", "spill") else len(ids) * 64, "ms": 1.0}
 
 
 class StrataPinHttpAndPreemption(unittest.TestCase):
-    """WHI-1016: OpenAI /v1/chat/completions `strata_pin`, multi-slot pins, restart reload, and preemption."""
+    """OpenAI /v1/chat/completions `strata_pin`, multi-slot pins, restart reload, and preemption."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -8342,6 +8609,221 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         svc2.load_saved_pins()
         self.assertEqual(set(engine2.pins), {"meta", "alter_ego"})
 
+    def test_disk_resident_pin_compat_alias_and_restart_reload_separation(self):
+        pin_dir = Path(self.dir.name) / "strata-m.pins"
+        # Canonical "disk" writes under <pin_dir>/disk/<name>.bin and returns resident="disk", bytes=0
+        st1, r1 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "xhigh",
+            "messages": [{"role": "system", "content": "Meta system prompt for xhigh effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-xhigh", "prefill_only": True, "resident": "disk"},
+        })
+        self.assertEqual(st1, 200, r1)
+        self.assertEqual(r1["strata_pin"]["resident"], "disk")
+        self.assertEqual(r1["strata_pin"]["bytes"], 0)
+        self.assertTrue((pin_dir / "disk" / "linger-meta-xhigh.bin").is_file())
+        self.assertFalse((pin_dir / "linger-meta-xhigh.bin").exists())
+
+        # Backward-compatible "spill" alias normalizes to canonical "disk"
+        st2, r2 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "spill"},
+        })
+        self.assertEqual(st2, 200, r2)
+        self.assertEqual(r2["strata_pin"]["resident"], "disk")
+        self.assertTrue((pin_dir / "disk" / "linger-meta-high.bin").is_file())
+
+        # RAM pin writes directly under <pin_dir>/<name>.bin
+        st3, r3 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "low",
+            "messages": [{"role": "system", "content": "Meta system prompt for default low effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st3, 200, r3)
+        self.assertEqual(r3["strata_pin"]["resident"], "ram")
+        self.assertTrue((pin_dir / "linger-meta.bin").is_file())
+
+        # Promoting linger-meta-high from disk -> ram removes stale disk/<name>.bin
+        st4, r4 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st4, 200, r4)
+        self.assertTrue((pin_dir / "linger-meta-high.bin").is_file())
+        self.assertFalse((pin_dir / "disk" / "linger-meta-high.bin").exists())
+
+        # Restart reload restores RAM pins with resident="ram" and disk pins lazily with resident="disk"
+        engine2 = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+        svc2 = Service(engine2, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc2.config_path = str(self.cfg_path)
+        svc2.load_saved_pins()
+        self.assertEqual(engine2.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-high": "ram",
+            "linger-meta-xhigh": "disk",
+        })
+
+    def test_v1_status_and_props_expose_reasoning_effort_metadata(self):
+        def get_json(path):
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, json.loads(r.read())
+
+        # Default Qwen4 with effort_position="start" and config_effort="low"
+        self.svc.qwen4 = True
+        self.svc.effort_end = False
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "low", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "low", "medium", "high", "xhigh"], path)
+
+        # Qwen4 config_effort="medium" normalizes to effective "high" (matches render_prompt)
+        self.svc.config_effort = "medium"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "high")
+
+        # Even if effort_end=True is forced on Qwen4, /v1/status and /props still report "start" (#913)
+        self.svc.effort_end = True
+        self.svc.config_effort = None
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+
+        # Hy4 always reports effort_position="start" and normalizes config_effort="low" -> "high", "off" -> "none"
+        self.svc.qwen4 = False
+        self.svc.hy4 = True
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "high", "max"], path)
+        self.svc.config_effort = "off"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "none")
+        self.svc.config_effort = None
+
+        # Bundled Qwen3.8 template reports default_effort="xhigh", supported_efforts, and keeps #458 opt-in "end"
+        self.svc.hy4 = False
+        self.svc.call_format = "function"
+        self.svc.effort_end = False
+        re_q38 = self.svc.reasoning_effort_info()
+        self.assertEqual(re_q38["effort_position"], "start")
+        self.assertEqual(re_q38["default_effort"], "xhigh")
+        self.assertEqual(re_q38["supported_efforts"], ["none", "low", "medium", "xhigh"])
+        self.svc.effort_end = True
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["reasoning_effort"]["effort_position"], "end", path)
+        self.svc.effort_end = False
+        self.svc.config_effort = "high"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "xhigh")
+        self.svc.config_effort = None
+
+        # Inkling places Thinking effort level after system+tools -> effort_position="end"
+        self.svc.call_format = "inkling"
+        self.svc.effort_end = False
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["default_effort"], "medium", path)
+            self.assertIn("xhigh", re_meta["supported_efforts"])
+
+    def test_old_engine_without_disk_pins_rejects_disk_resident_and_preempt_cancel_does_not_pin(self):
+        # Older engine binary (has version in INFO, missing disk_pins=1) refuses resident="disk" instead of silently
+        # falling back to RAM-allocating legacy spill.
+        old_eng = StrataEngine.__new__(StrataEngine)
+        old_eng.info = {"version": "0.1.0", "pinned_tokens": 0}
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_cur("linger-meta-xhigh", resident="disk")
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_load("linger-meta-xhigh", "/tmp/x.bin", resident="disk")
+
+        # Preemption race: if pin_preempt clears during generator shutdown after engine records finish="cancel",
+        # pin_prefix MUST retry instead of pinning a truncated prefix or unlinking an existing RAM pin.
+        pin_dir = Path(self.dir.name) / "race.pins"
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        existing_ram = pin_dir / "race_slot.bin"
+        existing_ram.write_bytes(b"valid-ram-pin")
+
+        class _CancelRaceEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.attempts = 0
+                self.pin_cur_lengths = []
+
+            def generate(self, ids, max_new, sampling, cancel=None, prefill_only=False, **kw):
+                self.attempts += 1
+                if prefill_only and self.attempts == 1:
+                    # Simulate engine cancellation where pin_preempt clears before pin_prefix checks it.
+                    self.last_ids = list(ids[:2])
+                    self.last = {"reused": 0, "prompt_read": 2, "prompt_ms": 1.0, "finish": "cancel"}
+                    yield ("pp", 2, len(ids))
+                    return
+                self.last_ids = list(ids)
+                self.last = {"reused": 0, "prompt_read": len(ids), "prompt_ms": 1.0, "finish": "stop"}
+                yield ("pp", len(ids), len(ids))
+
+            def pin_cur(self, name, resident="ram", path=None, save=None):
+                self.pin_cur_lengths.append(len(self.last_ids))
+                return super().pin_cur(name, resident=resident, path=path, save=save)
+
+        race_eng = _CancelRaceEngine(self.tok, "</think>ok", max_context=CTX)
+        race_svc = Service(race_eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        race_svc.config_path = str(Path(self.dir.name) / "race.json")
+        res = race_svc.pin_prefix("race_slot", [10, 11, 12, 13, 14], resident="disk")
+        self.assertEqual(race_eng.attempts, 2)
+        self.assertEqual(race_eng.pin_cur_lengths, [5])
+        self.assertEqual(res["preempted"], 1)
+        self.assertEqual(res["tokens"], 5)
+        self.assertFalse(existing_ram.exists())
+        self.assertTrue((pin_dir / "disk" / "race_slot.bin").is_file())
+
+    def test_ensure_loaded_reloads_saved_ram_and_disk_pins_after_engine_restart(self):
+        pin_dir = Path(self.dir.name) / "restart.pins"
+        (pin_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pin_dir / "linger-meta.bin").write_text("[1, 2, 3]", encoding="utf-8")
+        (pin_dir / "disk" / "linger-meta-xhigh.bin").write_text("[4, 5, 6, 7]", encoding="utf-8")
+
+        class _RestartEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._alive = False
+                self.pin_residents = {}
+
+            def alive(self):
+                return self._alive
+
+            def restart(self):
+                self._alive = True
+                self.pins.clear()
+                self.pin_residents = {}
+                self.info["pinned_slots"] = 0
+
+        eng = _RestartEngine(self.tok, "</think>ok", max_context=CTX)
+        svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.config_path = str(Path(self.dir.name) / "restart.json")
+        with svc.fifo:
+            svc.ensure_loaded()
+        self.assertEqual(eng.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-xhigh": "disk",
+        })
+
     def test_streaming_and_validation_and_default_cli_args_byte_identical(self):
         # Invalid strata_pin specs return HTTP 400 cleanly
         for bad in ("meta", {"name": "../bad"}, {"name": "ok", "resident": "nvme"},
@@ -8374,6 +8856,86 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         opted_in = {**base_cfg, "pin_dir": self.dir.name, "pin_cache_mib": 1024}
         self.assertEqual(engine_args(opted_in),
                          ["--model", "m.gguf", "--pin-dir", os.path.abspath(self.dir.name), "--pin-cache-mib", "1024"])
+
+    def test_pin_dir_cli_keeps_last_nonempty_value(self):
+        self.assertIsNone(_cli_pin_dir_from_args(None))
+        self.assertIsNone(_cli_pin_dir_from_args([]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir"]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir="]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", ""]))
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", " /a/pins "]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a/pins"]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir=/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a", "--pin-dir", "/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir"]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir="]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir", ""]), "/a")
+
+    def test_pin_dir_cli_arg_unification_prevents_split_brain(self):
+        with tempfile.TemporaryDirectory() as td:
+            cli_pins = os.path.join(td, "cli-pins")
+            cfg_pins = os.path.join(td, "cfg-pins")
+            cache_root = os.path.join(td, "cache")
+            cfg_file = Path(td) / "runtime.json"
+
+            # Config and engine agree on one absolute path, even with a trailing empty override.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", cli_pins],
+                ["--model", "m.gguf", f"--pin-dir={cli_pins}"],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir", ""],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir="],
+            ):
+                cfg_cli = {"exe": "strata-poly", "args": list(cli_args), "cache_dir": cache_root}
+                self.assertEqual(configured_pin_dir(cfg_cli), os.path.abspath(cli_pins))
+                self.assertEqual(model_settings(cfg_cli, {})["pin_dir"], cli_pins)
+                ea = engine_args(cfg_cli)
+                self.assertEqual(ea, ["--model", "m.gguf", "--pin-dir", os.path.abspath(cli_pins)])
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in ea), ea)
+
+            # Duplicate + equals + trailing dangling --pin-dir normalizes cleanly to a single two-token flag.
+            cfg_dup = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", "/first", "--pin-dir=/second", "--pin-dir"],
+            }
+            self.assertEqual(engine_args(cfg_dup), ["--model", "m.gguf", "--pin-dir", os.path.abspath("/second")])
+
+            # Resolve relative paths before launching the engine in its own working directory.
+            cfg_rel = {"exe": "strata-poly", "args": ["--model", "m.gguf", "--pin-dir", "rel-pins"]}
+            self.assertEqual(model_settings(cfg_rel)["pin_dir"], os.path.abspath("rel-pins"))
+            self.assertEqual(engine_args(cfg_rel), ["--model", "m.gguf", "--pin-dir", os.path.abspath("rel-pins")])
+
+            # Explicit cfg["pin_dir"] and over["pin_dir"] take precedence over CLI --pin-dir in args.
+            cfg_explicit = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", cli_pins],
+                "pin_dir": cfg_pins,
+            }
+            self.assertEqual(configured_pin_dir(cfg_explicit), os.path.abspath(cfg_pins))
+            self.assertEqual(model_settings(cfg_explicit, {})["pin_dir"], cfg_pins)
+            self.assertEqual(model_settings(cfg_explicit, {"pin_dir": "/over/pins"})["pin_dir"], "/over/pins")
+            self.assertEqual(engine_args(cfg_explicit), ["--model", "m.gguf", "--pin-dir", os.path.abspath(cfg_pins)])
+
+            # An engine with --pin-dir owns persistence for both RAM and disk pins.
+            for eng in (
+                SimpleNamespace(args=["--model", "m.gguf", "--pin-dir", cli_pins]),
+                SimpleNamespace(args=["--model", "m.gguf", f"--pin-dir={cli_pins}"]),
+                StrataEngine("strata-poly", ["--model", "m.gguf", "--pin-dir", cli_pins], lazy=True),
+                StrataEngine("strata-poly", ["--model", "m.gguf", f"--pin-dir={cli_pins}"], lazy=True),
+            ):
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc.config_path = str(cfg_file)
+                self.assertIsNone(svc.pin_dir)
+                self.assertIsNone(svc.cache_dir)
+                self.assertIsNone(svc._pin_file_path("meta"))
+                self.assertIsNone(svc._pin_file_path("meta", resident="disk"))
+                self.assertEqual(svc.default_pin_dir(), Path(cli_pins))
+                self.assertFalse(cfg_file.with_name(cfg_file.stem + ".pins").exists())
+
+            # Without --pin-dir anywhere, _pin_file_path() still falls back to <config_stem>.pins/<name>.bin.
+            eng_no_pin = SimpleNamespace(args=["--model", "m.gguf"])
+            svc_no_pin = Service(eng_no_pin, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            svc_no_pin.config_path = str(cfg_file)
+            self.assertEqual(svc_no_pin._pin_file_path("meta"), str(cfg_file.with_name("runtime.pins") / "meta.bin"))
 
     def test_warmup_preempted_by_interactive_request_and_retries_when_idle(self):
         slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)
@@ -8414,3 +8976,603 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class ElasticVisionVramReset(unittest.TestCase):
+    """PR #611 regression: Service.vram(None) while vision_held=True keeps startup reserve + elastic_mib."""
+
+    def test_vram_none_while_vision_held_preserves_startup_reserve(self):
+        seen = []
+
+        class FakeEngine:
+            def alive(self):
+                return True
+
+            def vram(self, reserve_mib, device=None):
+                seen.append((reserve_mib, device))
+                return {"vram_free_mib": 2000, "expert_cache_mib": 4000,
+                        "expert_cache_full_mib": 4000, "expert_slots": 16}
+
+        svc = Service(FakeEngine(), ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc._engine_has_vram_command = lambda: True
+        svc._poly_startup_reserve = lambda: 512
+        svc.vision = SimpleNamespace(elastic_mib=900)
+        svc.vision_held = True
+
+        # Resetting to default (None) while vision is active must add startup reserve + elastic_mib.
+        svc.vram(None)
+        # Explicit 0 stays 0 + elastic_mib.
+        svc.vram(0)
+        # With vision not held, None passes through unchanged.
+        svc.vision_held = False
+        svc.vram(None)
+
+        self.assertEqual(seen, [(1412, None), (900, None), (None, None)])
+
+
+class StrataPinEphemeralCache(unittest.TestCase):
+    """Ephemeral, non-pinned `prefill_only` cache warm-up (`strata_pin.resident = "cache"`)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.dir.name) / "strata-m.json"
+        self.cfg_path.write_text("{}", encoding="utf-8")
+        self.tok = ByteTokenizer()
+        self.engine = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg_path)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.dir.cleanup()
+
+    def post(self, body):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def post_sse(self, body):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode("utf-8")
+        events = []
+        for line in raw.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                events.append(json.loads(line[6:]))
+        return raw, events
+
+    def _assert_locks_released(self, svc, ctl=None):
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+        if ctl is not None:
+            self.assertFalse(ctl.locked())
+            self.assertFalse(getattr(svc.engine, "_ctl_held", False))
+
+    def test_parse_strata_pin_cache_validation(self):
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache"}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": None}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident="cache" requires prefill_only=true'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": False}})
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident must be "ram", "disk", or "cache"'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "nvme"}})
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "ram"}}),
+            {"name": "keep", "prefill_only": None, "resident": "ram", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "spill"}}),
+            {"name": "keep", "prefill_only": None, "resident": "disk", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "disk"}}),
+            {"name": "keep", "prefill_only": None, "resident": "disk", "anchor": None},
+        )
+
+    def test_pin_prefix_cache_runs_prefill_only_without_pin_cur(self):
+        prefix_ids = [10, 20, 30, 40, 50]
+        with mock.patch.object(self.svc, "_send_pin_cur", side_effect=AssertionError("must not call _send_pin_cur")), \
+                mock.patch.object(self.svc, "_pin_file_path", side_effect=AssertionError("must not touch pin files")):
+            info = self.svc.pin_prefix("linger-room-warm", prefix_ids, resident="cache")
+        self.assertEqual(info["name"], "linger-room-warm")
+        self.assertEqual(info["tokens"], len(prefix_ids))
+        self.assertEqual(info["bytes"], 0)
+        self.assertEqual(info["resident"], "cache")
+        self.assertEqual(info["cached_tokens"], 0)
+        self.assertEqual(info["prompt_tokens"], len(prefix_ids))
+        self.assertEqual(info["pin_ms"], 0.0)
+        self.assertEqual(info["preempted"], 0)
+        self.assertIs(info["skipped"], False)
+        self.assertNotIn("status", info)
+        self.assertEqual(self.engine.calls, [(prefix_ids, 0, True)])
+        self.assertEqual(self.engine.pins, {})
+        self.assertEqual(self.engine.cur_ids, prefix_ids)
+        self._assert_locks_released(self.svc)
+
+        # Second warm on the same prefix reuses the hot cache entry without calling pin_cur
+        with mock.patch.object(self.svc, "_send_pin_cur", side_effect=AssertionError("must not call _send_pin_cur")):
+            info2 = self.svc.pin_prefix("linger-room-warm", prefix_ids, resident="cache")
+        self.assertEqual(info2["cached_tokens"], len(prefix_ids))
+        self.assertIs(info2["skipped"], False)
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_fail_fast_busy_paths_and_lock_cleanup(self):
+        prefix_ids = [1, 2, 3, 4]
+
+        def assert_busy(res):
+            self.assertEqual(res, {
+                "name": "room-warm",
+                "tokens": 0,
+                "bytes": 0,
+                "resident": "cache",
+                "cached_tokens": 0,
+                "prompt_tokens": len(prefix_ids),
+                "prompt_ms": 0.0,
+                "pin_ms": 0.0,
+                "preempted": 0,
+                "skipped": True,
+                "reason": "busy",
+            })
+            self.assertEqual(self.engine.calls, [])
+
+        # 1. _pin_lock already held
+        self.svc._pin_lock.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc.fifo.locked())
+        finally:
+            self.svc._pin_lock.release()
+        self._assert_locks_released(self.svc)
+
+        # 2. real_requests_pending > 0
+        self.svc.real_requests_pending = 1
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.svc.real_requests_pending = 0
+        self._assert_locks_released(self.svc)
+
+        # 3. pin_preempt already set
+        self.svc.pin_preempt.set()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.svc.pin_preempt.clear()
+        self._assert_locks_released(self.svc)
+
+        # 4. fifo already held
+        self.svc.fifo.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc._pin_lock.locked())
+        finally:
+            self.svc.fifo.release()
+        self._assert_locks_released(self.svc)
+
+        # 5. batch mode: ctl already held
+        self.engine.batch = 2
+        self.engine.ctl = threading.Lock()
+        self.engine._ctl_held = False
+        self.engine.slot_cv = threading.Condition()
+        self.engine.slot_busy = [False, False]
+        self.engine.ctl.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc._pin_lock.locked())
+            self.assertFalse(self.svc.fifo.locked())
+            self.assertFalse(self.engine._ctl_held)
+        finally:
+            self.engine.ctl.release()
+        self._assert_locks_released(self.svc, ctl=self.engine.ctl)
+
+        # 6. batch mode: slot_busy has an active slot
+        self.engine.slot_busy = [True, False]
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.engine.slot_busy = [False, False]
+        self._assert_locks_released(self.svc, ctl=self.engine.ctl)
+
+        # 7. pin_preempt arrives after status check before ensure_loaded -> does not load unloaded model
+        self.engine.batch = 0
+        real_fifo = self.svc.fifo
+
+        class PreemptOnFifoAcquire:
+            def acquire(self_lock, blocking=True):
+                ok = real_fifo.acquire(blocking=blocking)
+                if ok:
+                    self.svc.pin_preempt.set()
+                return ok
+
+            def release(self_lock):
+                real_fifo.release()
+
+        self.svc.fifo = PreemptOnFifoAcquire()
+        try:
+            with mock.patch.object(self.svc, "ensure_loaded",
+                                   side_effect=AssertionError("must not call ensure_loaded when preempted")):
+                res = self.svc.pin_prefix("room-warm", prefix_ids, resident="cache")
+            self.assertIs(res["skipped"], True)
+            self.assertEqual(res["reason"], "preempted")
+            self.assertEqual(res["preempted"], 1)
+            self.assertEqual(self.engine.calls, [])
+        finally:
+            self.svc.fifo = real_fifo
+            self.svc.pin_preempt.clear()
+        self._assert_locks_released(self.svc)
+
+        # 8. client cancel raises QueueCancelled and leaves locks released
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(QueueCancelled):
+            self.svc.pin_prefix("room-warm", prefix_ids, resident="cache", cancel=cancel)
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_mid_prefill_preemption_single_shot_no_retry(self):
+        prefix_ids = [11, 22, 33, 44]
+
+        for is_batch, clear_after in ((False, False), (True, False), (False, True)):
+            with self.subTest(is_batch=is_batch, clear_after=clear_after):
+                eng = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                ctl = None
+                if is_batch:
+                    eng.batch = 2
+                    ctl = eng.ctl = threading.Lock()
+                    eng._ctl_held = False
+                    eng.slot_cv = threading.Condition()
+                    eng.slot_busy = [False, False]
+
+                gen_calls = 0
+
+                def preempting_generate(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                    nonlocal gen_calls
+                    gen_calls += 1
+                    self.assertTrue(prefill_only)
+                    self.assertEqual(max_new, 0)
+                    svc.pin_preempt.set()
+                    self.assertTrue(cancel.is_set())
+                    if clear_after:
+                        svc.pin_preempt.clear()
+                    return
+                    yield  # pragma: no cover
+
+                eng.generate = preempting_generate
+                try:
+                    with mock.patch.object(svc, "_send_pin_cur",
+                                           side_effect=AssertionError("must not call _send_pin_cur")):
+                        res = svc.pin_prefix("room-warm", prefix_ids, resident="cache")
+                finally:
+                    svc.pin_preempt.clear()
+
+                self.assertEqual(gen_calls, 1)
+                self.assertEqual(res, {
+                    "name": "room-warm",
+                    "tokens": 0,
+                    "bytes": 0,
+                    "resident": "cache",
+                    "cached_tokens": 0,
+                    "prompt_tokens": len(prefix_ids),
+                    "prompt_ms": 0.0,
+                    "pin_ms": 0.0,
+                    "preempted": 1,
+                    "skipped": True,
+                    "reason": "preempted",
+                })
+                self._assert_locks_released(svc, ctl=ctl)
+
+    def test_http_cache_warm_usage_streaming_and_non_streaming(self):
+        room_sys = "Dynamic room prompt with workspace context."
+
+        # Non-streaming warm (prefill_only omitted, max_tokens=16 -> still prefill_only, no decode)
+        st, r1 = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-room-warm", "resident": "cache"},
+        })
+        self.assertEqual(st, 200, r1)
+        self.assertEqual(r1["choices"][0]["message"]["content"], "")
+        self.assertEqual(r1["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(r1["usage"]["completion_tokens"], 0)
+        warmed_tokens = r1["strata_pin"]["tokens"]
+        self.assertGreater(warmed_tokens, 0)
+        self.assertEqual(r1["usage"]["prompt_tokens"], warmed_tokens)
+        self.assertEqual(r1["usage"]["total_tokens"], warmed_tokens)
+        self.assertEqual(r1["strata_pin"]["resident"], "cache")
+        self.assertEqual(r1["strata_pin"]["pin_ms"], 0.0)
+        self.assertIs(r1["strata_pin"]["skipped"], False)
+        self.assertEqual(self.engine.pins, {})
+        self.assertFalse((Path(self.dir.name) / "strata-m.pins").exists())
+
+        # Follow-up interactive request reuses the warmed prefix from live cache
+        st, chat = self.post({
+            "model": "x", "max_tokens": 8,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "real user message"}],
+        })
+        self.assertEqual(st, 200, chat)
+        self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"], warmed_tokens)
+
+        # prefill_only=False with resident="cache" returns HTTP 400
+        st, bad = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "hi"}],
+            "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": False},
+        })
+        self.assertEqual(st, 400, bad)
+
+        # Non-streaming skipped when busy -> HTTP 200 with zeroed usage
+        self.svc.real_requests_pending = 1
+        try:
+            st, r_skip = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": room_sys},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+            })
+        finally:
+            self.svc.real_requests_pending = 0
+        self.assertEqual(st, 200, r_skip)
+        self.assertEqual(r_skip["usage"], {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        })
+        self.assertIs(r_skip["strata_pin"]["skipped"], True)
+        self.assertEqual(r_skip["strata_pin"]["reason"], "busy")
+        self.assertEqual(r_skip["strata_pin"]["tokens"], 0)
+        self.assertEqual(r_skip["strata_pin"]["prompt_tokens"], warmed_tokens)
+
+        # Streaming (with and without stream_options.include_usage): warmed vs skipped usage
+        for include_usage in (False, True):
+            extra = {"stream_options": {"include_usage": True}} if include_usage else {}
+            raw_ok, evs_ok = self.post_sse({
+                "model": "x", "max_tokens": 1, "stream": True, **extra,
+                "messages": [{"role": "system", "content": room_sys}],
+                "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+            })
+            self.assertIn("data: [DONE]", raw_ok)
+            usage_ok = next(e["usage"] for e in evs_ok if e.get("usage") is not None)
+            pin_ok = next(e["strata_pin"] for e in evs_ok if e.get("strata_pin") is not None)
+            self.assertEqual(usage_ok["prompt_tokens"], warmed_tokens)
+            self.assertEqual(usage_ok["total_tokens"], warmed_tokens)
+            self.assertIs(pin_ok["skipped"], False)
+
+            self.svc.real_requests_pending = 1
+            try:
+                raw_sk, evs_sk = self.post_sse({
+                    "model": "x", "max_tokens": 1, "stream": True, **extra,
+                    "messages": [{"role": "system", "content": room_sys}],
+                    "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+                })
+            finally:
+                self.svc.real_requests_pending = 0
+            self.assertIn("data: [DONE]", raw_sk)
+            usage_sk = next(e["usage"] for e in evs_sk if e.get("usage") is not None)
+            pin_sk = next(e["strata_pin"] for e in evs_sk if e.get("strata_pin") is not None)
+            self.assertEqual(usage_sk, {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertIs(pin_sk["skipped"], True)
+            self.assertEqual(pin_sk["reason"], "busy")
+
+    def test_http_cache_warm_preempted_mid_prefill_skips_without_retry(self):
+        slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)
+        svc = Service(slow, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        results = {}
+
+        def run_warmup():
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "x", "max_tokens": 1,
+                    "messages": [{"role": "system", "content": "Long room prefix for ephemeral cache warm."}],
+                    "strata_pin": {"name": "room-preempt", "resident": "cache", "prefill_only": True},
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                results["warm"] = json.loads(r.read())
+
+        try:
+            t = threading.Thread(target=run_warmup, daemon=True)
+            t.start()
+            self.assertTrue(slow.started_prefill.wait(timeout=5))
+            req_real = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({"model": "x", "max_tokens": 16,
+                                 "messages": [{"role": "user", "content": "urgent interactive"}]}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_real, timeout=30) as r:
+                results["real"] = json.loads(r.read())
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(results["real"]["choices"][0]["message"]["content"], "ok")
+            warm = results["warm"]
+            self.assertEqual(warm["strata_pin"]["resident"], "cache")
+            self.assertIs(warm["strata_pin"]["skipped"], True)
+            self.assertEqual(warm["strata_pin"]["reason"], "preempted")
+            self.assertEqual(warm["strata_pin"]["preempted"], 1)
+            self.assertEqual(warm["strata_pin"]["tokens"], 0)
+            self.assertEqual(warm["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertEqual(slow.pins, {})
+            prefill_calls = [c for c in slow.calls if c[2] is True]
+            self.assertEqual(len(prefill_calls), 1)
+            self._assert_locks_released(svc)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_http_cache_warm_unloaded_engine_skips_without_loading(self):
+        self.engine.alive = lambda: False
+        self.engine.max_context = 0
+        sentinel_ts = 12345.0
+        self.svc.last_request_at = sentinel_ts
+        load_spy = mock.Mock(side_effect=AssertionError("must not call svc.load() for resident='cache'"))
+        ensure_spy = mock.Mock(side_effect=AssertionError("must not call svc.ensure_loaded() for resident='cache'"))
+        prepare_spy = mock.Mock(side_effect=AssertionError("must not call svc.prepare() when unloaded"))
+        with mock.patch.object(self.svc, "load", load_spy), \
+                mock.patch.object(self.svc, "ensure_loaded", ensure_spy), \
+                mock.patch.object(self.svc, "prepare", prepare_spy):
+            # Non-streaming
+            st, body = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": "Room system prompt."},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-unloaded", "resident": "cache"},
+            })
+            self.assertEqual(st, 200, body)
+            self.assertEqual(body["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertEqual(body["strata_pin"], {
+                "name": "room-unloaded",
+                "tokens": 0,
+                "bytes": 0,
+                "resident": "cache",
+                "cached_tokens": 0,
+                "prompt_tokens": 0,
+                "prompt_ms": 0.0,
+                "pin_ms": 0.0,
+                "preempted": 0,
+                "skipped": True,
+                "reason": "unloaded",
+            })
+
+            # Streaming (with and without stream_options.include_usage)
+            for include_usage in (False, True):
+                extra = {"stream_options": {"include_usage": True}} if include_usage else {}
+                raw, evs = self.post_sse({
+                    "model": "x", "max_tokens": 1, "stream": True, **extra,
+                    "messages": [{"role": "system", "content": "Room system prompt."}],
+                    "strata_pin": {"name": "room-unloaded-sse", "resident": "cache"},
+                })
+                self.assertIn("data: [DONE]", raw)
+                usage = next(e["usage"] for e in evs if e.get("usage") is not None)
+                pin = next(e["strata_pin"] for e in evs if e.get("strata_pin") is not None)
+                self.assertEqual(usage, {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                })
+                self.assertIs(pin["skipped"], True)
+                self.assertEqual(pin["reason"], "unloaded")
+                self.assertEqual(pin["prompt_tokens"], 0)
+
+        self.assertEqual(load_spy.call_count, 0)
+        self.assertEqual(ensure_spy.call_count, 0)
+        self.assertEqual(prepare_spy.call_count, 0)
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.svc.last_request_at, sentinel_ts)
+        self._assert_locks_released(self.svc)
+
+    def test_http_cache_warm_starting_engine_skips_busy_without_503(self):
+        self.engine.starting = True
+        self.engine.alive = lambda: False
+        self.engine.max_context = 0
+        with mock.patch.object(self.svc, "load", side_effect=AssertionError("must not call svc.load()")), \
+                mock.patch.object(self.svc, "ensure_loaded",
+                                  side_effect=AssertionError("must not call svc.ensure_loaded()")):
+            st, body = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": "Room system prompt."},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-starting", "resident": "cache"},
+            })
+            self.assertEqual(st, 200, body)
+            self.assertIs(body["strata_pin"]["skipped"], True)
+            self.assertEqual(body["strata_pin"]["reason"], "busy")
+            self.assertEqual(body["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+
+            raw, evs = self.post_sse({
+                "model": "x", "max_tokens": 1, "stream": True,
+                "messages": [{"role": "system", "content": "Room system prompt."}],
+                "strata_pin": {"name": "room-starting-sse", "resident": "cache"},
+            })
+            self.assertIn("data: [DONE]", raw)
+            pin = next(e["strata_pin"] for e in evs if e.get("strata_pin") is not None)
+            usage = next(e["usage"] for e in evs if e.get("usage") is not None)
+            self.assertIs(pin["skipped"], True)
+            self.assertEqual(pin["reason"], "busy")
+            self.assertEqual(usage["prompt_tokens"], 0)
+        self.assertEqual(self.engine.calls, [])
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_unloaded_skips_without_ensure_loaded(self):
+        prefix_ids = [10, 20, 30, 40]
+        self.engine.alive = lambda: False
+        with mock.patch.object(self.svc, "ensure_loaded",
+                               side_effect=AssertionError("must not call ensure_loaded for resident='cache'")):
+            res = self.svc.pin_prefix("room-unloaded", prefix_ids, resident="cache")
+        self.assertEqual(res, {
+            "name": "room-unloaded",
+            "tokens": 0,
+            "bytes": 0,
+            "resident": "cache",
+            "cached_tokens": 0,
+            "prompt_tokens": len(prefix_ids),
+            "prompt_ms": 0.0,
+            "pin_ms": 0.0,
+            "preempted": 0,
+            "skipped": True,
+            "reason": "unloaded",
+        })
+        self.assertEqual(self.engine.calls, [])
+        self._assert_locks_released(self.svc)
+
+    def test_resolve_pin_prefix_falls_back_to_system_turn_end_when_template_rejects_system_only(self):
+        messages = [
+            {"role": "system", "content": "Static system rules for template fallback."},
+            {"role": "user", "content": "hello"},
+        ]
+        ids = self.svc.encode_prompt(messages, None, {})
+        expected_end = self.svc._system_turn_end(ids)
+        self.assertIsNotNone(expected_end)
+        self.assertGreater(expected_end, 0)
+        self.assertLess(expected_end, len(ids))
+
+        with mock.patch.object(self.svc, "_head_prefix_ids",
+                               side_effect=ValueError("No user query found in messages.")):
+            prefix_ids = self.svc.resolve_pin_prefix(messages, None, {}, ids, anchor=None)
+        self.assertEqual(prefix_ids, list(ids[:expected_end]))

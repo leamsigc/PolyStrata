@@ -39,6 +39,8 @@ int64_t of_layer(const MetaValue& v, int il) {
 void Kolibri1::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     n_full_ = 0;
+    n_swa_ = 0;
+    swa_wm_.clear();
 }
 
 void Kolibri1::load_geometry() {
@@ -130,6 +132,11 @@ void Kolibri1::load_layer(int il) {
 void Kolibri1::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
+    int n_swa = 0;
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].swa) ++n_swa;
+    n_swa_ = n_swa;
+    swa_wm_.ensure(std::max<int>({opt_.batch + 1, bound_ + 1, 1}));
     const size_t row = (size_t) n_kv_ * head_dim_;                               // codes, or fp16 values
     const size_t scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);  // a q8_0 row's scales
     if (q8()) {
@@ -328,16 +335,10 @@ size_t Kolibri1::extra_bytes() const {
     return b;
 }
 
-// A window layer's rows, which are no recurrent state here, so straight in, after the window layers before it.
-void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
-    if (!blocks_[(size_t) il].swa) return;
+void Kolibri1::save_ring(const Block& B, int64_t pos, uint8_t*& dst) {
     const size_t codes = (size_t) n_kv_ * head_dim_,
                  scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
-    const size_t part = 2 * (size_t) keep_ * (q8() ? codes + scales : codes * sizeof(uint16_t));
-    for (int j = 0; j < il; ++j)
-        if (blocks_[(size_t) j].swa) dst += part;
-    const Block& B = blocks_[(size_t) il];
-    const auto save_ring = [&](const uint8_t* cache, size_t row) {
+    const auto copy_ring = [&](const uint8_t* cache, size_t row) {
         std::memset(dst, 0, (size_t) keep_ * row);   // the places of positions before the sequence's start
         window_runs(pos, [&](size_t slot, size_t at, size_t m) {
             ck(cudaMemcpyAsync(dst + slot * row, cache + at * row, m * row, cudaMemcpyDeviceToHost, cs(st_)),
@@ -346,22 +347,66 @@ void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
         dst += (size_t) keep_ * row;
     };
     if (q8()) {
-        save_ring((const uint8_t*) B.k_codes, codes);
-        save_ring((const uint8_t*) B.k_scales, scales);
-        save_ring((const uint8_t*) B.v_codes, codes);
-        save_ring((const uint8_t*) B.v_scales, scales);
+        copy_ring((const uint8_t*) B.k_codes, codes);
+        copy_ring((const uint8_t*) B.k_scales, scales);
+        copy_ring((const uint8_t*) B.v_codes, codes);
+        copy_ring((const uint8_t*) B.v_scales, scales);
         return;
     }
-    save_ring((const uint8_t*) B.keys, codes * sizeof(uint16_t));
-    save_ring((const uint8_t*) B.vals, codes * sizeof(uint16_t));
+    copy_ring((const uint8_t*) B.keys, codes * sizeof(uint16_t));
+    copy_ring((const uint8_t*) B.vals, codes * sizeof(uint16_t));
 }
 
-void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
+// A window layer's rows, which are no recurrent state here, so straight in, after the window layers before it.
+void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
+    if (!blocks_[(size_t) il].swa) return;
     const size_t codes = (size_t) n_kv_ * head_dim_,
                  scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t part = 2 * (size_t) keep_ * (q8() ? codes + scales : codes * sizeof(uint16_t));
+    for (int j = 0; j < il; ++j)
+        if (blocks_[(size_t) j].swa) dst += part;
+    save_ring(blocks_[(size_t) il], pos, dst);
+}
+
+// The window layers' rows alone, as restore_extra_only() / load_extra() read them back: what burst_window() saves
+// before a burst and puts back when not all guesses are accepted.
+void Kolibri1::save_extra_only(uint8_t* dst) {
+    if (!dst || n_swa_ <= 0 || keep_ <= 0) return;
+    for (const Block& B : blocks_)
+        if (B.swa) save_ring(B, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Kolibri1::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
+int64_t Kolibri1::live_trim_floor() const {
+    int64_t local = INT64_MAX;
+    if (state_n_ == 0 && !draft_) {
+        local = (ring_ <= 0 || n_swa_ <= 0) ? (card_state_bytes() == 0 ? 0 : INT64_MAX)
+                                            : swa_wm_.floor(bound_, keep_);
+    }
+    return next_ ? std::max(local, next_->live_trim_floor()) : local;
+}
+
+void Kolibri1::on_reset() { swa_wm_.reset(bound_); }
+
+void Kolibri1::on_copy_seq(int from, int to) { swa_wm_.copy(to, from); }
+
+void Kolibri1::on_seq_write(int seq, int64_t end_pos) {
+    if (n_swa_ > 0) swa_wm_.note_write(seq, end_pos, ring_);
+}
+
+void Kolibri1::restore_extra_only(const uint8_t* src, int64_t pos) {
+    if (!src) return;
+    const size_t codes = (size_t) n_kv_ * head_dim_,
+                 scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    bool copied = false;
     const auto load_ring = [&](uint8_t* cache, size_t row) {
         window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-            ck(cudaMemcpy(cache + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice), "load state");
+            h2d(cache + at * row, src + slot * row, m * row);
+            copied = true;
         });
         src += (size_t) keep_ * row;
     };
@@ -377,6 +422,19 @@ void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, codes * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, codes * sizeof(uint16_t));
     }
+    if (copied) sync_st("load state");
+}
+
+void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ <= 0 || n_swa_ <= 0) return;
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        return;
+    }
+    restore_extra_only(src, pos);
+    if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }
 
 // n tokens' rows from position `pos` into a layer's cache.  A ring's rows may end and go on from its start.  A
@@ -403,19 +461,25 @@ void Kolibri1::store_q8(const float* x, int8_t* codes, uint16_t* scales, const B
 
 // Queries and keys are normed a head and, in a window layer, turned by the position; the values are normed
 // without weights and go as they come.
-void Kolibri1::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);   // step(): every row in its own sequence
+void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);   // step(): every row in its own sequence
     const float scale = 1.f / std::sqrt((float) head_dim_);   // llama.cpp's kq_scale
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
     const long long* rot = at ? at + 1 : nullptr;   // and the turn each of them is given, read there too
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, B.n_rot, theta_scale_, pos, n, rms_eps_,
-                   st_, nullptr, nullptr, 1, rot);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, B.n_rot, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, rot);
-    lin(B.wv, xn_, v_, n, xq_);   // the values are not normed: the full layers have no position, and their queries
-                                   // and keys have no turn there either (n_rot is 0)
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, B.n_rot, theta_scale_, pos, n, rms_eps_,
+                       st_, nullptr, nullptr, 1, rot);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, B.n_rot, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, rot);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);   // the values are not normed: the full layers have no position, and their queries
+                                             // and keys have no turn there either (n_rot is 0)
+    }
     const bool is_q8 = q8();
     if (is_q8) {
         store_q8(k_, B.k_codes, B.k_scales, B, pos, n);
@@ -451,11 +515,17 @@ void Kolibri1::attn(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence and past its pictures: the products for all of them at once, and a row at
 // a time the turn (it takes one position and counts on from it), the stored keys and values and the attention, in
 // the row's sequence.
-void Kolibri1::attn_rows(Block& B, int n) {
+void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    lin(B.wv, xn_, v_, n, xq_);
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);
+    }
     const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
     const bool is_q8 = q8();
@@ -498,16 +568,36 @@ void Kolibri1::attn_rows(Block& B, int n) {
 // A layer from its input to its router's copy.  A norm and its quantization are one launch, and so are the
 // attention's sum into the residual and the next norm.  A prompt batch's MoE (moe_rows) does its own routing.
 void Kolibri1::layer_head(Layer& L, int il, int n) {
-    const int threads = sum_threads(n_embd_);
-    kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    attn(blocks_[(size_t) il], pos_, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        attn(blocks_[(size_t) il], pos_, n, attn_xq, attn_half);
+    }
     rms_norm(ao_, fp(blocks_[(size_t) il].post_attn), cur_, n_embd_, n, rms_eps_, st_);
     dbg("attn", il, cur_, n_embd_);
     // the sandwich norm the attention's output has joined the residual under
-    kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool ffn_half = false;
+            (void) norm_proj_in(r_, cur_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
+        moe_router(L, n);
+    }
 }
 
 // The shared expert's output and the routed experts' sum, normed, go into the residual.
@@ -522,10 +612,9 @@ void Kolibri1::output_rows(int first, int rows, float* h) {
 
 // The shared expert: ungated, beside the routed ones, and its output is where their sum starts.
 void Kolibri1::moe_shared(const Layer& L, int il, int n) {
-    lin(L.sh_gate, xn_, g_, n, xq_);
-    lin(L.sh_up, xn_, u_, n, xq_);
-    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-    lin(L.sh_down, h_, fo_, n);
+    const void* const xq_in = n >= kStageRows ? nullptr : xq_;
+    dense_ffn_fused(L.sh_gate, L.sh_up, L.sh_down, xn_, xq_in, false, fo_, n, /*gelu=*/false,
+                    clamp_shexp_[(size_t) il]);
 }
 
 // What ggml's MoE graph does for this model: the n_used largest of the scores and the selection bias are picked,
@@ -555,8 +644,8 @@ void Kolibri1::route(int il, const float* logits, int32_t, int* ids, float* w, f
 
 bool Kolibri1::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, kGateSigmoidLogitAdd, 1.f, fp(B.probs_b_dev), nullptr,
-               /*norm*/ false, /*w_scale*/ 0.f, ids, w, st_);
+    route_rows_card(n, kGateSigmoidLogitAdd, 1.f, fp(B.probs_b_dev), nullptr,
+                    /*norm*/ false, /*w_scale*/ 0.f, ids, w);
     return true;
 }
 

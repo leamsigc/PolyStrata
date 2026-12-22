@@ -1,0 +1,2 @@
+[strata] 2026-12-07 00:44:57 engine started: <engine>/strata-inkling --serve --native <model> --max-context 65536 --vram-experts-gb 15.68 --draft off
+[ink-hip] SWA KV ring 1536 positions (window 1024, forward_batch span cap 512)

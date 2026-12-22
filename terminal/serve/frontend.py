@@ -1120,6 +1120,291 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 
+def _is_ephemeral_cache_control(obj) -> bool:
+    return isinstance(obj, dict) and obj.get("type") == "ephemeral"
+
+
+def anthropic_cache_breakpoints(req: dict, messages: list[dict], has_tools: bool = True) -> list[dict]:
+    """Scan an Anthropic /v1/messages request for explicit `cache_control: {"type": "ephemeral", ...}` markers
+    and map them onto the converted `messages` list produced by `anthropic_to_messages(req)`.
+
+    Returns a deduplicated order-preserving list of breakpoint specs:
+      * `{"kind": "tools_end"}` - end of leading tool definitions (before dynamic system text)
+      * `{"kind": "system_end"}` - end of leading system/tools turn
+      * `{"kind": "messages", "messages": k}` - end of converted `messages[:k]`
+      * `{"kind": "message_chars", "message": idx, "chars": char_end}` - mid-message text boundary in `messages[idx]`
+    Malformed/non-dict fields and image messages are skipped cleanly without raising.
+    """
+    if not isinstance(req, dict) or not isinstance(messages, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple] = set()
+
+    def emit(bp: dict) -> None:
+        key = tuple(sorted(bp.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(bp)
+
+    def maybe_list(val):
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                return None
+        return val if isinstance(val, list) else None
+
+    # 1. Top-level tools (ignore deferred tools, which are not rendered in the leading tool list;
+    # skip emitting tools_end when tools were suppressed e.g. tool_choice={"type": "none"}).
+    has_tools = has_tools and tool_choice_of(req.get("tool_choice"))[0] != "none"
+    raw_tools = maybe_list(req.get("tools")) or []
+    shown: set[str] = set()
+    callable_defs: dict[str, dict] = {}
+    for t in raw_tools:
+        if not isinstance(t, dict):
+            continue
+        name = t.get("name")
+        if isinstance(name, str) and name:
+            callable_defs.setdefault(name, t)
+            if not t.get("defer_loading"):
+                shown.add(name)
+        if has_tools and not t.get("defer_loading") and _is_ephemeral_cache_control(t.get("cache_control")):
+            emit({"kind": "tools_end"})
+
+    # 2. Top-level system blocks (matching _text_of + pin_billing_stamp; handles _env_to_user shift if enabled)
+    system = req.get("system")
+    has_sys_msg = bool(system)
+    if isinstance(system, list):
+        sys_blocks: list[tuple[str, bool]] = []
+        for part in system:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in TEXT_PARTS:
+                txt = part.get("text", "")
+                if not isinstance(txt, str):
+                    continue
+            elif kind == "refusal":
+                txt = part.get("refusal") or ""
+                if not isinstance(txt, str):
+                    continue
+            else:
+                continue
+            sys_blocks.append((txt, _is_ephemeral_cache_control(part.get("cache_control"))))
+        raw_sys = "".join(t for t, _ in sys_blocks)
+        total_sys = len(raw_sys)
+        conv_sys = (messages[0].get("content")
+                    if (messages and isinstance(messages[0], dict) and messages[0].get("role") == "system"
+                        and isinstance(messages[0].get("content"), str))
+                    else None)
+        env_span: tuple[int, int] | None = None
+        if conv_sys is not None and len(conv_sys) != total_sys:
+            pinned = pin_billing_stamp(raw_sys)
+            m_env = _ENV_BLOCK.search(pinned)
+            if m_env is not None and pinned[:m_env.start()] + pinned[m_env.end():] == conv_sys:
+                env_span = (m_env.start(), m_env.end())
+        offset = 0
+        for txt, has_cc in sys_blocks:
+            offset += len(txt)
+            if not has_cc or offset <= 0:
+                continue
+            if offset == total_sys:
+                emit({"kind": "system_end"})
+            elif conv_sys is not None:
+                if len(conv_sys) == total_sys:
+                    emit({"kind": "message_chars", "message": 0, "chars": offset})
+                elif env_span is not None:
+                    rs, re_ = env_span
+                    adj = offset if offset <= rs else (offset - (re_ - rs) if offset >= re_ else rs)
+                    if adj == len(conv_sys) and adj > 0:
+                        emit({"kind": "system_end"})
+                    elif 0 < adj < len(conv_sys):
+                        emit({"kind": "message_chars", "message": 0, "chars": adj})
+
+    # 3. Messages: trace anthropic_to_messages conversion onto converted `messages`
+    raw_messages = maybe_list(req.get("messages"))
+    if raw_messages is None:
+        return out
+    conv_idx = 1 if has_sys_msg else 0
+    if has_sys_msg and (not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system"):
+        return out
+    for m in raw_messages:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        c = m.get("content")
+        for b in c if isinstance(c, list) else ():
+            if isinstance(b, dict) and b.get("type") == "tool_addition":
+                d = _tool_addition(b)
+                if d is not None:
+                    callable_defs.setdefault(d["name"], d)
+
+    for m in raw_messages:
+        if not isinstance(m, dict):
+            break
+        role = m.get("role")
+        raw_content = m.get("content")
+        if isinstance(raw_content, str):
+            if conv_idx >= len(messages) or not isinstance(messages[conv_idx], dict):
+                break
+            expected_role = "user" if role == "system" and conv_idx > 0 else role
+            if messages[conv_idx].get("role") != expected_role:
+                break
+            conv_idx += 1
+            continue
+        if raw_content is None:
+            continue
+        if not isinstance(raw_content, list):
+            break
+        if role == "user" and _has_image(raw_content) and not any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in raw_content):
+            if (conv_idx >= len(messages) or not isinstance(messages[conv_idx], dict)
+                    or messages[conv_idx].get("role") != "user"):
+                break
+            conv_idx += 1
+            continue
+
+        tool_results: list[tuple[dict, bool]] = []
+        trailing_events: list[tuple[str, int, bool]] = []
+        text_segments: list[str] = []
+        has_calls = False
+        has_reasoning = False
+        has_img_parts = False
+        has_parts = False
+        for block in raw_content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            has_cc = _is_ephemeral_cache_control(block.get("cache_control"))
+            if kind == "text":
+                t = block.get("text", "")
+                if isinstance(t, str):
+                    text_segments.append(t)
+                    has_parts = True
+                    trailing_events.append(("text", len(t), has_cc))
+            elif kind == "refusal":
+                t = block.get("refusal") or ""
+                if isinstance(t, str):
+                    text_segments.append(t)
+                    has_parts = True
+                    trailing_events.append(("text", len(t), has_cc))
+            elif kind in IMAGE_PARTS:
+                has_img_parts = True
+                has_parts = True
+            elif kind == "thinking":
+                if isinstance(block.get("thinking", ""), str):
+                    has_reasoning = True
+                    trailing_events.append(("thinking", 0, has_cc))
+            elif kind == "tool_addition":
+                d = _tool_addition(block)
+                if d is not None and role == "system" and d["name"] not in shown:
+                    shown.add(d["name"])
+                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs.get(d["name"], d)),
+                                                      ensure_ascii=False) + "\n</tools>")
+                    text_segments.append(added)
+                    has_parts = True
+                    trailing_events.append(("text", len(added), has_cc))
+            elif kind == "tool_use":
+                has_calls = True
+                trailing_events.append(("tool_use", 0, has_cc))
+            elif kind == "tool_result":
+                tool_results.append((block, has_cc))
+
+        n_tr = len(tool_results)
+        has_trailing = bool(text_segments or has_calls or has_reasoning or has_parts)
+        n_prod = n_tr + (1 if has_trailing else 0)
+        if conv_idx + n_prod > len(messages):
+            break
+        tool_start = conv_idx
+        tool_end = conv_idx + n_tr
+        if any(not isinstance(messages[k], dict) or messages[k].get("role") != "tool"
+               for k in range(tool_start, tool_end)):
+            break
+        trailing_idx = tool_end
+        if has_trailing:
+            expected_role = "user" if role == "system" and trailing_idx > 0 else role
+            if not isinstance(messages[trailing_idx], dict) or messages[trailing_idx].get("role") != expected_role:
+                break
+
+        # Emit breakpoints for tool_result blocks
+        for tr_i, (tr_blk, tr_cc) in enumerate(tool_results):
+            if tr_cc:
+                if tr_i == n_tr - 1:
+                    pos = tool_end - 1
+                else:
+                    uid = tr_blk.get("tool_use_id")
+                    matches = ([k for k in range(tool_start, tool_end)
+                                if uid and messages[k].get("tool_call_id") == uid]
+                               if isinstance(uid, str) and uid else [])
+                    pos = matches[0] if len(matches) == 1 else (tool_start + tr_i)
+                if not isinstance(messages[pos].get("content"), list):
+                    emit({"kind": "messages", "messages": pos + 1})
+            elif isinstance(tr_blk.get("content"), list):
+                # Support cache_control on a sub-block inside tool_result.content
+                uid = tr_blk.get("tool_use_id")
+                matches = ([k for k in range(tool_start, tool_end)
+                            if uid and messages[k].get("tool_call_id") == uid]
+                           if isinstance(uid, str) and uid else [])
+                pos = matches[0] if len(matches) == 1 else (tool_start + tr_i)
+                conv_tr = messages[pos].get("content")
+                if isinstance(conv_tr, str):
+                    sub_blocks = []
+                    for sb in tr_blk["content"]:
+                        if not isinstance(sb, dict):
+                            continue
+                        sk = sb.get("type")
+                        if sk in TEXT_PARTS and isinstance(sb.get("text", ""), str):
+                            sub_blocks.append((sb.get("text", ""), _is_ephemeral_cache_control(sb.get("cache_control"))))
+                        elif sk == "refusal" and isinstance(sb.get("refusal") or "", str):
+                            sub_blocks.append((sb.get("refusal") or "", _is_ephemeral_cache_control(sb.get("cache_control"))))
+                    raw_sub = "".join(t for t, _ in sub_blocks)
+                    sub_off = 0
+                    for t, s_cc in sub_blocks:
+                        sub_off += len(t)
+                        if not s_cc or sub_off <= 0:
+                            continue
+                        if sub_off == len(raw_sub) and raw_sub == conv_tr:
+                            emit({"kind": "messages", "messages": pos + 1})
+                        elif raw_sub == conv_tr and 0 < sub_off < len(conv_tr):
+                            emit({"kind": "message_chars", "message": pos, "chars": sub_off})
+
+        # Emit breakpoints for the trailing message
+        if has_trailing and not has_img_parts and not isinstance(messages[trailing_idx].get("content"), list):
+            raw_text = "".join(text_segments)
+            total_text = len(raw_text)
+            conv_text = messages[trailing_idx].get("content")
+            text_shift: int | None = None
+            if isinstance(conv_text, str):
+                if conv_text == raw_text:
+                    text_shift = 0
+                elif raw_text and conv_text.endswith(raw_text):
+                    text_shift = len(conv_text) - len(raw_text)
+            total_calls = sum(1 for k, _, _ in trailing_events if k == "tool_use")
+            cum_chars = 0
+            seen_calls = 0
+            for ev_kind, ev_len, ev_cc in trailing_events:
+                if ev_kind == "text":
+                    cum_chars += ev_len
+                    if not ev_cc:
+                        continue
+                    if cum_chars == total_text and not has_calls:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+                    elif cum_chars > 0 and text_shift is not None and isinstance(conv_text, str):
+                        char_end = text_shift + cum_chars
+                        if 0 < char_end <= len(conv_text):
+                            emit({"kind": "message_chars", "message": trailing_idx, "chars": char_end})
+                elif ev_kind == "tool_use":
+                    seen_calls += 1
+                    if ev_cc and seen_calls == total_calls:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+                elif ev_kind == "thinking":
+                    if ev_cc and not has_calls and total_text == 0:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+
+        conv_idx += n_prod
+
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ output parser
 @dataclass
 class ToolCall:
@@ -1477,6 +1762,40 @@ def opener_at(s: str, names=None, final: bool = False):
     return None
 
 
+def _is_undeclared_wrapper(rest: str, pname: str | None, props, unset, final: bool = True, max_depth: int = 4):
+    """Schema-guided detection of an undeclared parameter wrapper such as
+    `<parameter=bash>\\n<parameter=command>...</parameter>\\n</parameter>`.
+
+    Returns True when `pname` is an undeclared parameter whose body immediately opens a declared unset parameter
+    (directly or through up to `max_depth` nested undeclared openers), "pending" while streaming if more bytes are
+    needed to decide, or False otherwise.
+    """
+    if not props or (pname is not None and pname in props) or not unset:
+        return False
+    cur = rest
+    for _ in range(max_depth):
+        inner = cur.lstrip()
+        if not inner:
+            return "pending" if not final else False
+        if inner.startswith((FUNC_END, CALL_END, PARAM_END)):
+            return False
+        inner_got = opener_at(inner, unset, final=final)
+        if inner_got == "pending":
+            return "pending"
+        if inner_got is None:
+            if not final and (PARAM_START.startswith(inner) or "<parameter name=".startswith(inner)):
+                return "pending"
+            return False
+        inner_name, inner_len, inner_inline = inner_got
+        if inner_name in unset:
+            return True
+        if (inner_name is None or inner_name not in props) and inner_inline is None:
+            cur = inner[inner_len:]
+            continue
+        return False
+    return False
+
+
 def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
     """Where a tool call's body ends (#210): the `</tool_call>` after the call's own `</function>`, found by walking
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
@@ -1495,6 +1814,9 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
         rest = text[pos:]
         s = rest.lstrip()
         pos += len(rest) - len(s)
+        if names and s.startswith(PARAM_END):
+            pos += len(PARAM_END)
+            continue
         # #6032 R2-R5 (recover, the tool's names known): every opener as parse_tool_call reads it - a damaged one, an
         # element, the colon form, one cut before its `>` - so the walk never runs one call's end into the next call
         got = opener_at(s, set(names) - seen, final) if names and not s.startswith(FUNC_END) else None
@@ -1516,6 +1838,12 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             pos = gt + 1 + end + close_len(text[gt + 1:], end)
         elif got is not None:                                 # #6032 R2 / R4 / R5: any opener, an element too
             pname, length, _ = got
+            wrap = _is_undeclared_wrapper(text[pos + length:], pname, names, set(names) - seen, final=final)
+            if wrap == "pending":
+                return -1
+            if wrap is True:
+                pos += length
+                continue
             closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
             end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
                             names=set(names) - seen - {pname}, closer=closer)
@@ -1529,7 +1857,8 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             if s.startswith(CALL_END):
                 return pos + len(FUNC_END) + len(rest) - len(s)
             return -1 if CALL_END.startswith(s) else text.find(CALL_END, pos)
-        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s) or (
+                not final and names and PARAM_END.startswith(s)):
             return -1
         else:
             return text.find(CALL_END, pos)
@@ -1931,6 +2260,9 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         # counts (opener_at); anything else is skipped to the next `<parameter=`, as before
         unset = {n for n in props if n not in args} if recover else None
         s = rest.lstrip()
+        if recover and s.startswith(PARAM_END):
+            rest = s[len(PARAM_END):]
+            continue
         got = opener_at(s, unset, final=True) if (recover and not s.startswith(PARAM_START)) else None
         if got is None:
             if "<parameter=" not in rest:
@@ -1942,6 +2274,9 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
                 got = (param_name(rest[len(PARAM_START):rest.index(">")], props), rest.index(">") + 1, None)
             s = rest
         pname, length, inline = got
+        if recover and inline is None and _is_undeclared_wrapper(s[length:], pname, props, unset, final=True) is True:
+            rest = s[length:]
+            continue
         openers += 1
         dropped += pname is None
         closer = "</%s>" % pname if recover and pname and s.startswith("<%s>" % pname) else None   # #6032 R4: an element
@@ -2242,7 +2577,9 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
+        self.plain_content = bool(plain_content)
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -2268,7 +2605,7 @@ class OutputParser:
         # answers follow their end tag at once ('say "Paris."</think>Paris', '"yes"</think>"yes"'), so there every
         # end tag ends the reasoning (Qwen4 also emits </think> as a control token).
         self.compact_think = compact_think
-        self.quotes_end = call_format == "function" and not compact_think
+        self.quotes_end = call_format == "function" and not compact_think and not plain_content
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
@@ -2619,10 +2956,22 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
+            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
+            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
+            return False
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
+            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
+            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now = self.line, self.ticks
+            self._restore(snap)
+            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")
@@ -2830,6 +3179,9 @@ class OutputParser:
                 stripped = rest.lstrip()
                 self.sp += len(rest) - len(stripped)
                 got = None
+                if self.recover and stripped.startswith(PARAM_END):
+                    self.sp += len(PARAM_END)
+                    continue
                 if self.recover and stripped.startswith("{") and not self.sset:
                     # #6022: `<function=T>{"k": v}</function>`: the JSON object is the call's arguments (as parse_tool_call reads it), held until whole
                     props = ((self.schemas.get(self.scall.name) or {}).get("parameters") or {}).get("properties") or {}
@@ -2876,6 +3228,14 @@ class OutputParser:
                             return out
                         got = (param_name(stripped[11:b], self.sdeclared), b + 1, None)  # #6032 R1: as parse_tool_call names it
                     pname, length, inline = got
+                    if self.recover and inline is None:
+                        wrap = _is_undeclared_wrapper(stripped[length:], pname, self.sdeclared,
+                                                      set(self.sdeclared) - self.sset, final=self._final)
+                        if wrap == "pending":
+                            return out
+                        if wrap is True:
+                            self.sp += length
+                            continue
                     self.sp += length
                     self.sraw_pname = pname
                     self.spname = pname
@@ -3081,8 +3441,32 @@ class OutputParser:
             return bool(parts or self._line_blocks)
         return bool(self.line)
 
+    def fast_path_ok(self, field: str) -> bool:
+        """True when OutputParser is in clean plain streaming mode for `field` ('content' or 'reasoning_content')."""
+        if type(self) is not OutputParser or self._held or self.buf or self.pending:
+            return False
+        if field == "reasoning_content":
+            return self.state == "reasoning" and not self._think_lead
+        if field == "content":
+            if self.plain_content:
+                return self.state == "content" and not self.opening and not self.lead and not self.buf
+            return (
+                self.state == "content"
+                and not self.opening
+                and not self.lead
+                and (not (self.recover and self.schemas) or self._has_line())
+            )
+        return False
+
+    def record_plain(self, text: str) -> None:
+        """Update line/fence tracking for plain text emitted via the batched SSE fast path."""
+        if text:
+            self._track(text)
+
     def feed(self, delta: str) -> list[Event]:
-        if not self._held and not self.buf and delta and "<" not in delta:
+        if not self._held and not self.buf and delta and (
+            "<" not in delta or (self.plain_content and self.state == "content" and not self.opening)
+        ):
             st = self.state
             if st == "reasoning" and not self.pending:
                 self._think_lead = False
@@ -3094,15 +3478,19 @@ class OutputParser:
                         return []
                     self.lead = False
                     delta = stripped
-                if not delta.endswith("\n") and (
-                    not (self.recover and self.schemas)
-                    or ("\n" not in delta and (self._has_line() or bool(delta.strip(" \t"))))
+                if self.plain_content or (
+                    not delta.endswith("\n") and (
+                        not (self.recover and self.schemas)
+                        or ("\n" not in delta and (self._has_line() or bool(delta.strip(" \t"))))
+                    )
                 ):
                     return [Event("content", self._track(delta))]
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
-        if self.schemas and delta and ("<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]):
+        if not (self.plain_content and self.state == "content") and self.schemas and delta and (
+            "<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]
+        ):
             self._held = self._prefixed(len(delta))
         return self._feed()
 
@@ -3251,7 +3639,7 @@ class OutputParser:
                     if self.think_open.startswith(self.buf):
                         return out
                     self.opening = False
-                if self.noise:
+                if self.noise and not self.plain_content:
                     cut = self.buf.find(self.call_start)
                     head = self.buf[:cut] if cut >= 0 else self.buf
                     for tag in self.noise:
@@ -3263,6 +3651,11 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                if self.plain_content:
+                    if self.buf:
+                        out.append(Event("content", self._track(self.buf)))
+                        self.buf = ""
+                    return out
                 i = self.buf.find(self.call_start)
                 # (a quoted </think> is Qwen's form's: Gemma and GLM end their reasoning with a tag of their own)
                 stray = self._stray_think_at() if self.after_think and self.quotes_end else -1
@@ -3334,6 +3727,10 @@ class OutputParser:
                         self.buf = self.buf[j:]
                     return out
                 if self.whole:                                  # GLM's and Gemma's opener is a call where it stands
+                    if not self.schemas and self.declared_only:
+                        out.append(Event("content", self._track(self.buf[:i + len(self.call_start)])))
+                        self.buf = self.buf[i + len(self.call_start):]
+                        continue
                     if i and self.buf[:i].strip():
                         out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                     self.buf = self.buf[i + len(self.call_start):]
@@ -3682,10 +4079,11 @@ class JsonOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, call_format=call_format, opened=opened,
-                         compact_think=compact_think)
+                         compact_think=compact_think, plain_content=plain_content)
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
@@ -3760,9 +4158,11 @@ class InklingOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
-                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False)
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         plain_content=plain_content)
         self.ink = ""            # the text not read yet
         # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
         # must not think), so the reply starts inside its text block
@@ -3787,6 +4187,10 @@ class InklingOutputParser(OutputParser):
         return not self.ink
 
     def feed(self, delta: str) -> list[Event]:
+        if self.plain_content and self.mode == "content":
+            if self.ink:
+                delta, self.ink = self.ink + delta, ""
+            return [Event("content", delta)] if delta else []
         if not self.ink and delta and self.mode in ("reasoning", "content") and "<" not in delta:
             return [Event(self.mode, delta)]
         self.ink += delta
@@ -3869,6 +4273,11 @@ class InklingOutputParser(OutputParser):
                         self.scall = ToolCall(name, {})
                         out.append(Event("tool_start", call=self.scall))
                 continue
+            if self.plain_content and self.mode == "content":
+                if s:
+                    out.append(Event("content", s))
+                    self.ink = ""
+                return out
             # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out)
             ends = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
             end = min(ends) if ends else None
@@ -3904,11 +4313,12 @@ class Hy4OutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         # (PolyStrata's server names every parser's call form and an opened reasoning block; the dialect turns Hy4's
         # tags into the function form, so this one always reads that form, as the Strata project's does)
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, plain_content=plain_content)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 

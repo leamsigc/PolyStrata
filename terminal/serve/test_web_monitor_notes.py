@@ -48,8 +48,8 @@ class GpuNote(unittest.TestCase):
         script = (STUBS + function_source(app, "setMetric") +
                   f"function run(hw, st, eng, h) {{\n{gpu_cards_block(app)}\n}}\n"
                   f"run({json.dumps(hw)}, {json.dumps(st)}, {json.dumps(eng or {})}, {{}});\n"
-                  "console.log(JSON.stringify(Object.fromEntries(['temp', 'power', 'pcie', 'gpu'].map(k => "
-                  "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title]]))));")
+                  "console.log(JSON.stringify(Object.fromEntries(['temp', 'power', 'pcie', 'gpu', 'vram'].map(k => "
+                  "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title, $('ml-' + k).title, $('mv-' + k).title]]))));")
         return run_node(script)
 
     MAC_HW = {"gpu_util": 95, "gpu_mem_used": 88_000_000_000, "gpu_mem_total": 131_000_000_000, "gpu_temp": None,
@@ -59,7 +59,7 @@ class GpuNote(unittest.TestCase):
     def test_a_named_mac_gpu_explains_its_three_empty_cards(self):
         cards = self.cards(self.MAC_HW, self.MAC_ST)
         for key in ("temp", "power", "pcie"):
-            value, line, tip = cards[key]
+            value, line, tip = cards[key][:3]
             self.assertEqual(value, "–", key)
             self.assertEqual(line, "not available", key)
             self.assertEqual(tip, MAC_NOTE, key)
@@ -69,12 +69,39 @@ class GpuNote(unittest.TestCase):
     def test_a_card_with_a_reading_or_no_note_says_nothing_more(self):
         nvidia = {"gpu_util": 50, "gpu_temp": 61, "gpu_power": 210, "gpu_power_limit": 450, "gpu_pcie_gen": 4,
                   "gpu_pcie_width": 16, "gpu_pcie_rx_mb": 12.5, "gpus": [{"index": 0}]}
-        cards = self.cards(nvidia, {"gpu_name": "NVIDIA GeForce RTX 4090"})
-        self.assertEqual(cards["temp"], ["61<small>°C</small>", "", ""])
-        self.assertEqual(cards["power"][1:], ["of 450 W limit", ""])
+        cards = self.cards(nvidia, {"gpu_name": "NVIDIA GeForce RTX 4090"}, {"expert_slots": 64})
+        self.assertEqual(cards["temp"][:3], ["61<small>°C</small>", "", ""])
+        self.assertEqual(cards["power"][1:3], ["of 450 W limit", ""])
         self.assertEqual(cards["pcie"][2], "")
+        self.assertEqual(cards["vram"][1:3], ["64 experts cached", ""])
         quiet = self.cards({"gpu_temp": None, "gpu_power": None, "gpus": [{"index": 0}]}, {"gpu_name": "Some GPU"})
-        self.assertEqual(quiet["temp"], ["–", "", ""], "no note: nothing invented")
+        self.assertEqual(quiet["temp"][:3], ["–", "", ""], "no note: nothing invented")
+
+    def test_mac_vram_card_shows_engine_and_alloc_alongside_resident_in_use(self):
+        gib = 1073741824
+        hw = {**self.MAC_HW, "gpu_mem_used": 6 * gib, "gpu_mem_total": 12 * gib, "gpu_mem_alloc": 11 * gib}
+        cards = self.cards(hw, self.MAC_ST, {"vram_used_mib": 10240, "expert_slots": 256})
+        val, sub, tip, label_tip, val_tip = cards["vram"]
+        self.assertEqual(val, "6.0<small>/ 12 GB</small>")
+        self.assertEqual(sub, "Engine 10.0 GB · Alloc 11.0 GB · 256 experts")
+        self.assertIn("In use", tip)
+        self.assertIn("Alloc", tip)
+        self.assertEqual(label_tip, tip)
+        self.assertEqual(val_tip, tip)
+
+        # Partial fields omit null/0 parts cleanly
+        cards_alloc_only = self.cards(hw, self.MAC_ST, {})
+        self.assertEqual(cards_alloc_only["vram"][1], "Alloc 11.0 GB")
+
+    def test_missing_vram_label_or_value_does_not_stop_other_cards(self):
+        app = (WEB / "app.js").read_text(encoding="utf-8")
+        for missing in ("ml-vram", "mv-vram"):
+            stubs = STUBS.replace("=> (els[id]", f'=> id === "{missing}" ? null : (els[id]')
+            script = (stubs + function_source(app, "setMetric") +
+                      f"function run(hw, st, eng, h) {{\n{gpu_cards_block(app)}\n}}\n"
+                      'run({gpu_temp: 61}, {}, {vram_used_mib: 1024}, {});\n'
+                      'console.log(JSON.stringify($("mv-temp").innerHTML));')
+            self.assertEqual(run_node(script), "61<small>°C</small>", missing)
 
     def test_about_shows_the_reason_beside_a_named_gpu(self):
         app = (WEB / "app.js").read_text(encoding="utf-8")

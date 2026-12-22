@@ -1,0 +1,30 @@
+{
+ "id": "5-toolcall",
+ "kind": "tool-call request",
+ "finish_reason": "tool_calls",
+ "error": "",
+ "first_token_s": 1.15,
+ "total_s": 3.12,
+ "prompt_tokens": 304,
+ "completion_tokens": 192,
+ "reasoning_tokens": null,
+ "reasoning_chars": 506,
+ "answer_chars": 0,
+ "tool_calls": [
+  {
+   "name": "get_weather",
+   "arguments": "{\"city\":\"Lisbon\",\"unit\":\"celsius\"}"
+  }
+ ],
+ "decode_tok_s": 97.64,
+ "reasoning": "Thinking Process:\n1.  **Identify User Intent**: The user wants to know the current weather in Lisbon.\n2.  **Identify Required Parameters**:\n   - City: \"Lisbon\"\n   - Unit: \"Celsius\" (explicitly requested)\n3.  **Select Tool**: `get_weather`\n4.  **Construct Tool Call**:\n   - `city`: \"Lisbon\"\n   - `unit`: \"celsius\"\n5.  **Execute Tool Call**: Call the function with the specified parameters.\n6.  **Process Response**: (Wait for tool output, then format it for the user) -> I will generate the tool call now.\u2705\n",
+ "answer": "",
+ "usage": {
+  "prompt_tokens": 304,
+  "completion_tokens": 192,
+  "total_tokens": 496,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

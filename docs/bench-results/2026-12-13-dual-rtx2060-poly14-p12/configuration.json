@@ -1,0 +1,57 @@
+{
+  "upstream_tag": "v0.2.20-poly.14",
+  "upstream_tag_commit": "88dcc0ab182b7d8c4f74eea74d8712d57bbb4d9d",
+  "source_commit": "46f5583428f1134fa517ed8daed9fb37ca5827f1",
+  "source_patch_sha256": "45e5653a4c9cc4d1af18490b653c3331ccda116c0bb870b4ce478e06f725f5de",
+  "binary_sha256": "edc88907421b904b4f2f9d4ac9af3130940d688d0e8a8c56db782ea226d19d84",
+  "expert_profile_sha256": "aa483d43927ade582e0f05f3320635df2ed2dfcc6526601b7f7449b16722a0f0",
+  "workload_sha256": "c48a1ed48048a6751edfe98d625a62698f2e42a76463ad9765b1b0a08dbecf9e",
+  "gpu_indices": [
+    0,
+    1
+  ],
+  "gpu_roles": {
+    "0": "helper",
+    "1": "main"
+  },
+  "build": {
+    "type": "Release",
+    "compiler": "MSVC 14.44.35207",
+    "cuda": "13.0.88",
+    "cuda_architecture": 75
+  },
+  "engine_args": [
+    "--model",
+    "<GGUF_SHARD_1>",
+    "--expert-profile",
+    "<LOCKED_SEED_COPY>",
+    "--max-context",
+    "131072",
+    "--conversation-cache-mib",
+    "auto",
+    "--kv-whole",
+    "--kv",
+    "q8_0",
+    "--vram-physical",
+    "--vram-reserve-mib",
+    "256",
+    "--conversation-cache-slots",
+    "6",
+    "--mtp-window",
+    "4",
+    "--layer-split",
+    "25",
+    "--conversation-cache-min-free-mib",
+    "8192"
+  ],
+  "boost_arm_extra_args": [
+    "--draft-cache-boost",
+    "4.0"
+  ],
+  "engine_environment": {
+    "STRATA_BF16_TC": "1",
+    "STRATA_SELECT_SIMT": "1",
+    "STRATA_TRACE_EVENTS": "1",
+    "STRATA_TRACE_STAGE_EXPERTS": "1"
+  }
+}

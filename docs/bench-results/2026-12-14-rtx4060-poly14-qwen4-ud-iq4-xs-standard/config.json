@@ -1,0 +1,33 @@
+{
+  "engine_options": {
+    "--model": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "--max-context": "262144",
+    "--kv": "q8_0",
+    "--threads": "8",
+    "--vram-reserve-mib": "384",
+    "--vram-pool": true,
+    "--ram-experts-mib": "-1",
+    "--stage-next": "1",
+    "--draft-cache-boost": "4",
+    "--kv-block-cache": true,
+    "--kv-block-stage-above": "128000",
+    "--ple-direct": true
+  },
+  "other_engine_options": {
+    "--model": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "--max-context": "262144",
+    "--threads": "8",
+    "--ram-experts-mib": "-1",
+    "--stage-next": "1",
+    "--ple-direct": true
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 262144,
+  "source": "effective engine arguments of the profile"
+}

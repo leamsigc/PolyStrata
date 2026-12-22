@@ -158,3 +158,5 @@ def strata(m: dict, out: list, lab: str):
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
+    metric("swap_used_bytes", "gauge", "Swap in use (hardware.swap_used).", hw.get("swap_used"))
+    metric("swap_total_bytes", "gauge", "Swap (hardware.swap_total).", hw.get("swap_total"))

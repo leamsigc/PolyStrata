@@ -1,0 +1,8 @@
+load,run,engine_started_utc,requests_logged_by_engine,health_loaded,max_context,images,expert_slots_vram,expert_cache_mib,cpu_threads,load_seconds,conversation_cache_mib,conversation_cache_slots,drafting_at_idle
+1,A-default-run1,2026-12-12 07:30:17Z,3,True,32768,False,4214,7680,7,14.5,8192,4,
+2,A-default-run2,2026-12-12 07:31:00Z,3,True,32768,False,4215,7680,7,5.6,8192,4,
+3,A-default-run3,2026-12-12 07:31:33Z,3,True,32768,False,4214,7680,7,5.6,8192,4,
+4,A-24000-run1,2026-12-12 07:32:07Z,2,True,32768,False,4214,7680,7,5.7,8192,4,
+5,A-24000-run2,2026-12-12 07:33:04Z,2,True,32768,False,4214,7680,7,5.7,8192,4,
+6,A-24000-run3,2026-12-12 07:34:00Z,2,True,32768,False,4214,7680,7,5.6,8192,4,
+7,B-official,2026-12-12 07:34:57Z,43,True,32768,False,4214,7680,7,5.7,8192,4,

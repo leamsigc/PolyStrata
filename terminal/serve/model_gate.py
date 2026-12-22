@@ -37,6 +37,12 @@ class ModelGate:
     def current(self):
         return self._current()
 
+    @property
+    def has_waiting_switch(self) -> bool:
+        """True while a model switch is running or any request is queued waiting for a switch."""
+        with self._cond:
+            return self.switching is not None or bool(self._queue)
+
     @contextlib.contextmanager
     def use(self, target, switch, cancel: threading.Event | None = None, timeout: float | None = None):
         """Hold a lease on `target` (ANY: the model that is loaded when the request's turn comes) for the `with` block,
@@ -46,6 +52,30 @@ class ModelGate:
         self._enter(target, switch, cancel, timeout)
         try:
             yield
+        finally:
+            with self._cond:
+                self.users -= 1
+                self._schedule()
+                self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def try_use_current(self, target):
+        """Acquire a lease on `target` (or ANY) ONLY when no switch is active or queued and `target` matches
+        `self.current`. Yields True while the lease is held, or False immediately without blocking, enqueuing,
+        or triggering a switch."""
+        with self._cond:
+            acquired = (
+                self.switching is None
+                and not self._queue
+                and (target is self.ANY or target == self.current)
+            )
+            if acquired:
+                self.users += 1
+        if not acquired:
+            yield False
+            return
+        try:
+            yield True
         finally:
             with self._cond:
                 self.users -= 1

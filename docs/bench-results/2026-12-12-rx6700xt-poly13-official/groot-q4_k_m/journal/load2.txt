@@ -1,0 +1,27 @@
+2026-12-12T07:44:35+00:00 <host> run-groot-q4_k_m.sh[232250]: loading the model (the first start takes a minute or two) ...
+2026-12-12T07:44:35+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T07:44:41+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T07:44:41+00:00 <host> run-groot-q4_k_m.sh[232250]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T07:44:41+00:00 <host> run-groot-q4_k_m.sh[232250]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T07:44:46+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 76 of max 256 tokens, 95.5 tok/s, 1 s
+2026-12-12T07:44:47+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 179 of max 256 tokens, 98.7 tok/s, 2 s
+2026-12-12T07:44:48+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] done: 256 tokens in 3 s (98.3 tok/s) (length, cancel=False), expert cache 99.7% hit
+2026-12-12T07:44:48+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+2026-12-12T07:44:49+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 862 of 2,947 tokens, 1 s so far
+2026-12-12T07:44:50+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 2,874 of 2,947 tokens, 2 s so far
+2026-12-12T07:44:51+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 116 of max 256 tokens, 114.1 tok/s, 3 s
+2026-12-12T07:44:52+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 235 of max 256 tokens, 115.5 tok/s, 4 s
+2026-12-12T07:44:53+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] done: 256 tokens in 5 s (112.7 tok/s) (length, cancel=False), expert cache 97.5% hit
+2026-12-12T07:44:53+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+2026-12-12T07:44:54+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 2,854 of 10,314 tokens, 1 s so far
+2026-12-12T07:44:55+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 4,467 of 10,314 tokens, 3 s so far
+2026-12-12T07:44:56+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 6,079 of 10,314 tokens, 4 s so far
+2026-12-12T07:44:58+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 7,692 of 10,314 tokens, 5 s so far
+2026-12-12T07:44:59+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] reading the prompt: 9,305 of 10,314 tokens, 6 s so far
+2026-12-12T07:45:00+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 111 of max 256 tokens, 110.7 tok/s, 8 s
+2026-12-12T07:45:01+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] thinking: 221 of max 256 tokens, 109.6 tok/s, 9 s
+2026-12-12T07:45:02+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] done: 256 tokens in 9 s (111.6 tok/s) (length, cancel=False), expert cache 99.0% hit
+2026-12-12T07:45:02+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+2026-12-12T07:45:02+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] stopping (Ctrl+C again to end the engine at once) ...
+2026-12-12T07:45:02+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] 2026-12-12 07:45:02 the engine ended without the server asking it to (killed by signal 15 (SIGTERM, Terminated)); the next request starts it again
+2026-12-12T07:45:02+00:00 <host> run-groot-q4_k_m.sh[232250]: [strata] stopped

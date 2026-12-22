@@ -1,0 +1,25 @@
+{
+ "id": "4-summary",
+ "kind": "summary of a pasted paragraph",
+ "finish_reason": "stop",
+ "error": "",
+ "first_token_s": 0.93,
+ "total_s": 2.58,
+ "prompt_tokens": 174,
+ "completion_tokens": 102,
+ "reasoning_tokens": null,
+ "reasoning_chars": 38,
+ "answer_chars": 460,
+ "tool_calls": [],
+ "decode_tok_s": 61.89,
+ "reasoning": "The user wants a two-sentence summary.",
+ "answer": "Before electric lighting, lighthouse keepers endured hard, isolated lives, climbing the tower each evening to light lamps fueled by whale oil, lard, and later kerosene, then tending wicks, polishing lenses, and winding the beam's clockwork through sleepless nights and storms with supplies arriving only when weather permitted. When automation came in the twentieth century, most keepers were withdrawn and the towers were left to switch themselves on at dusk.",
+ "usage": {
+  "prompt_tokens": 174,
+  "completion_tokens": 102,
+  "total_tokens": 276,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from strata_control import profiles
+from strata_control.childenv import windows_no_window_kwargs, windows_passthrough_kwargs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1643,7 +1644,7 @@ def _timeskip(a: argparse.Namespace) -> int:
         env = {**os.environ, "STRATA_TIMESKIP_PROMPT": prompt,
                "STRATA_TIMESKIP_ATTEMPT": str(attempt)}
         proc = subprocess.run(a.revise_command, shell=True, cwd=str(candidate), env=env,
-                              capture_output=True, text=True, errors="replace")
+                              capture_output=True, text=True, errors="replace", **windows_no_window_kwargs())
         if proc.returncode != 0:
             raise time_skip.TimeSkipError(
                 f"the revision command failed (exit {proc.returncode}): "
@@ -2152,7 +2153,7 @@ def _install(a: argparse.Namespace) -> int:
         from strata_cli.launch.catalog import install_root
         env.setdefault("STRATA_INSTALL_DIR", str(install_root()))
     return subprocess.call([sys.executable, str(installer), "--update" if a.update else "--setup", *extra],
-                           cwd=str(installer.parent), env=env)
+                           cwd=str(installer.parent), env=env, **windows_passthrough_kwargs())
 
 
 def _access_retry(a: argparse.Namespace, error: BaseException) -> int | None:

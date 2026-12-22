@@ -1,0 +1,42 @@
+2026-12-12T07:56:28+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: loading the model (the first start takes a minute or two) ...
+2026-12-12T07:56:28+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T07:56:48+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] still starting (20 s) - please wait ...
+2026-12-12T07:56:51+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking level: 0.4 (reasoning_effort in the config; a request, or the settings shared with other apps, can set its own)
+2026-12-12T07:56:51+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T07:56:52+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T07:56:52+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T07:56:58+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 12 of 25 tokens, 2 s so far
+2026-12-12T07:56:59+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 25 of 25 tokens, 3 s so far
+2026-12-12T07:57:00+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 20 of max 256 tokens, 19.6 tok/s, 4 s
+2026-12-12T07:57:01+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 63 of max 256 tokens, 31.0 tok/s, 5 s
+2026-12-12T07:57:02+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 105 of max 256 tokens, 34.5 tok/s, 6 s
+2026-12-12T07:57:03+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] answering: 150 of max 256 tokens, 37.0 tok/s, 7 s
+2026-12-12T07:57:04+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] done: 186 tokens in 8 s (38.6 tok/s) (stop, cancel=False), expert cache 94.8% hit
+2026-12-12T07:57:06+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 926 of 2,757 tokens, 2 s so far
+2026-12-12T07:57:08+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 1,841 of 2,757 tokens, 4 s so far
+2026-12-12T07:57:09+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 2,756 of 2,757 tokens, 5 s so far
+2026-12-12T07:57:10+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 43 of max 256 tokens, 41.9 tok/s, 6 s
+2026-12-12T07:57:11+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 86 of max 256 tokens, 42.0 tok/s, 7 s
+2026-12-12T07:57:12+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 130 of max 256 tokens, 42.5 tok/s, 8 s
+2026-12-12T07:57:13+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 173 of max 256 tokens, 42.6 tok/s, 9 s
+2026-12-12T07:57:14+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 217 of max 256 tokens, 42.8 tok/s, 10 s
+2026-12-12T07:57:15+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] done: 256 tokens in 11 s (43.0 tok/s) (length, cancel=False), expert cache 85.4% hit
+2026-12-12T07:57:15+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+2026-12-12T07:57:18+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 2,985 of 10,487 tokens, 2 s so far
+2026-12-12T07:57:19+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 3,923 of 10,487 tokens, 4 s so far
+2026-12-12T07:57:21+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 4,860 of 10,487 tokens, 6 s so far
+2026-12-12T07:57:23+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 5,798 of 10,487 tokens, 8 s so far
+2026-12-12T07:57:25+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 6,735 of 10,487 tokens, 10 s so far
+2026-12-12T07:57:27+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 7,673 of 10,487 tokens, 11 s so far
+2026-12-12T07:57:28+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 8,610 of 10,487 tokens, 13 s so far
+2026-12-12T07:57:30+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] reading the prompt: 9,548 of 10,487 tokens, 15 s so far
+2026-12-12T07:57:32+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 42 of max 256 tokens, 41.5 tok/s, 17 s
+2026-12-12T07:57:33+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 84 of max 256 tokens, 41.7 tok/s, 18 s
+2026-12-12T07:57:34+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 127 of max 256 tokens, 41.8 tok/s, 19 s
+2026-12-12T07:57:35+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 169 of max 256 tokens, 41.7 tok/s, 20 s
+2026-12-12T07:57:36+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 211 of max 256 tokens, 41.7 tok/s, 21 s
+2026-12-12T07:57:37+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] thinking: 253 of max 256 tokens, 41.7 tok/s, 22 s
+2026-12-12T07:57:37+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] done: 256 tokens in 22 s (41.7 tok/s) (length, cancel=False), expert cache 94.5% hit
+2026-12-12T07:57:37+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+2026-12-12T07:57:37+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] stopping (Ctrl+C again to end the engine at once) ...
+2026-12-12T07:57:38+00:00 <host> run-inkling-ud-q4_k_xl.sh[238451]: [strata] stopped

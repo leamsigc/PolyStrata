@@ -1,0 +1,9 @@
+[strata] 2026-12-07 00:47:04 engine started: <engine>/strata-inkling --serve --native <model> --max-context 65536 --vram-experts-gb 15.68 --draft dflash2 --draft-beam 1 --draft-adapt
+[ink-hip] dispatch guard: max_prefill_chunk 8192 (cu_count 48 as HIP reports it)
+[kv] hip: K/V cache fp16 (auto: AMD default: FP16 (FP8 from 16 slots on a card of 36 GiB or less; --kv fp8 asks for it))
+[ink-hip] SWA KV ring 1536 positions (window 1024, forward_batch span cap 512)
+[ink-hip] DFlash 2 drafter: <drafter> (weights 331 MiB, scratch 17 MiB, 416 MiB of the card; block weights pre-quantized mix (Q8 attention, SF4 feed-forward), codebooks host (mapped), window ratio 4.20)
+[ink-hip] elastic expert pool: 3072 experts, 14.62 GiB in 7488 chunks of 2 MiB (virtual memory; the K/V may take chunks from the coldest experts)
+[ink-hip] expert codec classes over 24 layers: gate_up S_K 0 / SF4 20 / MX8 4 / other (GGUF or mixed) 0; down S_K 0 / SF4 20 / MX8 4 / other 0
+[ink-hip] elastic K/V: the 8 global pools reserve 2.00 GiB of address space and map 2 MiB chunks as the context grows (free floor 256 MiB, the coldest experts give chunks when the card is full)
+[ink-hip] VRAM guard on: driver only (not Windows or no DXGI) (low 192 MiB, target 352 MiB, high 512 MiB)

@@ -255,6 +255,16 @@ class SplitEngine:
     def batch(self) -> int:
         return 0
 
+    def _slot_status_entries(self) -> list[dict] | None:
+        """Per-slot live entries from whichever engine (prefill or decode) currently runs the request."""
+        for eng in (self.cur, self.decode):
+            fn = getattr(eng, "_slot_status_entries", None)
+            if callable(fn):
+                entries = fn()
+                if entries:
+                    return [dict(entries[0], slot=0)]
+        return None
+
     @property
     def max_context(self) -> int:
         v = [e.max_context for e in (self.prefill, self.decode) if getattr(e, "max_context", 0) and e.alive()]

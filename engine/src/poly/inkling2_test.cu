@@ -19,6 +19,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// The upstream hip_compat/cuda_runtime.h maps only the ThreadLocal capture mode (#679).
+#if defined(__HIPCC__) && !defined(cudaStreamCaptureModeRelaxed)
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -176,6 +181,13 @@ void codegen_bits(const std::string& what, const std::vector<T>& a, const std::v
 }
 
 void skipped(const std::string& what, const char* why) { std::printf("%-66s skipped: %s\n", what.c_str(), why); }
+
+// The FP8 caches this build's kernels do not have (their checks are skipped, not failed)
+#if defined(__HIPCC__)
+#define INK_NO_FP8 "no FP8 caches under HIP"
+#elif defined(STRATA_GPU_SYCL)
+#define INK_NO_FP8 "no FP8 caches on SYCL yet"
+#endif
 
 #if defined(__GNUC__)
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
@@ -409,9 +421,9 @@ void case_head_rms() {
 // FP8, a ring and a full cache), against ink_clip() and ink_head_rms() and the stores one at a time (the same bits)
 void case_clips() {
     for (const bool kv8 : {false, true}) {
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
         if (kv8) {
-            skipped("ink_clips, FP8 caches", "no FP8 caches under HIP");
+            skipped("ink_clips, FP8 caches", INK_NO_FP8);
             continue;
         }
 #endif
@@ -520,8 +532,8 @@ void case_clips() {
 
 // FP8 stores: each code is a nearest E4M3 value of v / scale, and the scale is the head's largest magnitude / 448
 void case_kv8_store() {
-#if defined(__HIPCC__)
-    skipped("FP8 store", "no FP8 caches under HIP");
+#if defined(INK_NO_FP8)
+    skipped("FP8 store", INK_NO_FP8);
 #else
     const int rows = 6;
     auto v = randv((size_t) rows * kKv * kDim, 1.0f);
@@ -699,9 +711,9 @@ void case_moe_conv_add() {
 void case_qkv() {
     const int kvn = kKv * kDim;
     for (const bool kv8 : {false, true}) {
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
         if (kv8) {
-            skipped("ink_qkv, FP8 caches", "no FP8 caches under HIP");
+            skipped("ink_qkv, FP8 caches", INK_NO_FP8);
             continue;
         }
 #endif
@@ -1138,15 +1150,12 @@ void case_situ() {
     }
 }
 
-// The router on the card (route_rows(), Inkling2::route_card()'s call) against Inkling2::route()'s arithmetic on the
-// host: sigmoid gates, the 8 largest of gate + bias, weights the bare gates over their sum, times 8.  The host's
-// route() is what a prompt and a call outside a whole-pass recording use, the card's what a recorded token uses.
-void case_router() {
-    const int rows = 2048;
-    const auto lg = randv((size_t) rows * kExperts, 2.0f), bias = randv(kExperts, 0.05f);
+// Gate 1 keeps its FP64 reference check. Gate 5 must also match every host pick and weight exactly.
+void check_router(int gate, const std::vector<float>& lg, const std::vector<float>& bias) {
+    const int rows = (int) (lg.size() / kExperts);
     Dev<float> dlg(lg), dbias(bias), dw((size_t) rows * kUsed);
     Dev<int32_t> dids((size_t) rows * kUsed);
-    route_rows(dlg, kExperts, kUsed, rows, 1, 1.f, dbias, nullptr, true, 8.0f, dids, dw, stream());
+    route_rows(dlg, kExperts, kUsed, rows, gate, 1.f, dbias, nullptr, true, 8.0f, dids, dw, stream());
     const auto ids = dids.get();
     const auto w = dw.get();
     int id_diff = 0, near_ties = 0, bits_diff = 0;
@@ -1157,7 +1166,7 @@ void case_router() {
         const float* l = &lg[(size_t) t * kExperts];
         std::vector<float> probs(kExperts), pick(kExperts);   // Inkling2::route(), word for word
         for (int e = 0; e < kExperts; ++e) {
-            probs[e] = 1.f / (1.f + std::exp(-l[e]));
+            probs[e] = 1.f / (1.f + (float) std::exp(-(double) l[e]));
             pick[e] = probs[e] + bias[e];
         }
         std::vector<float> by = pick;
@@ -1174,7 +1183,7 @@ void case_router() {
             sum += hw[k];
         }
         const float denom = sum + 1e-20f;
-        double dsum = 0;
+        double dsum = 1e-20;
         for (int k = 0; k < kUsed; ++k) dsum += 1.0 / (1.0 + std::exp(-(double) l[hid[k]]));
         for (int k = 0; k < kUsed; ++k) {
             hw[k] = hw[k] / denom * 8.0f;
@@ -1192,14 +1201,23 @@ void case_router() {
         }
     }
     ++checks;
-    const bool ok = id_diff == 0 && worst <= 4e-6;
+    const bool ok = id_diff == 0 && worst <= 4e-6 && (gate != 5 || (near_ties == 0 && bits_diff == 0));
     if (!ok) ++failures;
-    std::printf("%-66s %d rows: %d picks differ (%d near ties), weight max err %.2e  %s\n",
-                "route_rows (sigmoid + bias, top 8, norm, x8) against the reference", rows, id_diff, near_ties, worst,
+    std::printf("route_rows gate %d (sigmoid + bias, top 8, norm, x8) %d rows: "
+                "%d picks differ (%d near ties), weight max err %.2e  %s\n", gate, rows, id_diff, near_ties, worst,
                 ok ? "ok" : "FAIL");
-    // not a failure: the card's weights and the host's route() need not be the same floats
     std::printf("%-66s %d of %d weights differ in their bits\n", "  route_rows against Inkling2::route() on the host",
                 bits_diff, rows * kUsed);
+}
+
+void case_router() {
+    auto lg = randv(2048 * kExperts, 2.0f);
+    const auto bias = randv(kExperts, 0.05f);
+    check_router(1, lg, bias);
+    // Exercise both a sum below the ggml floor and one comparable to the Inkling epsilon.
+    std::fill_n(lg.begin(), kExperts, -20.f);
+    std::fill_n(lg.begin() + kExperts, kExperts, -48.f);
+    check_router(5, lg, bias);
 }
 
 void case_small() {
@@ -1360,9 +1378,9 @@ InkAttn attn_of(const Cache& c, const Inputs& in, long long pos, int rows, int w
 // call in chunks against one, and a token's output quantized (native_quantize_q8_1()'s bytes): the same bits
 void case_attend() {
     for (const bool kv8 : {false, true}) {
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
         if (kv8) {
-            skipped("ink_attend, FP8 caches", "no FP8 caches under HIP");
+            skipped("ink_attend, FP8 caches", INK_NO_FP8);
             continue;
         }
 #endif
@@ -1432,7 +1450,7 @@ void case_attend_batch() {
             for (const bool kv8 : {false, true}) {
                 const std::string tag = fmt("%s %s, %d rows at %lld", kv8 ? "fp8" : "fp16", swa ? "window" : "full",
                                             rows, call.pos);
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
                 if (kv8) continue;
 #endif
                 const Cache c(kv8, ring, swa ? ring : (int) upto, upto);
@@ -1449,6 +1467,10 @@ void case_attend_batch() {
                             v && v[0] == '0' ? "STRATA_INK_FLASH=0" : "not on this card (from Ampere on, not HIP)");
                 }
                 if (kv8) continue;   // attend_batch() reads fp16 only
+#if defined(STRATA_GPU_SYCL)
+                skipped("attend_batch + bias " + tag, "not reached on SYCL: ink_attend_batch() takes every fp16 batch");
+                (void) blas;
+#else
                 const size_t score_n = size_t(16) << 20, heads = (size_t) rows * kHeads * kDim;
                 Dev<float> score(score_n), work(heads + heads / 2 + 1 + 3 * (size_t) rows * kHeads), zeros(kHeads),
                     out2(heads);
@@ -1459,6 +1481,7 @@ void case_attend_batch() {
                              ring, false, {}, {}, nullptr, nullptr, 0, zeros, nullptr, &bias);
                 ink_mul_sigmoid(out2, in.dgate, heads, stream());
                 compare("attend_batch + bias " + tag, out2.get(), ref, 4e-3);
+#endif
             }
         }
     }
@@ -1804,7 +1827,7 @@ void case_cuda_win() {
         const size_t sstride = (size_t) (kTaps - 1) * kvn;
         const unsigned bits = 0x5u;
         for (const bool kv8 : {false, true}) {
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
             if (kv8) continue;
 #endif
             for (const bool full : {false, true}) {
@@ -1873,7 +1896,7 @@ void case_cuda_win() {
     }
     // 8. Multi-row ink_attend with a.q8 != nullptr (exercises ink_score_win_kernel / ink_value_win_kernel + q8)
     for (const bool kv8 : {false, true}) {
-#if defined(__HIPCC__)
+#if defined(INK_NO_FP8)
         if (kv8) continue;
 #endif
         for (const bool swa : {false, true}) {
@@ -1940,6 +1963,10 @@ void case_cuda_win() {
         const int rank = 256, vocab = 64;
         const auto st0 = randv(rank, 0.5f), ctxh = randv(3 * rank, 0.4f), ctxf = randv(3 * rank, 0.4f),
                    bias = randv(3 * rank, 0.2f);
+#if defined(STRATA_GPU_SYCL)
+        skipped("ds_markov_fused", "DSpark's kernels are not on SYCL yet");
+        (void) vocab;
+#else
         std::vector<uint16_t> bw1, bwsp;
         std::vector<float> ww1, wwsp;
         bf16_of(randv((size_t) vocab * rank, 0.5f), bw1, ww1);
@@ -1957,6 +1984,7 @@ void case_cuda_win() {
         compare("ds_markov_fused: state vs unfused", dst_out.get(), dbl(dst_ref.get()), 2e-5);
         compare("ds_markov_fused: latent vs unfused", dlat1.get(), dbl(dlat2.get()), 2e-5);
         same_bits("ds_markov_fused: lat_q8 = native_quantize_q8_1()", dlq1.get(), dlq2.get());
+#endif
 
         // ds_screen_pack + ds_head_base + ds_head_pick for Q8_0 (8), Q4_K (12), Q5_K (13)
         const int64_t n_rows = 2048;
@@ -1982,7 +2010,12 @@ void case_cuda_win() {
         nk::native_quantize_q8_1(dlat, dlatq, rank, 1, stream());
         ds_screen_pack(dfold, rank, n_rows, dfold_sc, stream(), 8u);
         ds_screen_order(dfb, n_rows, dfbp, stream());
-        Dev<float> dfy((size_t) n_rows), dbase((size_t) nd * n_rows), dz(ds_pick_floats()),
+#if defined(STRATA_GPU_SYCL)
+        const size_t pick_floats = 1;   // ds_pick() and ds_head_pick() are not on SYCL yet: their check is skipped
+#else
+        const size_t pick_floats = ds_pick_floats();
+#endif
+        Dev<float> dfy((size_t) n_rows), dbase((size_t) nd * n_rows), dz(pick_floats),
             dapprox((size_t) nd * ds_screen_rows(n_rows));
         Dev<uint8_t> dhscr(ds_screen_scratch_bytes(n_rows));
         nk::native_mmvq(8, dfold, dlatq, dfy, rank, (int) n_rows, 1, stream());
@@ -2021,6 +2054,11 @@ void case_cuda_win() {
             sc.head = dhead, sc.fold = dfold, sc.fold_b = dfb, sc.fold_bp = dfbp;
             sc.head_sc = dhead_sc, sc.fold_sc = dfold_sc, sc.n_rows = n_rows, sc.cap = 30.f, sc.head_type = htype;
             ds_head_base(sc, dhq, nd, dapprox, stream());
+#if defined(STRATA_GPU_SYCL)
+            skipped(fmt("ds_screen type %u: top-1 pick = exact ds_pick()", htype),
+                    "DSpark's ds_head_pick() is not on SYCL yet");
+            (void) dz, (void) dhscr;
+#else
             Dev<Likeliest> dpick_s(nd), dpick_r(nd);
             Dev<int32_t> dpr_s(1), dpr_r(1);
             for (int i = 0; i < nd; ++i) {
@@ -2036,6 +2074,7 @@ void case_cuda_win() {
             std::printf("%-66s %d of %d picks differ  %s\n",
                         fmt("ds_screen type %u: top-1 pick = exact ds_pick()", htype).c_str(), id_bad, nd,
                         id_bad ? "FAIL" : "ok");
+#endif
 
             // ds2_screen_topk (Q8_0, Q4_K, Q5_K) + shortlist parity against exact ds2_topk
             Dev<int32_t> dtki_s(nd * 16), dtki_r(nd * 16), dptki(nd * kDs2TopKSplits * 16);
@@ -2052,10 +2091,14 @@ void case_cuda_win() {
                         fmt("ds2_screen_topk type %u: top-1 = exact ds2_topk()", htype).c_str(), top1_bad, nd,
                         top1_bad ? "FAIL" : "ok");
             if (htype == 13u) {
-                // Shortlist subset of 512 token IDs (including all exact top-1 winners)
+                // Shortlist subset of 512 token IDs (including all exact top-1 winners).  A winner outside the rows
+                // (0x7fffffff: ds2_topk() found no candidate, as for NaN scores) is not taken: ds_screen_pack() reads
+                // the head row of every shortlist id, as the engine's shortlist ids are checked when it is loaded.
                 std::vector<int32_t> sl;
-                for (int r = 0; r < nd; ++r)
-                    if (std::find(sl.begin(), sl.end(), ir[(size_t) r * 16]) == sl.end()) sl.push_back(ir[(size_t) r * 16]);
+                for (int r = 0; r < nd; ++r) {
+                    const int32_t w = ir[(size_t) r * 16];
+                    if (w >= 0 && w < (int32_t) n_rows && std::find(sl.begin(), sl.end(), w) == sl.end()) sl.push_back(w);
+                }
                 for (int32_t id = 0; (int) sl.size() < 512 && id < (int32_t) n_rows; ++id)
                     if (std::find(sl.begin(), sl.end(), id) == sl.end()) sl.push_back(id);
                 const int64_t n_sl = (int64_t) sl.size();
@@ -2114,7 +2157,32 @@ void case_ctrl_up_gate() {
             ink_gate(dcur, dmsg, gv, fv, out2, (size_t) rows * embd, stream());
             const void* gw = bf ? (const void*) dgb.p : (const void*) dg.p;
             const void* fw = bf ? (const void*) dfb.p : (const void*) df.p;
+            const auto reference = [&](int nr) {   // the first nr rows
+                std::vector<double> ref((size_t) nr * embd);
+                for (int t = 0; t < nr; ++t)
+                    for (int i = 0; i < embd; ++i) {
+                        double g = 0, f = 0;
+                        for (int k = 0; k < kRank; ++k) {
+                            g += (double) gain[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
+                            f += (double) forget[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
+                        }
+                        const size_t at = (size_t) t * embd + i;
+                        ref[at] = h_gate(cur[at], msg[at], g, f);
+                    }
+                return ref;
+            };
             if (!ink_ctrl_up_gate(dcur, dmsg, dch, gw, fw, out, embd, kRank, rows, stream(), bf)) {
+#if defined(STRATA_GPU_SYCL)
+                // not on SYCL (inkling2.cpp calls it under HIP only): the engine's control() takes lin_pair()'s
+                // products and ink_gate() instead, the launches out2 has, so those are checked
+                const int nr = std::min(rows, 100);   // the reference's cost: its first 100 rows at most
+                auto got = out2.get();
+                got.resize((size_t) nr * embd);
+                compare(fmt("gemm_f32() x2 + ink_gate() %s, %d rows of %d, the first %d against the reference",
+                            bf ? "BF16" : "F32", rows, embd, nr),
+                        got, reference(nr), 2e-5);
+                continue;
+#endif
                 ++failures;
                 std::printf("ink_ctrl_up_gate: refused Inkling 2 Mini's shape  FAIL\n");
                 continue;
@@ -2128,18 +2196,7 @@ void case_ctrl_up_gate() {
             ink_ctrl_up_gate(dcur, dmsg, dch, gw, fw, dcur, embd, kRank, rows, stream(), bf);
             same_bits(what + ", out = cur", dcur.get(), got);
             if (rows > 100) continue;
-            std::vector<double> ref((size_t) rows * embd);
-            for (int t = 0; t < rows; ++t)
-                for (int i = 0; i < embd; ++i) {
-                    double g = 0, f = 0;
-                    for (int k = 0; k < kRank; ++k) {
-                        g += (double) gain[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
-                        f += (double) forget[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
-                    }
-                    const size_t at = (size_t) t * embd + i;
-                    ref[at] = h_gate(cur[at], msg[at], g, f);
-                }
-            compare(what + " against the reference", got, ref, 2e-5);
+            compare(what + " against the reference", got, reference(rows), 2e-5);
         }
     blas_destroy(blas);
 }

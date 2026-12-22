@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -118,7 +119,8 @@ __device__ __forceinline__ void mma(float* d, const uint32_t* a, uint32_t b0, ui
 #endif
 
 struct MulArgs {
-    const uint8_t* w;      // matrix e at w + e stride
+    const uint8_t* w;      // matrix e at w + (at ? at[e] : e * stride)
+    const int64_t* at;     // optional device byte offsets (64-bit, >4 GiB caches safe)
     size_t stride;
     size_t w_row;          // bytes of a weight row
     int w_rows;
@@ -137,6 +139,10 @@ struct MulArgs {
 
 // One block: weight rows [kM x, + kM) of matrix z times its rows [kN y, + kN).  A row past the matrix's last (the
 // tile's tail, or the matrix's last weight rows) reads that last one again and is not stored.
+// FAST=true (opt-in STRATA_POLY_NVFP4_FAST=1): hoists token row pointers out of the K-step loop and pairs 4 lanes
+// per token (two 32-byte L2 sector-aligned 64B cp.async transactions per token + 1 warp-packed 16B remainder chunk),
+// delivering the exact same bytes to the exact same shared-memory addresses (0-ULP bit-exact vs FAST=false).
+template <bool FAST>
 __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
 #ifdef STRATA_X2_FP4
     extern __shared__ __align__(16) uint8_t sm[];
@@ -145,8 +151,23 @@ __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
     const int t0 = b0 + (int) blockIdx.y * kN;
     if (t0 >= b1) return;
     const int r0 = (int) blockIdx.x * kM;
-    const uint8_t* w = a.w + (size_t) e * a.stride;
+    const uint8_t* w = a.at ? (a.w + a.at[e]) : (a.w + (size_t) e * a.stride);
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+
+    const int tok4 = tid >> 2;
+    const int sub4 = tid & 3;
+    const uint8_t* x_base4 = nullptr;
+    const uint8_t* x_base1 = nullptr;
+    if constexpr (FAST) {
+        int xr4 = min(t0 + tok4, b1 - 1);
+        if (a.from) xr4 = a.from[xr4];
+        x_base4 = a.xq + (size_t) xr4 * a.x_row;
+        if (tid < kN) {
+            int xr1 = min(t0 + tid, b1 - 1);
+            if (a.from) xr1 = a.from[xr1];
+            x_base1 = a.xq + (size_t) xr1 * a.x_row;
+        }
+    }
 
     const auto load = [&](int stage, int step) {
         for (int i = tid; i < kWPieces; i += kThreads) {
@@ -156,12 +177,28 @@ __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
             copy8(sm + w_smem(stage, row, 0) + byte,
                   w + (size_t) wr * a.w_row + (size_t) step * (kBlocksPerStep * kBlockBytes) + byte);
         }
-        for (int i = tid; i < kTPieces; i += kThreads) {
-            int tok, byte;
-            t_piece(i, tok, byte);
-            int xr = min(t0 + tok, b1 - 1);
-            if (a.from) xr = a.from[xr];
-            copy16(sm + t_smem(stage, tok, 0, 0) + byte, a.xq + (size_t) xr * a.x_row + (size_t) step * kTStride + byte);
+        if constexpr (FAST) {
+            const size_t step_off = (size_t) step * kTStride;
+            const uint8_t* src4 = x_base4 + step_off;
+            const int shift4 = (int) (((uintptr_t) src4 >> 4) & 1u);
+            uint8_t* dst4 = sm + t_smem(stage, tok4, 0, 0);
+            const int c0 = shift4 + sub4;
+            const int c1 = shift4 + 4 + sub4;
+            copy16(dst4 + 16 * c0, src4 + 16 * c0);
+            copy16(dst4 + 16 * c1, src4 + 16 * c1);
+            if (tid < kN) {
+                const uint8_t* src1 = x_base1 + step_off;
+                const int c_rem = (((uintptr_t) src1 >> 4) & 1u) ? 0 : 8;
+                copy16(sm + t_smem(stage, tid, 0, 0) + 16 * c_rem, src1 + 16 * c_rem);
+            }
+        } else {
+            for (int i = tid; i < kTPieces; i += kThreads) {
+                int tok, byte;
+                t_piece(i, tok, byte);
+                int xr = min(t0 + tok, b1 - 1);
+                if (a.from) xr = a.from[xr];
+                copy16(sm + t_smem(stage, tok, 0, 0) + byte, a.xq + (size_t) xr * a.x_row + (size_t) step * kTStride + byte);
+            }
         }
     };
 
@@ -227,7 +264,53 @@ __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
 #endif
 }
 
+std::atomic<int> g_fast_override{-1};
+
+void launch_mul(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+                int64_t ld_dst, void* stream, const int32_t* from) {
+    if (n <= 0 || max_rows <= 0 || w_rows <= 0) return;
+    const size_t w_row = (size_t) (w_cols / kBlock) * kBlockBytes;
+    if (w_cols % kK != 0 || (uintptr_t) w % 8 != 0 || (!at && n > 1 && stride % 8 != 0))
+        throw std::runtime_error("nvfp4 x2: a matrix of " + std::to_string(w_cols) + " columns not 8-byte aligned");
+    MulArgs a;
+    a.w = (const uint8_t*) w;
+    a.at = at;
+    a.stride = stride;
+    a.w_row = w_row;
+    a.w_rows = (int) w_rows;
+    a.steps = (int) (w_cols / kK);
+    a.xq = (const uint8_t*) xq;
+    a.x_row = row_bytes(w_cols);
+    a.gs = row_scales(xq, total_rows, w_cols);
+    a.bounds = bounds;
+    a.ids = ids;
+    a.from = from;
+    a.total_rows = (int) total_rows;
+    a.dst = dst;
+    a.ld = ld_dst;
+    a.vec = (uintptr_t) dst % 16 == 0 && ld_dst % 4 == 0;
+    const dim3 grid((unsigned) ((w_rows + kM - 1) / kM), (unsigned) ((max_rows + kN - 1) / kN), (unsigned) n);
+    if (nvfp4_x2_fast_enabled())
+        mul_kernel<true><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
+    else
+        mul_kernel<false><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
+    ck(cudaGetLastError(), at ? "product at offsets" : "product");
+}
+
 }  // namespace
+
+bool nvfp4_x2_fast_enabled() {
+    const int ov = g_fast_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_NVFP4_FAST");
+        return !(v && v[0] == '0');
+    }();
+    return env_on;
+}
+
+void nvfp4_x2_set_fast_override(int mode) { g_fast_override.store(mode, std::memory_order_relaxed); }
 
 // Asked once a device, and only for a matrix mmq_own.cu's x2_rows() lets through (an NVFP4 matrix, and the variable
 // asks for the products).  Without the 12xa image the probe itself fails or reports 0; that error is cleared, and an
@@ -245,7 +328,8 @@ bool nvfp4_x2_built() {
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         bool has = false;
         cudaFuncAttributes fa;
-        if (major == 12 && cudaFuncGetAttributes(&fa, (const void*) mul_kernel) == cudaSuccess) {
+        if (major == 12 && cudaFuncGetAttributes(&fa, (const void*) mul_kernel<false>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<true>) == cudaSuccess) {
             int* d = nullptr;
             int h = 0;
             if (cudaMalloc(&d, sizeof(int)) == cudaSuccess) {
@@ -253,8 +337,11 @@ bool nvfp4_x2_built() {
                 has = cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && h == 1;
                 cudaFree(d);
             }
-            has = has && cudaFuncSetAttribute((const void*) mul_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kSmemBytes) == cudaSuccess;
+            has = has &&
+                  cudaFuncSetAttribute((const void*) mul_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       kSmemBytes) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       kSmemBytes) == cudaSuccess;
         }
         if (!pending) cudaGetLastError();
         known[dev].store(has ? 2 : 1);
@@ -276,29 +363,13 @@ void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t col
 void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                   const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                   int64_t ld_dst, void* stream, const int32_t* from) {
-    if (n <= 0 || max_rows <= 0 || w_rows <= 0) return;
-    const size_t w_row = (size_t) (w_cols / kBlock) * kBlockBytes;
-    if (w_cols % kK != 0 || (uintptr_t) w % 8 != 0 || (n > 1 && stride % 8 != 0))
-        throw std::runtime_error("nvfp4 x2: a matrix of " + std::to_string(w_cols) + " columns not 8-byte aligned");
-    MulArgs a;
-    a.w = (const uint8_t*) w;
-    a.stride = stride;
-    a.w_row = w_row;
-    a.w_rows = (int) w_rows;
-    a.steps = (int) (w_cols / kK);
-    a.xq = (const uint8_t*) xq;
-    a.x_row = row_bytes(w_cols);
-    a.gs = row_scales(xq, total_rows, w_cols);
-    a.bounds = bounds;
-    a.ids = ids;
-    a.from = from;
-    a.total_rows = (int) total_rows;
-    a.dst = dst;
-    a.ld = ld_dst;
-    a.vec = (uintptr_t) dst % 16 == 0 && ld_dst % 4 == 0;
-    const dim3 grid((unsigned) ((w_rows + kM - 1) / kM), (unsigned) ((max_rows + kN - 1) / kN), (unsigned) n);
-    mul_kernel<<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
-    ck(cudaGetLastError(), "product");
+    launch_mul(w, nullptr, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream, from);
+}
+
+void nvfp4_x2_mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+                     int64_t ld_dst, void* stream, const int32_t* from) {
+    launch_mul(w, at, w_rows, w_cols, 0, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream, from);
 }
 
 }  // namespace strata::poly

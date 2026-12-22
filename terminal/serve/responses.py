@@ -407,7 +407,7 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
             raise ResponsesError("a tool needs a type", param + ".type")
 
 
-def request_tools(req: dict):
+def request_tools(req: dict, *, keep_none: bool = False):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
     tools, names, skipped = [], {}, []
     given = req.get("tools") or []
@@ -419,8 +419,7 @@ def request_tools(req: dict):
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
     _declare_tools(list(given) + extra, "tools", tools, names, skipped)
-    choice = req.get("tool_choice")
-    if choice == "none":
+    if not keep_none and req.get("tool_choice") == "none":
         return None, names, skipped
     return tools or None, names, skipped
 

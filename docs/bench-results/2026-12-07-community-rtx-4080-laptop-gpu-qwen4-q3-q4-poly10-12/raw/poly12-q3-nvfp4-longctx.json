@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "tool": "linux-engines/bench/qwen4-longctx-probe.py",
+  "date": "2026-12-07",
+  "params": {
+    "engine": "poly.12 (v0.2.20-poly.12)",
+    "engine_version": "0.1.66",
+    "engine_commit": "461eeed",
+    "kv": "nvfp4",
+    "max_context": "262144 and 524288",
+    "max_tokens": 24,
+    "temperature": 0.0,
+    "needle_marker": "74219",
+    "prompt": "repeated neutral paragraph, needle at midpoint",
+    "questions": 1
+  },
+  "machine": {
+    "gpu": [
+      "NVIDIA GeForce RTX 4080 Laptop GPU"
+    ],
+    "gpu_vram_mib": 12282,
+    "gpu_driver": "595.112.07",
+    "gpu_detail": [
+      {
+        "power_limit_w": "[N/A]",
+        "power_draw_w": "111.55",
+        "pcie": "gen4 x8",
+        "pstate": "P0",
+        "temp_c": "66"
+      }
+    ],
+    "cuda": "13.2",
+    "engine_build": null,
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13650HX",
+    "cpu_cores": 14,
+    "storage": "nvme0n1 PC711 NVMe SK hynix 512GB nvme",
+    "cpu_threads": 20,
+    "ram_gib": 31.0,
+    "os": "Linux 7.0.0-44-generic",
+    "python": "3.12.15",
+    "strata_version": "0.1.66",
+    "strata_commit": null,
+    "engine_version": "0.1.66",
+    "model": "qwen4-35b-a3b-ud-q3_k_xl-p12-nvfp4-fullkv-longctx",
+    "quant": null,
+    "context": 262144,
+    "parallel_slots": 1,
+    "config": {},
+    "launch": null,
+    "engine_info": {
+      "model": "qwen4-35b-a3b-ud-q3_k_xl-p12-nvfp4-fullkv",
+      "max_context": 262144,
+      "images": true,
+      "gen": 1,
+      "version": "0.1.66",
+      "context": 262144,
+      "expert_slots": 4972,
+      "expert_cache_mib": 7453,
+      "pool_workers": 14,
+      "conversation_cache_mib": 0,
+      "conversation_cache_slots": 4,
+      "conversation_cache_min_free_mib": 2560,
+      "reserve_mib": 742,
+      "vram_free_mib": 725,
+      "vram_elastic": 1,
+      "batch_slots": 0,
+      "co_read": 0,
+      "sessions": 1,
+      "vision_shm": 1,
+      "bin_tok": 1,
+      "logit_bias": 1,
+      "pinned_tokens": 0,
+      "pinned_slots": 0,
+      "engine": "0.1.66",
+      "drafting": "off",
+      "drafting_note": ""
+    },
+    "vram_after": {
+      "elastic": true
+    }
+  },
+  "results": {
+    "longctx": [
+      {
+        "target_tokens": 26500,
+        "actual_prompt_tokens": 21978,
+        "context": 262144,
+        "prefill_tps": 2726.5,
+        "decode_tps": 72.3,
+        "needle": "YES"
+      },
+      {
+        "target_tokens": 53000,
+        "actual_prompt_tokens": 43902,
+        "context": 262144,
+        "prefill_tps": 2768.9,
+        "decode_tps": 130.5,
+        "needle": "YES"
+      },
+      {
+        "target_tokens": 106000,
+        "actual_prompt_tokens": 87750,
+        "context": 262144,
+        "prefill_tps": 2544.5,
+        "decode_tps": 127.2,
+        "needle": "YES"
+      },
+      {
+        "target_tokens": 211000,
+        "actual_prompt_tokens": 174402,
+        "context": 524288,
+        "prefill_tps": 2341.4,
+        "decode_tps": 74.2,
+        "needle": "YES"
+      },
+      {
+        "target_tokens": 496000,
+        "actual_prompt_tokens": 409998,
+        "context": 524288,
+        "prefill_tps": 1433.0,
+        "decode_tps": 68.7,
+        "needle": "YES"
+      }
+    ],
+    "needle_hits": 5,
+    "needle_total": 5
+  }
+}

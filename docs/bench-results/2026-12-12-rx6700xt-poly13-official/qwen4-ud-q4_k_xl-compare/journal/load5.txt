@@ -1,0 +1,182 @@
+2026-12-12T08:43:23+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: loading the model (the first start takes a minute or two) ...
+2026-12-12T08:43:23+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] starting the engine: reading the model's weights ...
+2026-12-12T08:43:36+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+2026-12-12T08:43:36+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+2026-12-12T08:43:36+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]:        Monitor: http://127.0.0.1:8099/ in a browser; close this window to stop the model
+2026-12-12T08:43:41+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 22 of 45 tokens, 3 s so far
+2026-12-12T08:43:43+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 9 of max 24 tokens, 8.9 tok/s, 5 s
+2026-12-12T08:43:44+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 18 of max 24 tokens, 8.9 tok/s, 6 s
+2026-12-12T08:43:44+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 6 s (11.7 tok/s) (length, cancel=False), expert cache 47.1% hit
+2026-12-12T08:43:47+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 135 of 271 tokens, 4 s so far
+2026-12-12T08:43:48+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 1 tokens in 4 s (no speed) (length, cancel=False), expert cache 32.7% hit
+2026-12-12T08:43:49+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 458 of 917 tokens, 2 s so far
+2026-12-12T08:43:50+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 1 tokens in 2 s (no speed) (length, cancel=False), expert cache 36.0% hit
+2026-12-12T08:43:51+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 350 of 1,028 tokens, 1 s so far
+2026-12-12T08:43:52+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 751 of 1,028 tokens, 2 s so far
+2026-12-12T08:43:53+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 951 of 1,028 tokens, 3 s so far
+2026-12-12T08:43:54+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 8 tokens in 4 s (26.2 tok/s) (length, cancel=False), expert cache 70.1% hit
+2026-12-12T08:43:55+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 8 of max 100 tokens, 32.0 tok/s, 1 s
+2026-12-12T08:43:56+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 70 of max 100 tokens, 61.0 tok/s, 2 s
+2026-12-12T08:43:56+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (67.0 tok/s) (length, cancel=False), expert cache 81.0% hit
+2026-12-12T08:43:57+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 11 of max 100 tokens, 44.0 tok/s, 1 s
+2026-12-12T08:43:58+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 74 of max 100 tokens, 61.0 tok/s, 2 s
+2026-12-12T08:43:58+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (64.0 tok/s) (length, cancel=False), expert cache 75.2% hit
+2026-12-12T08:43:59+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 7 of max 100 tokens, 28.0 tok/s, 1 s
+2026-12-12T08:44:00+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 63 of max 100 tokens, 52.7 tok/s, 2 s
+2026-12-12T08:44:01+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 3 s (55.7 tok/s) (length, cancel=False), expert cache 73.5% hit
+2026-12-12T08:44:02+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 17 of max 100 tokens, 68.0 tok/s, 1 s
+2026-12-12T08:44:03+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (94.2 tok/s) (length, cancel=False), expert cache 74.1% hit
+2026-12-12T08:44:04+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 18 of max 100 tokens, 72.0 tok/s, 1 s
+2026-12-12T08:44:05+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 81 of max 100 tokens, 64.8 tok/s, 2 s
+2026-12-12T08:44:05+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (69.6 tok/s) (length, cancel=False), expert cache 84.5% hit
+2026-12-12T08:44:06+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 9 of max 100 tokens, 36.0 tok/s, 1 s
+2026-12-12T08:44:07+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 73 of max 100 tokens, 59.0 tok/s, 2 s
+2026-12-12T08:44:07+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (63.7 tok/s) (length, cancel=False), expert cache 80.2% hit
+2026-12-12T08:44:09+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 16 of max 100 tokens, 64.0 tok/s, 1 s
+2026-12-12T08:44:09+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (86.9 tok/s) (length, cancel=False), expert cache 73.3% hit
+2026-12-12T08:44:10+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 16 of max 100 tokens, 64.0 tok/s, 1 s
+2026-12-12T08:44:11+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 91 of max 100 tokens, 73.7 tok/s, 2 s
+2026-12-12T08:44:12+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (75.4 tok/s) (length, cancel=False), expert cache 84.5% hit
+2026-12-12T08:44:13+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 11 of max 100 tokens, 44.0 tok/s, 1 s
+2026-12-12T08:44:14+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 80 of max 100 tokens, 64.6 tok/s, 2 s
+2026-12-12T08:44:14+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 100 tokens in 2 s (67.2 tok/s) (length, cancel=False), expert cache 81.2% hit
+2026-12-12T08:44:16+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 490 of 4,020 tokens, 2 s so far
+2026-12-12T08:44:17+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,666 of 4,020 tokens, 3 s so far
+2026-12-12T08:44:18+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,744 of 4,020 tokens, 4 s so far
+2026-12-12T08:44:19+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,724 of 4,020 tokens, 5 s so far
+2026-12-12T08:44:20+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 6 s (52.2 tok/s) (length, cancel=False), expert cache 80.2% hit
+2026-12-12T08:44:21+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 392 of 4,020 tokens, 1 s so far
+2026-12-12T08:44:22+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,568 of 4,020 tokens, 2 s so far
+2026-12-12T08:44:23+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,744 of 4,020 tokens, 3 s so far
+2026-12-12T08:44:24+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,724 of 4,020 tokens, 4 s so far
+2026-12-12T08:44:25+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 5 s (63.3 tok/s) (length, cancel=False), expert cache 87.2% hit
+2026-12-12T08:44:26+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 980 of 4,020 tokens, 2 s so far
+2026-12-12T08:44:27+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,156 of 4,020 tokens, 3 s so far
+2026-12-12T08:44:28+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,234 of 4,020 tokens, 4 s so far
+2026-12-12T08:44:29+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 5 s (69.4 tok/s) (length, cancel=False), expert cache 90.1% hit
+2026-12-12T08:44:30+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 391 of 16,058 tokens, 1 s so far
+2026-12-12T08:44:32+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,958 of 16,058 tokens, 2 s so far
+2026-12-12T08:44:33+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,524 of 16,058 tokens, 3 s so far
+2026-12-12T08:44:34+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 5,874 of 16,058 tokens, 5 s so far
+2026-12-12T08:44:36+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,832 of 16,058 tokens, 7 s so far
+2026-12-12T08:44:37+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,399 of 16,058 tokens, 8 s so far
+2026-12-12T08:44:38+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,965 of 16,058 tokens, 9 s so far
+2026-12-12T08:44:39+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,532 of 16,058 tokens, 10 s so far
+2026-12-12T08:44:41+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,098 of 16,058 tokens, 11 s so far
+2026-12-12T08:44:42+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 15,665 of 16,058 tokens, 12 s so far
+2026-12-12T08:44:42+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 13 s (69.2 tok/s) (length, cancel=False), expert cache 90.9% hit
+2026-12-12T08:44:44+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 391 of 16,058 tokens, 2 s so far
+2026-12-12T08:44:45+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,958 of 16,058 tokens, 3 s so far
+2026-12-12T08:44:47+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 4,307 of 16,058 tokens, 5 s so far
+2026-12-12T08:44:48+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 6,266 of 16,058 tokens, 6 s so far
+2026-12-12T08:44:50+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,832 of 16,058 tokens, 7 s so far
+2026-12-12T08:44:51+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,399 of 16,058 tokens, 8 s so far
+2026-12-12T08:44:52+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,965 of 16,058 tokens, 9 s so far
+2026-12-12T08:44:53+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,532 of 16,058 tokens, 11 s so far
+2026-12-12T08:44:54+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,098 of 16,058 tokens, 12 s so far
+2026-12-12T08:44:55+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 15,665 of 16,058 tokens, 13 s so far
+2026-12-12T08:44:56+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 14 s (69.8 tok/s) (length, cancel=False), expert cache 92.4% hit
+2026-12-12T08:44:58+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 391 of 16,058 tokens, 2 s so far
+2026-12-12T08:44:59+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,958 of 16,058 tokens, 3 s so far
+2026-12-12T08:45:01+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 4,307 of 16,058 tokens, 5 s so far
+2026-12-12T08:45:02+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 6,266 of 16,058 tokens, 6 s so far
+2026-12-12T08:45:03+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,832 of 16,058 tokens, 7 s so far
+2026-12-12T08:45:05+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,399 of 16,058 tokens, 9 s so far
+2026-12-12T08:45:06+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,965 of 16,058 tokens, 10 s so far
+2026-12-12T08:45:07+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,532 of 16,058 tokens, 11 s so far
+2026-12-12T08:45:08+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,098 of 16,058 tokens, 12 s so far
+2026-12-12T08:45:09+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 15,665 of 16,058 tokens, 13 s so far
+2026-12-12T08:45:10+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 24 tokens in 14 s (72.4 tok/s) (length, cancel=False), expert cache 93.3% hit
+2026-12-12T08:45:12+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 272 of 546 tokens, 3 s so far
+2026-12-12T08:45:13+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 12 tokens in 3 s (79.9 tok/s) (stop, cancel=False), expert cache 25.3% hit
+2026-12-12T08:45:14+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 727 of 4,047 tokens, 1 s so far
+2026-12-12T08:45:15+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,152 of 4,047 tokens, 2 s so far
+2026-12-12T08:45:16+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,173 of 4,047 tokens, 3 s so far
+2026-12-12T08:45:17+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,195 of 4,047 tokens, 4 s so far
+2026-12-12T08:45:19+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 61 of max 64 tokens, 60.8 tok/s, 6 s
+2026-12-12T08:45:19+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 64 tokens in 6 s (63.7 tok/s) (length, cancel=False), expert cache 75.6% hit
+2026-12-12T08:45:20+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 4,421 of 5,709 tokens, 1 s so far
+2026-12-12T08:45:21+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 5,162 of 5,709 tokens, 2 s so far
+2026-12-12T08:45:23+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 56 tokens in 4 s (67.6 tok/s) (stop, cancel=False), expert cache 85.0% hit
+2026-12-12T08:45:24+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 6,166 of 9,069 tokens, 1 s so far
+2026-12-12T08:45:25+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,133 of 9,069 tokens, 2 s so far
+2026-12-12T08:45:26+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,020 of 9,069 tokens, 3 s so far
+2026-12-12T08:45:27+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,826 of 9,069 tokens, 4 s so far
+2026-12-12T08:45:29+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 50 tokens in 6 s (69.3 tok/s) (stop, cancel=False), expert cache 89.7% hit
+2026-12-12T08:45:30+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,527 of 11,917 tokens, 1 s so far
+2026-12-12T08:45:31+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,482 of 11,917 tokens, 2 s so far
+2026-12-12T08:45:32+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 11,370 of 11,917 tokens, 3 s so far
+2026-12-12T08:45:33+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 52 tokens in 5 s (66.0 tok/s) (stop, cancel=False), expert cache 90.6% hit
+2026-12-12T08:45:35+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,327 of 14,916 tokens, 1 s so far
+2026-12-12T08:45:36+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 13,261 of 14,916 tokens, 2 s so far
+2026-12-12T08:45:37+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,124 of 14,916 tokens, 3 s so far
+2026-12-12T08:45:38+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,916 of 14,916 tokens, 4 s so far
+2026-12-12T08:45:39+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 56 tokens in 5 s (70.7 tok/s) (stop, cancel=False), expert cache 89.2% hit
+2026-12-12T08:45:40+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 272 of 546 tokens, 2 s so far
+2026-12-12T08:45:41+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 13 tokens in 2 s (82.8 tok/s) (stop, cancel=False), expert cache 27.9% hit
+2026-12-12T08:45:42+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,153 of 4,048 tokens, 1 s so far
+2026-12-12T08:45:43+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,174 of 4,048 tokens, 2 s so far
+2026-12-12T08:45:44+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,196 of 4,048 tokens, 4 s so far
+2026-12-12T08:45:46+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 64 tokens in 5 s (73.8 tok/s) (length, cancel=False), expert cache 89.4% hit
+2026-12-12T08:45:47+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 4,422 of 5,710 tokens, 1 s so far
+2026-12-12T08:45:48+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 5,163 of 5,710 tokens, 2 s so far
+2026-12-12T08:45:50+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 56 tokens in 4 s (76.5 tok/s) (stop, cancel=False), expert cache 92.6% hit
+2026-12-12T08:45:51+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 6,167 of 9,070 tokens, 1 s so far
+2026-12-12T08:45:52+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,134 of 9,070 tokens, 2 s so far
+2026-12-12T08:45:53+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,021 of 9,070 tokens, 3 s so far
+2026-12-12T08:45:54+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,827 of 9,070 tokens, 4 s so far
+2026-12-12T08:45:55+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 55 tokens in 5 s (74.6 tok/s) (stop, cancel=False), expert cache 93.8% hit
+2026-12-12T08:45:56+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,533 of 11,923 tokens, 1 s so far
+2026-12-12T08:45:57+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,488 of 11,923 tokens, 2 s so far
+2026-12-12T08:45:58+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 11,376 of 11,923 tokens, 3 s so far
+2026-12-12T08:46:00+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 54 tokens in 5 s (78.7 tok/s) (stop, cancel=False), expert cache 93.1% hit
+2026-12-12T08:46:01+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,335 of 14,924 tokens, 1 s so far
+2026-12-12T08:46:02+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 13,269 of 14,924 tokens, 2 s so far
+2026-12-12T08:46:03+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,132 of 14,924 tokens, 3 s so far
+2026-12-12T08:46:04+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,924 of 14,924 tokens, 4 s so far
+2026-12-12T08:46:05+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 63 tokens in 5 s (75.3 tok/s) (stop, cancel=False), expert cache 92.5% hit
+2026-12-12T08:46:07+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 272 of 546 tokens, 2 s so far
+2026-12-12T08:46:07+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 13 tokens in 2 s (80.2 tok/s) (stop, cancel=False), expert cache 29.9% hit
+2026-12-12T08:46:08+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 1,153 of 4,048 tokens, 1 s so far
+2026-12-12T08:46:09+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 2,174 of 4,048 tokens, 2 s so far
+2026-12-12T08:46:10+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 3,196 of 4,048 tokens, 3 s so far
+2026-12-12T08:46:12+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 64 tokens in 5 s (69.6 tok/s) (length, cancel=False), expert cache 91.5% hit
+2026-12-12T08:46:13+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 4,461 of 5,710 tokens, 1 s so far
+2026-12-12T08:46:15+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 5,163 of 5,710 tokens, 2 s so far
+2026-12-12T08:46:16+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 5,710 of 5,710 tokens, 3 s so far
+2026-12-12T08:46:16+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 57 tokens in 4 s (76.0 tok/s) (stop, cancel=False), expert cache 92.5% hit
+2026-12-12T08:46:17+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 6,168 of 9,071 tokens, 1 s so far
+2026-12-12T08:46:18+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 7,135 of 9,071 tokens, 2 s so far
+2026-12-12T08:46:20+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,022 of 9,071 tokens, 3 s so far
+2026-12-12T08:46:21+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 8,828 of 9,071 tokens, 4 s so far
+2026-12-12T08:46:22+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 59 tokens in 5 s (70.8 tok/s) (stop, cancel=False), expert cache 94.3% hit
+2026-12-12T08:46:23+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 9,538 of 11,928 tokens, 1 s so far
+2026-12-12T08:46:24+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 10,493 of 11,928 tokens, 2 s so far
+2026-12-12T08:46:25+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 11,381 of 11,928 tokens, 3 s so far
+2026-12-12T08:46:26+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 51 tokens in 5 s (71.6 tok/s) (stop, cancel=False), expert cache 93.7% hit
+2026-12-12T08:46:28+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 12,337 of 14,926 tokens, 1 s so far
+2026-12-12T08:46:29+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 13,271 of 14,926 tokens, 2 s so far
+2026-12-12T08:46:30+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,134 of 14,926 tokens, 3 s so far
+2026-12-12T08:46:31+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 14,926 of 14,926 tokens, 4 s so far
+2026-12-12T08:46:32+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 64 tokens in 5 s (83.1 tok/s) (stop, cancel=False), expert cache 93.4% hit
+2026-12-12T08:46:33+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 38 of 78 tokens, 1 s so far
+2026-12-12T08:46:34+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 52 of max 128 tokens, 50.8 tok/s, 2 s
+2026-12-12T08:46:35+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 111 of max 128 tokens, 54.6 tok/s, 3 s
+2026-12-12T08:46:35+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 4 s (55.8 tok/s) (length, cancel=False), expert cache 74.5% hit
+2026-12-12T08:46:37+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] reading the prompt: 36 of 73 tokens, 1 s so far
+2026-12-12T08:46:38+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 70 of max 128 tokens, 69.0 tok/s, 2 s
+2026-12-12T08:46:39+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 3 s (67.8 tok/s) (length, cancel=False), expert cache 82.8% hit
+2026-12-12T08:46:40+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 7 of max 128 tokens, 28.0 tok/s, 1 s
+2026-12-12T08:46:41+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 81 of max 128 tokens, 71.8 tok/s, 2 s
+2026-12-12T08:46:41+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 3 s (74.5 tok/s) (length, cancel=False), expert cache 86.5% hit
+2026-12-12T08:46:42+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 6 of max 128 tokens, 24.0 tok/s, 1 s
+2026-12-12T08:46:43+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 68 of max 128 tokens, 61.8 tok/s, 2 s
+2026-12-12T08:46:44+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 3 s (63.0 tok/s) (length, cancel=False), expert cache 85.4% hit
+2026-12-12T08:46:45+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 8 of max 128 tokens, 32.0 tok/s, 1 s
+2026-12-12T08:46:46+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 81 of max 128 tokens, 71.7 tok/s, 2 s
+2026-12-12T08:46:47+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 3 s (71.2 tok/s) (length, cancel=False), expert cache 85.5% hit
+2026-12-12T08:46:48+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 10 of max 128 tokens, 40.0 tok/s, 1 s
+2026-12-12T08:46:49+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] answering: 80 of max 128 tokens, 69.1 tok/s, 2 s
+2026-12-12T08:46:50+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] done: 128 tokens in 3 s (71.1 tok/s) (length, cancel=False), expert cache 87.0% hit
+2026-12-12T08:46:50+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] stopping (Ctrl+C again to end the engine at once) ...
+2026-12-12T08:46:51+00:00 <host> run-qwen4-ud-q4_k_xl.sh[270353]: [strata] stopped

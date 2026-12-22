@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from strata_control import vram_fit
-from strata_control.childenv import quiet_crash_env
+from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
 from strata_control import reader_room
 from strata_control import atomic as _atomic_mod
 from dataclasses import dataclass, field
@@ -526,7 +526,11 @@ def own_log_path(base: dict) -> str | None:
 #: "vram_reserve_mib" (an engine option that already survives as a flag in "args" with its "user_args" copy).
 WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position",
                      "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor",
-                     "drop_oldest", "truncate_middle", "preserve_thinking", "switch_on_request")     # (the last four: PolyStrata's)
+                     # PolyStrata's settings
+                     "drop_oldest", "truncate_middle", "preserve_thinking", "switch_on_request",
+                     "trace_events", "thinking_max_codeblocks", "script_filter",
+                     "conversation_cache_disk_mib", "conversation_cache_disk_queue_mib",
+                     "conversation_cache_disk_min_tokens", "conversation_cache_prefault_mib")
 WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
@@ -927,9 +931,9 @@ class Runner:
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
-        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1, **kw)
+                             encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1,
+                             **windows_no_window_kwargs())
         self.children.append(p)
         return p
 

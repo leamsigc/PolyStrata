@@ -41,6 +41,13 @@ backend compatible.
   packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
+- **Zero-byte diff on the Strata project's core.** Keep upstream [Strata](https://github.com/Niko1221/Strata) core engine
+  files byte-identical (0-byte diff) so merges from upstream stay clean: do not edit `engine/src/` outside
+  `engine/src/poly/`, `engine/include/`, or upstream `strata` core files in `engine/cmake/`, `engine/metal/`, or
+  `engine/sycl/`. Fixes for the upstream `strata` core go to [Strata](https://github.com/Niko1221/Strata)
+  first and come here on the next merge. Put PolyStrata and `strata-poly` changes in `engine/src/poly/` (and
+  `engine/cmake/strata_poly.cmake`), PolyStrata's `strata-poly` paths in `engine/metal/` and `engine/sycl/`,
+  `terminal/`, and `docs/`.
 - Text taken from the Strata project names that project. After merging from it,
   `python terminal/tools/polystrata_names.py` writes PolyStrata again; its first lines say what it leaves alone.
 - Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,
@@ -49,6 +56,17 @@ backend compatible.
 - Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
   Setup's own tests run without a GPU or downloads:
   `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
+- **Three layers of Apple Silicon benchmarks** ([docs/M4_QUICK_BENCH.md](docs/M4_QUICK_BENCH.md)). They were made and
+  checked on a 16 GB Apple M4 MacBook with Metal only; other Macs, CUDA, HIP, SYCL, Linux and Windows are not checked.
+  Use the smallest layer that answers the question, and never run two 35B processes at once on a 16 GB Mac:
+  - Layer 1, `tools/bench_m4_ops.py`: Metal and NEON kernel parity and the `poly_mv_bench` micro-benchmark, after a
+    C++ or Metal kernel change.
+  - Layer 2, `tools/bench_m4_quick.py`: a repeatable HTTP benchmark with `--save` / `--compare`. Its presets
+    (`m4-16gb-*`) are for a 16 GB M4 and Qwen4; `--url` points it at another OpenAI-compatible server.
+  - Layer 3, `tools/bench_m4_l2.py`: Linger end to end, `--mode smoke` before a large merge and `--mode full --grade`
+    overnight.
+  - Their own tests need no GPU: `python3 -m unittest -v tools/test_bench_m4_ops.py tools/test_bench_m4_quick.py
+    tools/test_bench_m4_l2.py`.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
 
@@ -64,6 +82,9 @@ follow it whether a person or an agent writes the text. The short version:
 - One problem per pull request. Lead with the problem and the result, then the approach, then the validation
   (passed, failed and not run, kept apart) and the limits.
 - A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
+- Keep a 0-byte diff against the Strata project's core files; put `strata-poly` changes in `engine/src/poly/`,
+  `engine/metal/`, `engine/sycl/`, `terminal/`, and `docs/`, and send upstream `strata` core fixes to
+  [Strata](https://github.com/Niko1221/Strata) first.
 - Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
 - Change a default only where you measured it faster, and show the numbers with what they were measured on.
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as

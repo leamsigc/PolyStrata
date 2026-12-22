@@ -1,0 +1,2001 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index c3cb5c7e5ed608a6aa9ebc9376cf82af8e6f229c..6794608e07234755e3b3d005f850f8bc01e76be4 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -94,6 +94,8 @@ if(STRATA_BUILD_TESTS)
+   add_test(NAME poly_stream_stage_test COMMAND poly_stream_stage_test)
+   add_executable(poly_split_plan_test src/poly/split_plan_test.cpp)
+   add_test(NAME poly_split_plan_test COMMAND poly_split_plan_test)
++  add_executable(poly_stage_telemetry_test src/poly/stage_telemetry_test.cpp)
++  add_test(NAME poly_stage_telemetry_test COMMAND poly_stage_telemetry_test)
+   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
+   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
+   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 79865089be96f88553c1f9c19f598b1b5a1fbbb5..729b567fe0e743ae12b4d2681f9535e9c619c488 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -3860,6 +3860,121 @@ size_t Engine::stage_arena_bytes(int stage) const {
+     return e ? e->arena_.mapped : 0;
+ }
+ 
++StageStatsSample Engine::stage_local_stats_sample() const noexcept {
++    StageStatsSample out{};
++    out.gpu_experts = stats_.gpu_experts;
++    out.cpu_experts = stats_.cpu_experts;
++    out.batch_cached = stats_.batch_cached;
++    out.batch_staged = stats_.batch_staged;
++    out.swapped_experts = stats_.swapped_experts;
++    out.tail_experts = stats_.tail_experts;
++    out.deferred_experts = stats_.deferred_experts;
++    out.ahead_sent = stats_.ahead_sent;
++    out.ahead_used = stats_.ahead_used;
++    out.tmac_cpu_experts = stats_.tmac_cpu_experts;
++    out.stage_htod_bytes = stats_.htod_bytes;
++    out.stage_htod_count = stats_.htod_count;
++    out.swap_htod_bytes = swap_htod_bytes_.load(std::memory_order_relaxed);
++    out.swap_htod_count = swap_htod_count_.load(std::memory_order_relaxed);
++    out.cpu_ms = stats_.cpu_ms;
++    out.route_wait_ms = stats_.route_wait_ms;
++    out.stage_wait_ms = stats_.stage_wait_ms;
++    return out;
++}
++
++StageIdentity Engine::stage_local_identity(int stage_index, int stage_count) const noexcept {
++    StageIdentity id{};
++    id.stage_index = stage_index;
++    id.stage_count = stage_count;
++    id.device_id = device_;
++    id.layer_lo = lo_;
++    id.layer_hi = hi_;
++    id.owns_draft_layer = !next_ && draft_;
++    id.draft_layer = id.owns_draft_layer ? n_layer_ : -1;
++    return id;
++}
++
++StageResidencySnapshot Engine::stage_local_residency() const noexcept {
++    StageResidencySnapshot snap{};
++    snap.resident_capacity = (std::max)(full_cached_, cached_);
++    snap.resident_experts = cached_;
++    snap.total_experts = n_moe_ * n_expert_;
++    snap.cache_bytes_used = static_cast<int64_t>(exp_at_);
++    if (vmm_) {
++        snap.arena_mapped_bytes = static_cast<int64_t>(arena_.mapped);
++    }
++    return snap;
++}
++
++void Engine::set_stage_telemetry_enabled(bool on) {
++    for (Engine* e = this; e; e = e->next_.get()) {
++        e->stage_tel_on_ = on;
++        if (on) {
++            if (!e->stage_tel_) e->stage_tel_ = std::make_unique<StageTelemetryTracker>();
++        } else {
++            e->stage_tel_.reset();
++        }
++    }
++}
++
++void Engine::begin_stage_telemetry_request(uint64_t request_seq) {
++    for (Engine* e = this; e; e = e->next_.get()) {
++        if (!e->stage_tel_on_) continue;
++        if (!e->stage_tel_) e->stage_tel_ = std::make_unique<StageTelemetryTracker>();
++        e->stage_tel_->begin_request(request_seq, TelemetryPhase::kPrefill, e->stage_local_stats_sample(), e->cached_);
++    }
++}
++
++void Engine::set_stage_telemetry_phase(TelemetryPhase phase) {
++    for (Engine* e = this; e; e = e->next_.get()) {
++        if (!e->stage_tel_on_ || !e->stage_tel_) continue;
++        e->stage_tel_->transition_phase(phase, e->stage_local_stats_sample(), e->cached_);
++    }
++}
++
++std::vector<StagePhaseRecord> Engine::finish_stage_telemetry_request() {
++    std::vector<StagePhaseRecord> out;
++    const int n_stages = stage_count();
++    int idx = 0;
++    for (Engine* e = this; e; e = e->next_.get(), ++idx) {
++        if (!e->stage_tel_on_ || !e->stage_tel_) continue;
++        auto recs = e->stage_tel_->finish_request(
++            e->stage_local_stats_sample(), e->stage_local_identity(idx, n_stages), e->stage_local_residency());
++        out.insert(out.end(), std::make_move_iterator(recs.begin()), std::make_move_iterator(recs.end()));
++    }
++    return out;
++}
++
++void Engine::abort_stage_telemetry_request() {
++    for (Engine* e = this; e; e = e->next_.get()) {
++        if (e->stage_tel_) e->stage_tel_->abort_request();
++    }
++}
++
++void Engine::tel_record_card_moe(int64_t routed_picks, bool bell_active) noexcept {
++    if (stage_tel_on_) [[unlikely]] {
++        stage_tel_->record_card_moe_pass(routed_picks, bell_active, all_cached(), opt_.tail_skip);
++    }
++}
++
++Engine::StagePhaseScope::StagePhaseScope(Engine& e, TelemetryPhase next) noexcept : engine(e) {
++    if (engine.stage_tel_on_) [[unlikely]] {
++        if (engine.stage_tel_ && engine.stage_tel_->active()) {
++            prev = engine.stage_tel_->phase();
++            if (prev != next && prev != TelemetryPhase::kNone) {
++                active = true;
++                engine.stage_tel_->transition_phase(next, engine.stage_local_stats_sample(), engine.cached_);
++            }
++        }
++    }
++}
++
++Engine::StagePhaseScope::~StagePhaseScope() {
++    if (active && engine.stage_tel_on_ && engine.stage_tel_ && engine.stage_tel_->active()) {
++        engine.stage_tel_->transition_phase(prev, engine.stage_local_stats_sample(), engine.cached_);
++    }
++}
++
+ StageKvCeiling Engine::kv_ceiling_card(int stage_idx, int64_t cap_tokens) const {
+     OnCard here(device_, split_);
+     StageKvCeiling out{};
+@@ -4217,6 +4332,7 @@ void Engine::shrink_cache(size_t bytes) {
+             from = nullptr;
+         }
+         --cached_;
++        if (stage_tel_on_) [[unlikely]] stage_tel_->record_shrink_eviction(1);
+     }
+     slots_table_dirty_ = true;
+     sync_st("the expert cache");
+@@ -6092,6 +6208,7 @@ void Engine::resize_card_cache(int mib) {
+     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
+     if (freeze_experts_ || expert_cap_ >= 0) return;
+     const bool was_all_cached = all_cached();
++    const int before_cached = cached_;
+     OnCard here(device_, split_);
+     stop_async_ranker();
+ #if defined(STRATA_GPU_METAL)
+@@ -6255,6 +6372,10 @@ void Engine::resize_card_cache(int mib) {
+         }
+     }
+     start_swaps();
++    if (stage_tel_on_ && stage_tel_ && stage_tel_->active()) [[unlikely]] {
++        if (before_cached > cached_) stage_tel_->record_shrink_eviction(before_cached - cached_);
++        else if (cached_ > before_cached) stage_tel_->record_refill_promotion(cached_ - before_cached);
++    }
+     if (was_all_cached != all_cached()) {
+         invalidate_card_moe_graphs();
+         if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
+@@ -7041,6 +7162,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
+             continue;
+         }
+         const size_t e = (size_t) c.e;
++        int64_t tel_ops = 0;
++        int64_t tel_bytes = 0;
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+         if (L.mxfp8_slots) {
+             const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
+@@ -7049,18 +7172,28 @@ int Engine::grow_cache(size_t bytes, bool later) {
+             moe_mxfp8::convert_q8_0_host(L.exp_up + e * L.u_stride, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
+             moe_mxfp8::convert_q8_0_host(L.exp_down + e * L.d_bytes, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
+             h2d(s, mx_tmp.data(), total_mx);
++            tel_ops = 1;
++            tel_bytes = (int64_t) total_mx;
+         } else
+ #endif
+         if (const uint8_t* m = mirror(c.il, c.e)) {
+             h2d(s, m, L.gu2() + L.d_bytes);
++            tel_ops = 1;
++            tel_bytes = (int64_t) (L.gu2() + L.d_bytes);
+             if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
+         } else {
+             h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+             h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+             h2d(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
++            tel_ops = 3;
++            tel_bytes = (int64_t) (L.gu2() + L.d_bytes);
+         }
+         L.slot[e] = s;
+         ++cached_;
++        if (stage_tel_on_) [[unlikely]] {
++            stage_tel_->record_refill_upload(tel_ops, tel_bytes);
++            stage_tel_->record_refill_promotion();
++        }
+         slots_table_dirty_ = true;
+     }
+     if (!to_give.empty()) {
+@@ -7083,17 +7216,24 @@ void Engine::fill_now() {
+     for (const Refill& r : refill_) {
+         Layer& L = layers_[(size_t) r.il];
+         const size_t e = (size_t) r.e;
++        int64_t tel_ops = 0;
+         if (const uint8_t* m = mirror(r.il, r.e)) {
+             h2d(r.slot, m, L.gu2() + L.d_bytes);
++            tel_ops = 1;
+             if (!refills_mirror()) to_give.emplace_back(r.il, r.e);
+         } else {
+             h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+             h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+             h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
++            tel_ops = 3;
+         }
+         L.slot[e] = r.slot;
+         coming_[(size_t) r.il * n_expert_ + e] = 0;
+         ++cached_;
++        if (stage_tel_on_) [[unlikely]] {
++            stage_tel_->record_refill_upload(tel_ops, (int64_t) (L.gu2() + L.d_bytes));
++            stage_tel_->record_refill_promotion();
++        }
+         slots_table_dirty_ = true;
+     }
+     if (!to_give.empty()) {
+@@ -7129,6 +7269,10 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
+                 L.slot[e] = le.slot;
+                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
+                 ++cached_;
++                if (stage_tel_on_) [[unlikely]] {
++                    stage_tel_->record_refill_upload(le.mirror ? 1 : 3, (int64_t) (L.gu2() + L.d_bytes));
++                    stage_tel_->record_refill_promotion();
++                }
+             }
+             sync_st("the expert cache");
+             for (const LoanEntry& le : entries)
+@@ -7181,6 +7325,10 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
+             L.slot[e] = le.slot;
+             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
+             ++cached_;
++            if (stage_tel_on_) [[unlikely]] {
++                stage_tel_->record_refill_upload(le.mirror ? 1 : 3, (int64_t) (L.gu2() + L.d_bytes));
++                stage_tel_->record_refill_promotion();
++            }
+         }
+         sync_st("the expert cache");
+         for (const LoanEntry& le : fallback)
+@@ -7288,6 +7436,7 @@ void Engine::finish_async_loan_return(bool wait) {
+             if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+             ++cached_;
+             ++stats_.swapped_experts;
++            if (stage_tel_on_) [[unlikely]] stage_tel_->record_refill_promotion();
+         }
+         loan_ret_.published = loan_ret_.landed;
+         staged_il_ = -1;
+@@ -7855,6 +8004,10 @@ void Engine::follow(int written) {
+                 s.gets = -1;
+             }
+             cached_ += s.adds;
++            if (stage_tel_on_) [[unlikely]] {
++                if (s.adds) stage_tel_->record_refill_promotion();
++                else stage_tel_->record_swap_promotion();
++            }
+             s.adds = false;
+             s.at.store(Swap::kFree);
+             ++stats_.swapped_experts;
+@@ -7939,6 +8092,7 @@ void Engine::follow(int written) {
+         s->e = in_e;
+         s->slot = given;
+         given = nullptr;
++        if (stage_tel_on_) [[unlikely]] stage_tel_->record_swap_eviction();
+         slots_table_dirty_ = true;
+         staged_il_ = -1;
+         ring_il_ = -1;
+@@ -12156,6 +12310,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+         float w_kept[kCpuRows] = {};
+         bool pruned[kCpuRows] = {};
+         int n_host = 0, n_cached = 0;
++        int64_t tel_hits = 0, tel_misses = 0, tel_post_pruned = 0;
+         // A row's routing is a softmax over every expert and a search for the likeliest: 3.4 us a row of Qwen3.6's
+         // 256, which on this thread was 27 us of a step's half of 8 rows.  The workers take a row each, as a prompt's
+         // rows (moe_rows()); --cache-bias's scores are in one buffer, so its rows go one by one here.
+@@ -12208,8 +12363,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 if (const uint8_t* s = L.slot[e]) {
+                     cached[n_cached++] = {s, we, at + t, (int) e};
+                     w_kept[t] += rk;
++                    ++tel_hits;
+                     continue;
+                 }
++                ++tel_misses;
+                 if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
+                     cached[n_cached++] = {s, we, at + t, (int) e};
+                     w_kept[t] += rk;
+@@ -12248,6 +12405,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_rel[j] < opt_.skip_weight;
+                 if (low) {
+                     ++stats_.tail_experts;
++                    ++tel_post_pruned;
+                     pruned[host[i].row] = true;
+                 } else {
+                     kept_e[kept] = host_e[i];
+@@ -12264,6 +12422,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_k[j] >= opt_.tail_skip;
+                 if (low) {
+                     ++stats_.tail_experts;
++                    ++tel_post_pruned;
+                     pruned[host[i].row] = true;
+                 } else {
+                     kept_e[kept] = host_e[i];
+@@ -12335,6 +12494,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 own = best;
+                 read |= 1u << kAheadGroups;
+                 ++stats_.ahead_sent;
++                if (stage_tel_on_) [[unlikely]] stage_tel_->record_stage_upload(1, (int64_t) (L.gu2() + L.d_bytes));
+                 int kept = 0;
+                 for (int i = 0; i < n_host; ++i) {
+                     if (host_e[i] == best) {
+@@ -12363,6 +12523,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+         }
+ #endif
+         stats_.cpu_experts += n_host;
++        if (stage_tel_on_) [[unlikely]] {
++#if !defined(STRATA_GPU_METAL)
++            const int64_t far_served = n_far;
++#else
++            const int64_t far_served = 0;
++#endif
++            stage_tel_->record_host_moe(tel_hits, tel_misses, (int64_t) n_cached + far_served, (int64_t) n_host,
++                                        tel_post_pruned);
++        }
+         // The launches cost this thread more than they cost the card, so each one less counts.  The cached experts
+         // go kSlots at a time, a launch a stage for all of them: gate and up, the activation, its quantization,
+         // down.  Then one launch adds up to kSumRows of them into their tokens' rows, in the order they came.  A
+@@ -12648,6 +12817,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+     float w_orig[kDeferMaxRows] = {};
+     float w_kept[kDeferMaxRows] = {};
+     bool pruned[kDeferMaxRows] = {};
++    int64_t tel_hits = 0, tel_misses = 0, tel_post_pruned = 0;
+     const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
+                             ? std::min(opt_.route_top, opt_.gpu_route_top)
+                             : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
+@@ -12690,8 +12860,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             if (const uint8_t* s = L.slot[e]) {
+                 cached.push_back({s, we, t, (int) e});
+                 w_kept[t] += rk;
++                ++tel_hits;
+                 continue;
+             }
++            ++tel_misses;
+             if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
+                 cached.push_back({s, we, t, (int) e});
+                 w_kept[t] += rk;
+@@ -12725,6 +12897,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_rel[(size_t) j] < opt_.skip_weight;
+             if (low) {
+                 ++stats_.tail_experts;
++                ++tel_post_pruned;
+                 pruned[host[(size_t) i].row] = true;
+             } else {
+                 host_e[(size_t) kept] = host_e[(size_t) i];
+@@ -12745,6 +12918,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_k[(size_t) j] >= opt_.tail_skip;
+             if (low) {
+                 ++stats_.tail_experts;
++                ++tel_post_pruned;
+                 pruned[host[(size_t) i].row] = true;
+             } else {
+                 host_e[(size_t) kept] = host_e[(size_t) i];
+@@ -12814,6 +12988,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             own = best;
+             read |= 1u << kAheadGroups;
+             ++stats_.ahead_sent;
++            if (stage_tel_on_) [[unlikely]] stage_tel_->record_stage_upload(1, (int64_t) (L.gu2() + L.d_bytes));
+             int kept = 0;
+             for (int i = 0; i < n_host; ++i) {
+                 if (host_e[(size_t) i] == best) {
+@@ -12866,6 +13041,15 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+     }
+ #endif
+     stats_.cpu_experts += n_imm;
++    if (stage_tel_on_) [[unlikely]] {
++#if !defined(STRATA_GPU_METAL)
++        const int64_t far_served = n_far;
++#else
++        const int64_t far_served = 0;
++#endif
++        stage_tel_->record_host_moe(tel_hits, tel_misses, (int64_t) n_cached + far_served,
++                                    (int64_t) (n_imm + n_def), tel_post_pruned);
++    }
+ 
+     const std::function<void()> launch = [&] {
+         if (split_) cudaSetDevice(device_);
+@@ -13702,6 +13886,9 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
+             stats_.cpu_experts += n_jobs + defer_n_jobs;
+             stats_.deferred_experts += defer_n_jobs;
+             stats_.gpu_experts += std::max(0, rr - n_jobs - defer_n_jobs - tail_skipped);
++            if (stage_tel_on_) [[unlikely]] {
++                stage_tel_->record_metal_bell_slot(rr, n_jobs + defer_n_jobs, tail_skipped);
++            }
+ 
+             const auto run_cpu_jobs = [&](int job_off, int count, float* out_buf) -> bool {
+                 CpuExpert host[kMetalBellMaxJobs];
+@@ -14017,6 +14204,7 @@ void Engine::bell_job_defer(uint32_t seq) {
+         clear_host_dropped(il, e);
+         return true;
+     };
++    int64_t tel_cpu_misses = 0;
+     if (n_imm > 0) {
+         CpuExpert imm[kBellJobs];
+         int n_imm_ok = 0;
+@@ -14030,6 +14218,7 @@ void Engine::bell_job_defer(uint32_t seq) {
+             stats_.cpu_ms += ms_since(t0);
+             stats_.cpu_experts += n_imm_ok;
+             stats_.gpu_experts -= n_imm_ok;
++            tel_cpu_misses += n_imm_ok;
+         } else {
+             // The GPU will still add h_cpu_ when seq[1] != 0: zero it so stale output from an earlier layer is not added.
+             std::memset(h_cpu_, 0, (size_t) rows * n_embd_ * sizeof(float));
+@@ -14052,10 +14241,12 @@ void Engine::bell_job_defer(uint32_t seq) {
+             stats_.cpu_experts += n_def_ok;
+             stats_.gpu_experts -= n_def_ok;
+             stats_.deferred_experts += n_def_ok;
++            tel_cpu_misses += n_def_ok;
+         } else {
+             std::memset(h_cpu_def_[seq & 1u], 0, (size_t) rows * n_embd_ * sizeof(float));
+         }
+     }
++    if (stage_tel_on_) [[unlikely]] stage_tel_->record_bell_job(tel_cpu_misses, 0, 1);
+     std::atomic_thread_fence(std::memory_order_release);
+     h_bell_->ack_def = seq;
+ #else
+@@ -14100,6 +14291,14 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
+         if (cold_lut_active() && attach_cold_lut(il, (int) e, host[n_host - 1])) ++stats_.tmac_cpu_experts;
+         clear_host_dropped(il, e);
+     }
++    if (stage_tel_on_) [[unlikely]] {
++#if !defined(STRATA_GPU_METAL)
++        const int64_t far_misses = n_far;
++#else
++        const int64_t far_misses = 0;
++#endif
++        stage_tel_->record_bell_job(n_host, far_misses, 1);
++    }
+ #if !defined(STRATA_GPU_METAL)
+     if (n_far > 0 && n_host == 0) {
+         ecard_->start(L, il, hx, rows, card2, n_far, clamp_exp_[(size_t) il], gelu_, situ_beta_, situ_lb_, hcpu, bell,
+@@ -15809,6 +16008,7 @@ void Engine::next_copy(int il, int j) {
+            "expert staging");
+         ck(cudaMemsetAsync(stage_ + down_at + (size_t) m * LJ.d_bytes, 0, kTail, cs(up_)), "expert staging");
+         ck(cudaEventRecord((cudaEvent_t) next_ev_[b], cs(up_)), "expert staging");
++        if (stage_tel_on_) [[unlikely]] stage_tel_->note_next_copy_unaccounted();
+         next_il_[b] = -1;   // (a read after this one gathers them again)
+         next_ok_[b] = false;
+     } else {
+@@ -16364,6 +16564,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+     const int rc = bounds[n_cached];   // the rows of the cached experts
+     stats_.batch_cached += rc;
+     stats_.batch_staged += rg - rc;
++    if (stage_tel_on_) [[unlikely]] {
++        int64_t tel_hits = 0, tel_misses = 0;
++        for (int e = 0; e < n_expert_; ++e) {
++            const int cnt = count_[(size_t) e];
++            if (cnt <= 0) continue;
++            if (L.slot[(size_t) e]) tel_hits += cnt;
++            else tel_misses += cnt;
++        }
++#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
++        const int64_t cpu_rows = sme_active ? (int64_t) sme_cpu_rows : (int64_t) host_.size();
++#else
++        const int64_t cpu_rows = (int64_t) host_.size();
++#endif
++        stage_tel_->record_batch_moe(tel_hits, tel_misses, (int64_t) rg, cpu_rows);
++    }
+     if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_ && !ring) {
+         // Mirror card()'s round staging order so we prefetch the exact next round card() will actually stage.
+         // When early==true, round 0 was already staged ahead; still prefetch round 1 when n_round > 1.
+@@ -17764,6 +17979,7 @@ void Engine::run(const int32_t* tokens, int n) {
+             return false;
+         }
+         stats_.gpu_experts += m * n_used_;
++        tel_record_card_moe((int64_t) m * n_used_, bell_);
+         return true;
+     };
+     // Once every layer has shown that, a call's layers are one recording: on an RTX 5090 the card waited 2 to 4
+@@ -17907,7 +18123,11 @@ void Engine::run(const int32_t* tokens, int n) {
+             };
+         };
+         const auto runs_done = [&] {   // a run of a layer each (a looped core's layers run several times a token)
+-            for (int at = lo_; at < hi_; at = next_layer(at)) stats_.gpu_experts += layers_[(size_t) at].moe ? n * n_used_ : 0;
++            int64_t tel_picks = 0;
++            for (int at = lo_; at < hi_; at = next_layer(at))
++                tel_picks += layers_[(size_t) at].moe ? (int64_t) n * n_used_ : 0;
++            stats_.gpu_experts += tel_picks;
++            tel_record_card_moe(tel_picks, bell_);
+         };
+ #if defined(STRATA_GPU_METAL)
+         // Metal encodes a replay into the stream's command buffer, and the card starts on it when it is committed: in
+@@ -18195,6 +18415,7 @@ void Engine::run(const int32_t* tokens, int n) {
+             }
+             if (ok_card) {
+                 stats_.gpu_experts += n * n_used_;
++                tel_record_card_moe((int64_t) n * n_used_, bell_);
+                 if (bell_defer_) {
+                     prev_il = il;
+                     prev_pass = current_pass();
+@@ -18767,8 +18988,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t*
+             };
+         };
+         const auto runs_done = [&] {
++            int64_t tel_picks = 0;
+             for (int at_l = lo_; at_l < hi_; at_l = next_layer(at_l))
+-                stats_.gpu_experts += layers_[(size_t) at_l].moe ? R * n_used_ : 0;
++                tel_picks += layers_[(size_t) at_l].moe ? (int64_t) R * n_used_ : 0;
++            stats_.gpu_experts += tel_picks;
++            tel_record_card_moe(tel_picks, bell_);
+         };
+         const bool chunk_pass = bell_ && bell_chunk > 0 && n_bell_layers > bell_chunk;
+         if (chunk_pass) {
+@@ -19010,8 +19234,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t*
+                 if (bell_) bell_pending_ = true;
+             }
+         }
++        int64_t tel_whole_picks = 0;
+         for (int il = lo_; il < hi_; il = next_layer(il))
+-            stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
++            tel_whole_picks += layers_[(size_t) il].moe ? (int64_t) R * n_used_ : 0;
++        stats_.gpu_experts += tel_whole_picks;
++        tel_record_card_moe(tel_whole_picks, bell_);
+         out_done[0] = out_done[1] = true;
+         if (bell_) bell_serve();
+ #endif
+@@ -19289,9 +19516,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t*
+                     bell_serve();   // metal_bell_serve_range() accounts gpu_experts, cpu_experts, and tail_experts
+                 } else {
+                     stats_.gpu_experts += R * n_used_;
++                    tel_record_card_moe((int64_t) R * n_used_, false);
+                 }
+ #else
+                 stats_.gpu_experts += R * n_used_;
++                tel_record_card_moe((int64_t) R * n_used_, bell_);
+                 if (bell_) bell_serve();   // as run() layer by layer: what this thread does next may wait for the card
+ #endif
+             } else {
+@@ -19937,8 +20166,11 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
+     picks_ = picks;
+     sync_st("eval");
+ #endif
++    int64_t tel_eval_picks = 0;
+     for (int il = lo_; il < hi_; il = next_layer(il))
+-        stats_.gpu_experts += layers_[(size_t) il].moe ? n_used_ : 0;
++        tel_eval_picks += layers_[(size_t) il].moe ? (int64_t) n_used_ : 0;
++    stats_.gpu_experts += tel_eval_picks;
++    tel_record_card_moe(tel_eval_picks, false);
+     on_eval_done(pos_, 1);
+     pos_ += 1;
+     draft_pos_ = pos_;
+@@ -20131,8 +20363,11 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
+     } else if (logits_uma) {
+         std::memcpy(h_wlogits_, gpu::host_view(wlogits_), (size_t) t * n_vocab_ * sizeof(float));
+     }
++    int64_t tel_win_picks = 0;
+     for (int il = lo_; il < hi_; il = next_layer(il))
+-        stats_.gpu_experts += layers_[(size_t) il].moe ? t * n_used_ : 0;
++        tel_win_picks += layers_[(size_t) il].moe ? (int64_t) t * n_used_ : 0;
++    stats_.gpu_experts += tel_win_picks;
++    tel_record_card_moe(tel_win_picks, false);
+     win_ = t;
+     full_graph_synced_ = true;
+     return true;
+@@ -21498,6 +21733,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
+     full_graph_synced_ = false;
+     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
+     OnCard here(device_, split_);
++    StagePhaseScope mtp_scope(*this, TelemetryPhase::kMtp);
+     if (!draft_ && !block_guess_) throw std::logic_error("draft: this model has no block that guesses ahead");
+     if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+     if (i < 0 || pos_ + i >= opt_.max_context) throw std::logic_error("draft: the position is outside the context");
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index f70d42605eb6e11912a3a76e016543d115066a5a..539d9a7f41100b6125a2e7b978ecd077c34799c6 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -21,6 +21,7 @@
+ #include "cpu_experts_sme.hpp"
+ #endif
+ #include "poly_tree.hpp"
++#include "stage_telemetry.hpp"
+ #include "strata/poly/kernels.hpp"
+ #include "strata/poly/vram_budget.hpp"
+ 
+@@ -391,7 +392,7 @@ int most_likely(const float* logits, int n);
+ /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
+ /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
+ /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
+-constexpr uint32_t kPolyEngineAbiRev = 25;
++constexpr uint32_t kPolyEngineAbiRev = 26;
+ 
+ struct PolyOptionsAbiLayout {
+     size_t opt_size;
+@@ -541,6 +542,12 @@ public:
+     int mtp_bounce_last_rows() const { return mtp_bounce_last_rows_; }
+     int64_t mtp_bounce_total_rows() const { return mtp_bounce_total_rows_; }
+     int pass_rows_allocated() const { return h_pass_rows_; }
++    void set_stage_telemetry_enabled(bool on);
++    bool stage_telemetry_enabled() const noexcept { return stage_tel_on_; }
++    void begin_stage_telemetry_request(uint64_t request_seq);
++    void set_stage_telemetry_phase(TelemetryPhase phase);
++    std::vector<StagePhaseRecord> finish_stage_telemetry_request();
++    void abort_stage_telemetry_request();
+     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
+     /// last one.
+     void eval(const int32_t* tokens, int n, bool want_logits);
+@@ -2691,6 +2698,21 @@ protected:
+     void fold_stage_use_and_rank(int written);
+     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
+     const Engine* stage_at(int stage) const;
++    bool stage_tel_on_ = false;
++    std::unique_ptr<StageTelemetryTracker> stage_tel_;
++    StageStatsSample stage_local_stats_sample() const noexcept;
++    StageIdentity stage_local_identity(int stage_index, int stage_count) const noexcept;
++    StageResidencySnapshot stage_local_residency() const noexcept;
++    void tel_record_card_moe(int64_t routed_picks, bool bell_active) noexcept;
++    struct StagePhaseScope {
++        Engine& engine;
++        TelemetryPhase prev = TelemetryPhase::kNone;
++        bool active = false;
++        StagePhaseScope(Engine& e, TelemetryPhase next) noexcept;
++        ~StagePhaseScope();
++        StagePhaseScope(const StagePhaseScope&) = delete;
++        StagePhaseScope& operator=(const StagePhaseScope&) = delete;
++    };
+ 
+ private:
+     void activate_cold_pool(size_t slots, size_t alloc_bytes,
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index acd57f2f2b7675ca5cfc520e1e035d1ba78e5de2..6c90f3b0123faa3250f3098cdb8d15606f94ad64 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -667,6 +667,7 @@ struct Session {
+     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
+     bool co_done = false;                 // and that read took them
+     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
++    bool trace_stage_experts = false;     // --trace-stage-experts / STRATA_TRACE_STAGE_EXPERTS=1: per-stage expert telemetry
+     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
+     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
+     bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
+@@ -1095,6 +1096,7 @@ struct Session {
+             r.finish = "stop";
+             return r;
+         }
++        if (trace_stage_experts) engine.set_stage_telemetry_phase(strata::poly::TelemetryPhase::kDecode);
+ 
+         t0 = Clock::now();
+         Clock::time_point dec_win_t0 = t0;
+@@ -2803,6 +2805,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
+ 
+ int serve(Session& ss) {
+     Engine& engine = ss.engine;
++    uint64_t stage_tel_req_seq = 0;
+     std::vector<Slot> slots((size_t) engine.sequences() - 1);
+     if (!ss.pinned.empty()) {
+         // A file that cannot be used is named and the engine starts without it: the first request that brings the
+@@ -4008,8 +4011,10 @@ int serve(Session& ss) {
+                            pictures.at.empty();
+         int64_t resumed_yielded_unread = 0;
+         size_t yielded_slot = slots.size();
++        if (ss.trace_stage_experts) engine.begin_stage_telemetry_request(++stage_tel_req_seq);
+         try {
+             if (ahead) {
++                if (ss.trace_stage_experts) engine.set_stage_telemetry_phase(strata::poly::TelemetryPhase::kDecode);
+                 r.resume = n;
+                 std::printf("RESUME %lld\n", n);
+                 if (s.seed != 0) ss.rng.seed(s.seed);
+@@ -4145,6 +4150,7 @@ int serve(Session& ss) {
+                 slots[yielded_slot].yielded_unread = 0;
+             }
+         } catch (const std::exception& e) {
++            if (ss.trace_stage_experts) engine.abort_stage_telemetry_request();
+             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+             pictures.release_views();
+             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+@@ -4186,6 +4192,13 @@ int serve(Session& ss) {
+                           (long long) r.produced, r.decode_ms, r.finish ? r.finish : "");
+             emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
+         }
++        if (ss.trace_stage_experts) {
++            const int64_t ts_ms = unix_ms_now();
++            for (const auto& rec : engine.finish_stage_telemetry_request()) {
++                const std::string line = strata::poly::format_stage_experts_ttrace(rec, ts_ms);
++                std::fwrite(line.data(), 1, line.size(), stdout);
++            }
++        }
+         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
+         const long long hits = now.gpu_experts - before.gpu_experts;
+         const long long misses = now.cpu_experts - before.cpu_experts;
+@@ -4327,13 +4340,20 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
+     std::atomic<bool> stop{false};
+     std::string out;
+     ss.reads_logits = top_probs > 0;
+-    const Session::Result r = ss.generate(
+-        ids, pictures, pad, -1, max_new, s, stop,
+-        [&](int32_t t) {
+-            if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
+-            out += (out.empty() ? "" : ",") + std::to_string(t);
+-        },
+-        [](int64_t, int64_t, double, bool) {});
++    if (ss.trace_stage_experts) ss.engine.begin_stage_telemetry_request(1);
++    Session::Result r;
++    try {
++        r = ss.generate(
++            ids, pictures, pad, -1, max_new, s, stop,
++            [&](int32_t t) {
++                if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
++                out += (out.empty() ? "" : ",") + std::to_string(t);
++            },
++            [](int64_t, int64_t, double, bool) {});
++    } catch (...) {
++        if (ss.trace_stage_experts) ss.engine.abort_stage_telemetry_request();
++        throw;
++    }
+     std::printf("%s\n", out.c_str());
+     const strata::poly::Stats& st = ss.engine.stats();
+     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
+@@ -4353,6 +4373,14 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
+                      100.0 * (double) st.tmac_cpu_experts / (double) std::max<int64_t>(st.cpu_experts, 1));
+     if (st.deferred_experts > 0)
+         std::fprintf(stderr, "strata-poly: deferred %lld CPU expert evaluations\n", (long long) st.deferred_experts);
++    if (ss.trace_stage_experts) {
++        const int64_t ts_ms = unix_ms_now();
++        for (const auto& rec : ss.engine.finish_stage_telemetry_request()) {
++            const std::string line = strata::poly::format_stage_experts_ttrace(rec, ts_ms);
++            std::fwrite(line.data(), 1, line.size(), stderr);
++        }
++        std::fflush(stderr);
++    }
+     return 0;
+ }
+ 
+@@ -4829,6 +4857,8 @@ void usage() {
+                  "                         step() (R >= 2, non-speculative): tail slots k >= K bias VRAM by --cache-bias\n"
+                  "                         and cold experts forced by any row's unbiased Top-K (C_forced) by F;\n"
+                  "                         requires --cache-bias-from-rank K >= 1 (default 0 = off)\n"
++                 "  --trace-stage-experts  opt in to per-stage/per-phase expert telemetry TTRACE lines\n"
++                 "                         (also STRATA_TRACE_STAGE_EXPERTS=1; disabled by default)\n"
+                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
+                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
+                  "                         and the CPU still, so the same request gives the same greedy answer\n"
+@@ -4991,6 +5021,7 @@ int main(int argc, char** argv) {
+     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
+     bool stagger = false;   // --check-stagger
+     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
++    bool want_trace_stage_experts = strata::poly::parse_trace_stage_experts_env(std::getenv("STRATA_TRACE_STAGE_EXPERTS"));
+     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
+     bool want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
+     bool want_stochastic_mtp = true;
+@@ -5155,6 +5186,7 @@ int main(int argc, char** argv) {
+         else if (a == "--cold-lut-cache") o.cold_lut_cache = val();
+         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
+         else if (a == "--trace-events") want_trace_events = true;
++        else if (a == "--trace-stage-experts") want_trace_stage_experts = true;
+         else if (a == "--no-graphs") o.graphs = false;
+         else if (a == "--kv-whole") o.kv_grow = false;
+         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
+@@ -5811,6 +5843,8 @@ int main(int argc, char** argv) {
+         ss.pinned = pinned;
+         ss.pin_dir = pin_dir;
+         ss.trace_events = want_trace_events;
++        ss.trace_stage_experts = want_trace_stage_experts;
++        engine.set_stage_telemetry_enabled(want_trace_stage_experts);
+         if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
+             std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
+                          ss.mtp_window, ss.guesses.mtp_threshold());
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index e31bf4731c63dc0a1833a4b7f8cb5c6eec36b668..5e4f3f3d0d661cf6b6e446504de04e6e37e30d20 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -8266,6 +8266,8 @@ void Qwen4::draft_step(int32_t token, int i) {
+         if (!(draft_card && moe_card(L, n_layer_, 1))) {
+             if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+             if (moe(L, n_layer_, 1)) moe_add(1);
++        } else {
++            tel_record_card_moe((int64_t) n_used_, false);
+         }
+     }
+     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+@@ -8449,6 +8451,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
+     on_graph_launch();
+     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "mtp chain graph");
+     ck(cudaStreamSynchronize(cs(st_)), "mtp chain");
++    tel_record_card_moe((int64_t) max_room * n_used_, false);
+     for (int j = 0; j < max_room; ++j) h_block_[j] = blk_hv[j];
+     block_n_ = max_room;
+     mtp_chain_n_ = max_room;
+@@ -8464,6 +8467,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
+ 
+ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+     if (n <= 0) return;
++    StagePhaseScope mtp_scope(*this, TelemetryPhase::kMtp);
+     Layer& L = layers_[(size_t) n_layer_];
+     Block& B = blocks_[(size_t) n_layer_];
+     CacheSlot& S = slots_[(size_t) n_layer_];
+@@ -8628,6 +8632,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
+                 if (g) {
+                     on_graph_launch();
+                     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "draft_rows_of graph");
++                    if (out) tel_record_card_moe((int64_t) m * n_used_, false);
+                     return;
+                 }
+             }
+@@ -8688,6 +8693,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
+         if (!(draft_card && moe_card(L, n_layer_, m))) {
+             if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+             if (moe(L, n_layer_, m)) moe_add(m);
++        } else {
++            tel_record_card_moe((int64_t) m * n_used_, false);
+         }
+         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+         gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
+diff --git a/engine/src/poly/stage_telemetry.hpp b/engine/src/poly/stage_telemetry.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7603d96cc45de295290eba7db435f2a76f495449
+--- /dev/null
++++ b/engine/src/poly/stage_telemetry.hpp
+@@ -0,0 +1,575 @@
++// src/poly/stage_telemetry.hpp - opt-in, host-only per-stage and per-phase expert execution telemetry.
++//
++// Designed for zero overhead when disabled (single branch on stage_tel_on_) and zero mutation of routing,
++// cache residency, eviction/promotion policy, or CUDA stream synchronization.
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace strata::poly {
++
++/// Execution phase within a single request for a pipeline stage.
++enum class TelemetryPhase : uint8_t {
++    kNone = 0,
++    kPrefill = 1,
++    kDecode = 2,
++    kMtp = 3,
++};
++
++constexpr const char* telemetry_phase_name(TelemetryPhase phase) noexcept {
++    switch (phase) {
++        case TelemetryPhase::kPrefill: return "prefill";
++        case TelemetryPhase::kDecode: return "decode";
++        case TelemetryPhase::kMtp: return "mtp";
++        case TelemetryPhase::kNone:
++        default: return "none";
++    }
++}
++
++/// Parses opt-in boolean values ("1", "true", "yes", "on", ASCII case-insensitive).
++inline bool parse_trace_stage_experts_env(const char* raw) noexcept {
++    if (!raw || !*raw) return false;
++    std::string val(raw);
++    for (char& ch : val) {
++        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
++    }
++    return val == "1" || val == "true" || val == "yes" || val == "on";
++}
++
++/// Physical device and logical layer-split identity for one Engine stage.
++struct StageIdentity {
++    int stage_index = 0;
++    int stage_count = 1;
++    int device_id = 0;
++    int layer_lo = 0;
++    int layer_hi = 0;
++    bool owns_draft_layer = false;
++    int draft_layer = -1;
++
++    const char* role() const noexcept {
++        if (stage_count <= 1) return "single";
++        if (stage_index == 0) return "leader";
++        if (stage_index + 1 == stage_count) return "tail";
++        return "middle";
++    }
++};
++
++/// Instantaneous residency and cache budget snapshot for one Engine stage.
++struct StageResidencySnapshot {
++    int resident_capacity = 0;
++    int resident_experts = 0;
++    int total_experts = 0;
++    int64_t cache_bytes_used = 0;
++    std::optional<int64_t> arena_mapped_bytes;
++};
++
++/// Stage-local cumulative Stats and atomic swap transfer snapshot (never summed across next_).
++struct StageStatsSample {
++    int64_t gpu_experts = 0;
++    int64_t cpu_experts = 0;
++    int64_t batch_cached = 0;
++    int64_t batch_staged = 0;
++    int64_t swapped_experts = 0;
++    int64_t tail_experts = 0;
++    int64_t deferred_experts = 0;
++    int64_t ahead_sent = 0;
++    int64_t ahead_used = 0;
++    int64_t tmac_cpu_experts = 0;
++    int64_t stage_htod_bytes = 0;
++    int64_t stage_htod_count = 0;
++    int64_t swap_htod_bytes = 0;
++    int64_t swap_htod_count = 0;
++    double cpu_ms = 0.0;
++    double route_wait_ms = 0.0;
++    double stage_wait_ms = 0.0;
++};
++
++/// Per-stage, per-phase expert routing, cache hit/miss, service, upload, and residency counters.
++struct PhaseExpertCounters {
++    bool active = false;
++    double dur_ms = 0.0;
++    int resident_experts_start = 0;
++    int resident_experts_end = 0;
++
++    // Directly observed host-side and Metal-bell counts.
++    int64_t host_hits = 0;
++    int64_t host_misses = 0;
++    int64_t host_gpu_served = 0;
++    int64_t host_cpu_served = 0;
++
++    // Device-routed card_moe / graph / doorbell counts reconciled against host doorbell answers.
++    int64_t card_routed = 0;
++    int64_t bell_cpu_misses = 0;
++    int64_t bell_ecard_misses = 0;
++    int64_t bell_tail_skipped = 0;
++
++    bool hit_miss_exact = true;
++
++    int64_t batch_cached = 0;
++    int64_t batch_staged = 0;
++    int64_t tail_pruned = 0;
++    int64_t post_lookup_pruned = 0;
++    int64_t deferred_experts = 0;
++    int64_t tmac_cpu_experts = 0;
++    int64_t ahead_sent = 0;
++    int64_t ahead_used = 0;
++    int64_t bell_jobs = 0;
++
++    // Physical H2D upload operations and bytes.
++    int64_t stage_upload_ops = 0;
++    int64_t stage_upload_bytes = 0;
++    int64_t swap_upload_ops = 0;
++    int64_t swap_upload_bytes = 0;
++    bool next_copy_unaccounted = false;
++
++    // Cache membership transitions.
++    int64_t swap_promotions = 0;
++    int64_t refill_promotions = 0;
++    int64_t swap_evictions = 0;
++    int64_t shrink_evictions = 0;
++
++    // Existing host/event wait timings (milliseconds). GPU/upload stream event timings remain null unless
++    // collected without forced synchronization.
++    double cpu_ms = 0.0;
++    double route_wait_ms = 0.0;
++    double stage_wait_ms = 0.0;
++    std::optional<double> gpu_ms;
++    std::optional<double> upload_ms;
++
++    int64_t expert_requests() const noexcept { return host_hits + host_misses + card_routed; }
++
++    int64_t card_hits_reconciled() const noexcept {
++        const int64_t card_misses = bell_cpu_misses + bell_ecard_misses + bell_tail_skipped;
++        return card_routed > card_misses ? (card_routed - card_misses) : 0;
++    }
++
++    std::optional<int64_t> optional_cache_hits() const noexcept {
++        if (!hit_miss_exact) return std::nullopt;
++        return host_hits + card_hits_reconciled();
++    }
++
++    std::optional<int64_t> optional_cache_misses() const noexcept {
++        if (!hit_miss_exact) return std::nullopt;
++        return host_misses + bell_cpu_misses + bell_ecard_misses + bell_tail_skipped;
++    }
++
++    int64_t gpu_served() const noexcept {
++        const int64_t card_not_gpu = bell_cpu_misses + bell_tail_skipped;
++        const int64_t card_gpu = card_routed > card_not_gpu ? (card_routed - card_not_gpu) : 0;
++        return host_gpu_served + card_gpu;
++    }
++
++    int64_t cpu_served() const noexcept { return host_cpu_served + bell_cpu_misses; }
++
++    int64_t upload_ops() const noexcept { return stage_upload_ops + swap_upload_ops; }
++    int64_t upload_bytes() const noexcept { return stage_upload_bytes + swap_upload_bytes; }
++    int64_t promotions() const noexcept { return swap_promotions + refill_promotions; }
++    int64_t evictions() const noexcept { return swap_evictions + shrink_evictions; }
++};
++
++/// Completed telemetry record for one stage and one active phase within a request.
++struct StagePhaseRecord {
++    uint64_t request_seq = 0;
++    TelemetryPhase phase = TelemetryPhase::kNone;
++    StageIdentity identity;
++    StageResidencySnapshot residency;
++    PhaseExpertCounters counters;
++};
++
++/// Request-scoped per-stage state machine collecting deltas without mutating engine state.
++class StageTelemetryTracker {
++public:
++    using Clock = std::chrono::steady_clock;
++
++    bool active() const noexcept { return active_; }
++    TelemetryPhase phase() const noexcept { return phase_; }
++    uint64_t request_seq() const noexcept { return request_seq_; }
++
++    void begin_request(uint64_t request_seq, TelemetryPhase initial_phase, const StageStatsSample& now,
++                       int resident_now) noexcept {
++        for (auto& b : buckets_) b = PhaseExpertCounters{};
++        request_seq_ = request_seq;
++        last_sync_ = now;
++        last_swap_bytes_ = now.swap_htod_bytes;
++        last_swap_count_ = now.swap_htod_count;
++        phase_ = initial_phase;
++        active_ = initial_phase != TelemetryPhase::kNone;
++        phase_t0_ = Clock::now();
++        if (active_) {
++            PhaseExpertCounters& b = bucket(initial_phase);
++            b.active = true;
++            b.resident_experts_start = resident_now;
++            b.resident_experts_end = resident_now;
++        }
++    }
++
++    void transition_phase(TelemetryPhase next, const StageStatsSample& now, int resident_now) noexcept {
++        if (!active_) return;
++        flush_current(now, resident_now, /*flush_async_swap=*/(phase_ != TelemetryPhase::kMtp && next != TelemetryPhase::kMtp));
++        phase_ = next;
++        phase_t0_ = Clock::now();
++        if (next == TelemetryPhase::kNone) {
++            active_ = false;
++            return;
++        }
++        PhaseExpertCounters& b = bucket(next);
++        if (!b.active) {
++            b.active = true;
++            b.resident_experts_start = resident_now;
++        }
++        b.resident_experts_end = resident_now;
++    }
++
++    void abort_request() noexcept {
++        active_ = false;
++        phase_ = TelemetryPhase::kNone;
++    }
++
++    std::vector<StagePhaseRecord> finish_request(const StageStatsSample& now, const StageIdentity& identity,
++                                                 const StageResidencySnapshot& residency) {
++        std::vector<StagePhaseRecord> out;
++        if (!active_) return out;
++        if (phase_ != TelemetryPhase::kNone) {
++            flush_current(now, residency.resident_experts, /*flush_async_swap=*/true);
++        }
++        active_ = false;
++        phase_ = TelemetryPhase::kNone;
++        for (TelemetryPhase ph : {TelemetryPhase::kPrefill, TelemetryPhase::kDecode, TelemetryPhase::kMtp}) {
++            const PhaseExpertCounters& b = bucket(ph);
++            if (!b.active) continue;
++            out.push_back(StagePhaseRecord{request_seq_, ph, identity, residency, b});
++        }
++        return out;
++    }
++
++    void record_host_moe(int64_t hits, int64_t misses, int64_t gpu_served, int64_t cpu_served,
++                         int64_t post_lookup_pruned) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.host_hits += (std::max)(int64_t{0}, hits);
++        b.host_misses += (std::max)(int64_t{0}, misses);
++        b.host_gpu_served += (std::max)(int64_t{0}, gpu_served);
++        b.host_cpu_served += (std::max)(int64_t{0}, cpu_served);
++        b.post_lookup_pruned += (std::max)(int64_t{0}, post_lookup_pruned);
++    }
++
++    void record_batch_moe(int64_t hits, int64_t misses, int64_t gpu_served, int64_t cpu_served) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.host_hits += (std::max)(int64_t{0}, hits);
++        b.host_misses += (std::max)(int64_t{0}, misses);
++        b.host_gpu_served += (std::max)(int64_t{0}, gpu_served);
++        b.host_cpu_served += (std::max)(int64_t{0}, cpu_served);
++    }
++
++    void record_card_moe_pass(int64_t routed_picks, bool bell_active, bool all_cached_now, int tail_skip) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone || routed_picks <= 0) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.card_routed += routed_picks;
++        // On CUDA without doorbell, card_far_ handles misses silently on device without per-call miss counts.
++        // With CUDA doorbell and tail_skip > 0, pruned misses are zeroed without ringing the host bell.
++        if (!all_cached_now && (!bell_active || tail_skip > 0)) {
++            b.hit_miss_exact = false;
++        }
++    }
++
++    void record_bell_job(int64_t cpu_misses, int64_t ecard_misses, int64_t job_inc = 1) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.bell_jobs += (std::max)(int64_t{0}, job_inc);
++        b.bell_cpu_misses += (std::max)(int64_t{0}, cpu_misses);
++        b.bell_ecard_misses += (std::max)(int64_t{0}, ecard_misses);
++    }
++
++    void record_metal_bell_slot(int64_t rr, int64_t cpu_jobs, int64_t tail_skipped) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        const int64_t clean_rr = (std::max)(int64_t{0}, rr);
++        const int64_t clean_cpu = (std::max)(int64_t{0}, cpu_jobs);
++        const int64_t clean_tail = (std::max)(int64_t{0}, tail_skipped);
++        const int64_t clean_gpu = clean_rr > (clean_cpu + clean_tail) ? (clean_rr - clean_cpu - clean_tail) : 0;
++        b.bell_jobs += 1;
++        b.host_hits += clean_gpu;
++        b.host_misses += clean_cpu + clean_tail;
++        b.host_gpu_served += clean_gpu;
++        b.host_cpu_served += clean_cpu;
++        b.post_lookup_pruned += clean_tail;
++    }
++
++    void record_stage_upload(int64_t ops, int64_t bytes) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.stage_upload_ops += (std::max)(int64_t{0}, ops);
++        b.stage_upload_bytes += (std::max)(int64_t{0}, bytes);
++    }
++
++    void record_refill_upload(int64_t ops, int64_t bytes) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        b.swap_upload_ops += (std::max)(int64_t{0}, ops);
++        b.swap_upload_bytes += (std::max)(int64_t{0}, bytes);
++    }
++
++    void note_next_copy_unaccounted() noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone) return;
++        bucket(phase_).next_copy_unaccounted = true;
++    }
++
++    void record_swap_promotion(int64_t count = 1) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone || count <= 0) return;
++        bucket(phase_).swap_promotions += count;
++    }
++
++    void record_refill_promotion(int64_t count = 1) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone || count <= 0) return;
++        bucket(phase_).refill_promotions += count;
++    }
++
++    void record_swap_eviction(int64_t count = 1) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone || count <= 0) return;
++        bucket(phase_).swap_evictions += count;
++    }
++
++    void record_shrink_eviction(int64_t count = 1) noexcept {
++        if (!active_ || phase_ == TelemetryPhase::kNone || count <= 0) return;
++        bucket(phase_).shrink_evictions += count;
++    }
++
++private:
++    static int bucket_index(TelemetryPhase ph) noexcept {
++        switch (ph) {
++            case TelemetryPhase::kPrefill: return 0;
++            case TelemetryPhase::kDecode: return 1;
++            case TelemetryPhase::kMtp: return 2;
++            case TelemetryPhase::kNone:
++            default: return 0;
++        }
++    }
++
++    PhaseExpertCounters& bucket(TelemetryPhase ph) noexcept { return buckets_[bucket_index(ph)]; }
++    const PhaseExpertCounters& bucket(TelemetryPhase ph) const noexcept { return buckets_[bucket_index(ph)]; }
++
++    void flush_current(const StageStatsSample& now, int resident_now, bool flush_async_swap) noexcept {
++        if (phase_ == TelemetryPhase::kNone) return;
++        PhaseExpertCounters& b = bucket(phase_);
++        const auto pos_delta_i = [](int64_t cur, int64_t prev) noexcept {
++            return cur > prev ? (cur - prev) : int64_t{0};
++        };
++        const auto pos_delta_d = [](double cur, double prev) noexcept {
++            return cur > prev ? (cur - prev) : 0.0;
++        };
++
++        b.dur_ms += std::chrono::duration<double, std::milli>(Clock::now() - phase_t0_).count();
++        b.resident_experts_end = resident_now;
++        b.batch_cached += pos_delta_i(now.batch_cached, last_sync_.batch_cached);
++        b.batch_staged += pos_delta_i(now.batch_staged, last_sync_.batch_staged);
++        b.tail_pruned += pos_delta_i(now.tail_experts, last_sync_.tail_experts);
++        b.deferred_experts += pos_delta_i(now.deferred_experts, last_sync_.deferred_experts);
++        b.ahead_sent += pos_delta_i(now.ahead_sent, last_sync_.ahead_sent);
++        b.ahead_used += pos_delta_i(now.ahead_used, last_sync_.ahead_used);
++        b.tmac_cpu_experts += pos_delta_i(now.tmac_cpu_experts, last_sync_.tmac_cpu_experts);
++        b.stage_upload_ops += pos_delta_i(now.stage_htod_count, last_sync_.stage_htod_count);
++        b.stage_upload_bytes += pos_delta_i(now.stage_htod_bytes, last_sync_.stage_htod_bytes);
++        b.cpu_ms += pos_delta_d(now.cpu_ms, last_sync_.cpu_ms);
++        b.route_wait_ms += pos_delta_d(now.route_wait_ms, last_sync_.route_wait_ms);
++        b.stage_wait_ms += pos_delta_d(now.stage_wait_ms, last_sync_.stage_wait_ms);
++        last_sync_ = now;
++
++        if (flush_async_swap) {
++            b.swap_upload_ops += pos_delta_i(now.swap_htod_count, last_swap_count_);
++            b.swap_upload_bytes += pos_delta_i(now.swap_htod_bytes, last_swap_bytes_);
++            last_swap_count_ = now.swap_htod_count;
++            last_swap_bytes_ = now.swap_htod_bytes;
++        }
++    }
++
++    bool active_ = false;
++    uint64_t request_seq_ = 0;
++    TelemetryPhase phase_ = TelemetryPhase::kNone;
++    StageStatsSample last_sync_{};
++    int64_t last_swap_bytes_ = 0;
++    int64_t last_swap_count_ = 0;
++    Clock::time_point phase_t0_{};
++    PhaseExpertCounters buckets_[3]{};
++};
++
++/// Aggregates per-stage telemetry records for one phase across distinct stage_index values (no double counting).
++inline PhaseExpertCounters aggregate_stage_records(const std::vector<StagePhaseRecord>& records,
++                                                   TelemetryPhase phase_filter) {
++    PhaseExpertCounters sum{};
++    std::vector<int> seen_stages;
++    for (const StagePhaseRecord& rec : records) {
++        if (rec.phase != phase_filter) continue;
++        if (std::find(seen_stages.begin(), seen_stages.end(), rec.identity.stage_index) != seen_stages.end()) {
++            continue;
++        }
++        seen_stages.push_back(rec.identity.stage_index);
++        const PhaseExpertCounters& c = rec.counters;
++        sum.active = sum.active || c.active;
++        sum.dur_ms += c.dur_ms;
++        sum.host_hits += c.host_hits;
++        sum.host_misses += c.host_misses;
++        sum.host_gpu_served += c.host_gpu_served;
++        sum.host_cpu_served += c.host_cpu_served;
++        sum.card_routed += c.card_routed;
++        sum.bell_cpu_misses += c.bell_cpu_misses;
++        sum.bell_ecard_misses += c.bell_ecard_misses;
++        sum.bell_tail_skipped += c.bell_tail_skipped;
++        sum.hit_miss_exact = sum.hit_miss_exact && c.hit_miss_exact;
++        sum.batch_cached += c.batch_cached;
++        sum.batch_staged += c.batch_staged;
++        sum.tail_pruned += c.tail_pruned;
++        sum.post_lookup_pruned += c.post_lookup_pruned;
++        sum.deferred_experts += c.deferred_experts;
++        sum.tmac_cpu_experts += c.tmac_cpu_experts;
++        sum.ahead_sent += c.ahead_sent;
++        sum.ahead_used += c.ahead_used;
++        sum.bell_jobs += c.bell_jobs;
++        sum.stage_upload_ops += c.stage_upload_ops;
++        sum.stage_upload_bytes += c.stage_upload_bytes;
++        sum.swap_upload_ops += c.swap_upload_ops;
++        sum.swap_upload_bytes += c.swap_upload_bytes;
++        sum.next_copy_unaccounted = sum.next_copy_unaccounted || c.next_copy_unaccounted;
++        sum.swap_promotions += c.swap_promotions;
++        sum.refill_promotions += c.refill_promotions;
++        sum.swap_evictions += c.swap_evictions;
++        sum.shrink_evictions += c.shrink_evictions;
++        sum.cpu_ms += c.cpu_ms;
++        sum.route_wait_ms += c.route_wait_ms;
++        sum.stage_wait_ms += c.stage_wait_ms;
++    }
++    return sum;
++}
++
++/// Aggregates across all phases for all distinct (stage_index, phase) entries in records.
++inline PhaseExpertCounters aggregate_all_records(const std::vector<StagePhaseRecord>& records) {
++    PhaseExpertCounters sum{};
++    for (TelemetryPhase ph : {TelemetryPhase::kPrefill, TelemetryPhase::kDecode, TelemetryPhase::kMtp}) {
++        const PhaseExpertCounters sub = aggregate_stage_records(records, ph);
++        if (!sub.active) continue;
++        sum.active = true;
++        sum.dur_ms += sub.dur_ms;
++        sum.host_hits += sub.host_hits;
++        sum.host_misses += sub.host_misses;
++        sum.host_gpu_served += sub.host_gpu_served;
++        sum.host_cpu_served += sub.host_cpu_served;
++        sum.card_routed += sub.card_routed;
++        sum.bell_cpu_misses += sub.bell_cpu_misses;
++        sum.bell_ecard_misses += sub.bell_ecard_misses;
++        sum.bell_tail_skipped += sub.bell_tail_skipped;
++        sum.hit_miss_exact = sum.hit_miss_exact && sub.hit_miss_exact;
++        sum.batch_cached += sub.batch_cached;
++        sum.batch_staged += sub.batch_staged;
++        sum.tail_pruned += sub.tail_pruned;
++        sum.post_lookup_pruned += sub.post_lookup_pruned;
++        sum.deferred_experts += sub.deferred_experts;
++        sum.tmac_cpu_experts += sub.tmac_cpu_experts;
++        sum.ahead_sent += sub.ahead_sent;
++        sum.ahead_used += sub.ahead_used;
++        sum.bell_jobs += sub.bell_jobs;
++        sum.stage_upload_ops += sub.stage_upload_ops;
++        sum.stage_upload_bytes += sub.stage_upload_bytes;
++        sum.swap_upload_ops += sub.swap_upload_ops;
++        sum.swap_upload_bytes += sub.swap_upload_bytes;
++        sum.next_copy_unaccounted = sum.next_copy_unaccounted || sub.next_copy_unaccounted;
++        sum.swap_promotions += sub.swap_promotions;
++        sum.refill_promotions += sub.refill_promotions;
++        sum.swap_evictions += sub.swap_evictions;
++        sum.shrink_evictions += sub.shrink_evictions;
++        sum.cpu_ms += sub.cpu_ms;
++        sum.route_wait_ms += sub.route_wait_ms;
++        sum.stage_wait_ms += sub.stage_wait_ms;
++    }
++    return sum;
++}
++
++/// Formats a StagePhaseRecord as a single-line TTRACE JSON event (polystrata.stage_experts/v1).
++inline std::string format_stage_experts_ttrace(const StagePhaseRecord& rec, int64_t ts_ms) {
++    const auto fmt_ms = [](double v) -> std::string {
++        char buf[64];
++        const double clean = (std::isfinite(v) && v >= 0.0) ? v : 0.0;
++        std::snprintf(buf, sizeof(buf), "%.2f", clean);
++        return std::string(buf);
++    };
++    const auto opt_i64 = [](const std::optional<int64_t>& v) -> std::string {
++        return v ? std::to_string(static_cast<long long>(*v)) : std::string("null");
++    };
++    const auto opt_i = [](int cond, int val) -> std::string {
++        return cond ? std::to_string(val) : std::string("null");
++    };
++    const auto opt_ms = [&](const std::optional<double>& v) -> std::string {
++        return v ? fmt_ms(*v) : std::string("null");
++    };
++
++    const StageIdentity& id = rec.identity;
++    const StageResidencySnapshot& r = rec.residency;
++    const PhaseExpertCounters& c = rec.counters;
++
++    std::ostringstream out;
++    out << "TTRACE {"
++        << "\"kind\":\"stage_experts\""
++        << ",\"schema\":\"polystrata.stage_experts/v1\""
++        << ",\"ts_ms\":" << static_cast<long long>(ts_ms)
++        << ",\"dur_ms\":" << fmt_ms(c.dur_ms)
++        << ",\"request_seq\":" << static_cast<unsigned long long>(rec.request_seq)
++        << ",\"phase\":\"" << telemetry_phase_name(rec.phase) << "\""
++        << ",\"stage_index\":" << id.stage_index
++        << ",\"stage_count\":" << id.stage_count
++        << ",\"role\":\"" << id.role() << "\""
++        << ",\"device_id\":" << id.device_id
++        << ",\"layer_lo\":" << id.layer_lo
++        << ",\"layer_hi\":" << id.layer_hi
++        << ",\"owns_draft_layer\":" << (id.owns_draft_layer ? "true" : "false")
++        << ",\"draft_layer\":" << opt_i(id.owns_draft_layer && id.draft_layer >= 0, id.draft_layer)
++        << ",\"resident_capacity\":" << r.resident_capacity
++        << ",\"resident_experts\":" << r.resident_experts
++        << ",\"resident_experts_start\":" << c.resident_experts_start
++        << ",\"resident_experts_end\":" << c.resident_experts_end
++        << ",\"total_experts\":" << r.total_experts
++        << ",\"cache_bytes_used\":" << static_cast<long long>(r.cache_bytes_used)
++        << ",\"arena_mapped_bytes\":" << opt_i64(r.arena_mapped_bytes)
++        << ",\"expert_requests\":" << static_cast<long long>(c.expert_requests())
++        << ",\"cache_hits\":" << opt_i64(c.optional_cache_hits())
++        << ",\"cache_misses\":" << opt_i64(c.optional_cache_misses())
++        << ",\"cpu_served\":" << static_cast<long long>(c.cpu_served())
++        << ",\"gpu_served\":" << static_cast<long long>(c.gpu_served())
++        << ",\"batch_cached\":" << static_cast<long long>(c.batch_cached)
++        << ",\"batch_staged\":" << static_cast<long long>(c.batch_staged)
++        << ",\"tail_pruned\":" << static_cast<long long>(c.tail_pruned)
++        << ",\"post_lookup_pruned\":" << static_cast<long long>(c.post_lookup_pruned)
++        << ",\"deferred_experts\":" << static_cast<long long>(c.deferred_experts)
++        << ",\"tmac_cpu_experts\":" << static_cast<long long>(c.tmac_cpu_experts)
++        << ",\"ahead_sent\":" << static_cast<long long>(c.ahead_sent)
++        << ",\"ahead_used\":" << static_cast<long long>(c.ahead_used)
++        << ",\"bell_jobs\":" << static_cast<long long>(c.bell_jobs)
++        << ",\"upload_ops\":" << static_cast<long long>(c.upload_ops())
++        << ",\"upload_bytes\":" << static_cast<long long>(c.upload_bytes())
++        << ",\"stage_upload_ops\":" << static_cast<long long>(c.stage_upload_ops)
++        << ",\"stage_upload_bytes\":" << static_cast<long long>(c.stage_upload_bytes)
++        << ",\"swap_upload_ops\":" << static_cast<long long>(c.swap_upload_ops)
++        << ",\"swap_upload_bytes\":" << static_cast<long long>(c.swap_upload_bytes)
++        << ",\"next_copy_unaccounted\":" << (c.next_copy_unaccounted ? "true" : "false")
++        << ",\"promotions\":" << static_cast<long long>(c.promotions())
++        << ",\"evictions\":" << static_cast<long long>(c.evictions())
++        << ",\"swap_promotions\":" << static_cast<long long>(c.swap_promotions)
++        << ",\"refill_promotions\":" << static_cast<long long>(c.refill_promotions)
++        << ",\"swap_evictions\":" << static_cast<long long>(c.swap_evictions)
++        << ",\"shrink_evictions\":" << static_cast<long long>(c.shrink_evictions)
++        << ",\"cpu_ms\":" << fmt_ms(c.cpu_ms)
++        << ",\"route_wait_ms\":" << fmt_ms(c.route_wait_ms)
++        << ",\"stage_wait_ms\":" << fmt_ms(c.stage_wait_ms)
++        << ",\"gpu_ms\":" << opt_ms(c.gpu_ms)
++        << ",\"upload_ms\":" << opt_ms(c.upload_ms)
++        << "}\n";
++    return out.str();
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/stage_telemetry_test.cpp b/engine/src/poly/stage_telemetry_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab77f1288c40e69eece34411841fc1a78867b497
+--- /dev/null
++++ b/engine/src/poly/stage_telemetry_test.cpp
+@@ -0,0 +1,381 @@
++// Host-only regression tests for Poly.14 opt-in per-stage/per-phase expert telemetry (stage_telemetry.hpp).
++#include "stage_telemetry.hpp"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <limits>
++#include <string>
++#include <vector>
++
++using namespace strata::poly;
++
++namespace {
++
++int g_failures = 0;
++
++void check(bool cond, const char* what) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", what);
++        ++g_failures;
++    }
++}
++
++bool contains(const std::string& haystack, const char* needle) {
++    return haystack.find(needle) != std::string::npos;
++}
++
++// Minimal deterministic cache simulator verifying that enabling/disabling telemetry never changes
++// expert cache membership or hit/miss routing decisions.
++struct CacheSimResult {
++    std::vector<int> decisions;
++    std::vector<int> final_resident;
++    int64_t hits = 0;
++    int64_t misses = 0;
++    int64_t evictions = 0;
++};
++
++CacheSimResult run_cache_sim(bool enable_telemetry, StagePhaseRecord* out_decode_record) {
++    constexpr int kCap = 4;
++    std::vector<int> cache = {0, 1, 2, 3};
++    const std::array<int, 10> trace = {1, 4, 2, 4, 5, 0, 1, 6, 4, 7};
++    StageTelemetryTracker tracker;
++    StageStatsSample stats{};
++    if (enable_telemetry) {
++        tracker.begin_request(1, TelemetryPhase::kPrefill, stats, (int) cache.size());
++        tracker.transition_phase(TelemetryPhase::kDecode, stats, (int) cache.size());
++    }
++
++    CacheSimResult res;
++    size_t rr = 0;
++    for (size_t step = 0; step < trace.size(); ++step) {
++        const int exp_id = trace[step];
++        bool hit = false;
++        for (int resident_id : cache) {
++            if (resident_id == exp_id) {
++                hit = true;
++                break;
++            }
++        }
++        res.decisions.push_back(hit ? 1 : 0);
++        if (hit) {
++            ++res.hits;
++            if (enable_telemetry) tracker.record_host_moe(1, 0, 1, 0, 0);
++        } else {
++            ++res.misses;
++            // Every second miss is served on CPU with zero H2D upload; the other promotes via swap.
++            if (step % 2 == 1) {
++                cache[rr % kCap] = exp_id;
++                ++rr;
++                ++res.evictions;
++                if (enable_telemetry) {
++                    stats.swap_htod_count += 1;
++                    stats.swap_htod_bytes += 4096;
++                    tracker.record_swap_eviction(1);
++                    tracker.record_swap_promotion(1);
++                    tracker.record_host_moe(0, 1, 0, 1, 0);
++                }
++            } else {
++                if (enable_telemetry) tracker.record_host_moe(0, 1, 0, 1, 0);
++            }
++        }
++    }
++    res.final_resident = cache;
++    if (enable_telemetry && out_decode_record) {
++        StageIdentity id{0, 1, 0, 0, 40, true, 40};
++        StageResidencySnapshot snap{kCap, (int) cache.size(), 8, (int64_t) cache.size() * 4096, 16384};
++        auto recs = tracker.finish_request(stats, id, snap);
++        for (const auto& r : recs) {
++            if (r.phase == TelemetryPhase::kDecode) *out_decode_record = r;
++        }
++    }
++    return res;
++}
++
++void test_disabled_by_default() {
++    check(!parse_trace_stage_experts_env(nullptr), "env nullptr is disabled");
++    check(!parse_trace_stage_experts_env(""), "env empty is disabled");
++    check(!parse_trace_stage_experts_env("0"), "env 0 is disabled");
++    check(!parse_trace_stage_experts_env("false"), "env false is disabled");
++    check(!parse_trace_stage_experts_env("off"), "env off is disabled");
++    check(parse_trace_stage_experts_env("1"), "env 1 enables");
++    check(parse_trace_stage_experts_env("true"), "env true enables");
++    check(parse_trace_stage_experts_env("YES"), "env YES enables");
++    check(parse_trace_stage_experts_env("On"), "env On enables");
++
++    StageTelemetryTracker tracker;
++    check(!tracker.active(), "tracker starts inactive");
++    check(tracker.phase() == TelemetryPhase::kNone, "tracker starts in kNone");
++    tracker.record_host_moe(5, 2, 5, 2, 0);
++    auto recs = tracker.finish_request(StageStatsSample{}, StageIdentity{}, StageResidencySnapshot{});
++    check(recs.empty(), "inactive tracker emits zero records");
++}
++
++void test_per_device_and_phase_separation() {
++    // Stage 0 (GPU 0: layers 0..23, no draft layer) and Stage 1 (GPU 1: layers 24..39 + draft layer 40).
++    StageTelemetryTracker s0;
++    StageTelemetryTracker s1;
++
++    StageStatsSample st0{};
++    StageStatsSample st1{};
++    s0.begin_request(7, TelemetryPhase::kPrefill, st0, 1337);
++    s1.begin_request(7, TelemetryPhase::kPrefill, st1, 1231);
++
++    // Prefill batch on stage 0 and stage 1.
++    s0.record_batch_moe(300, 100, 340, 60);
++    st0.batch_cached += 300;
++    st0.batch_staged += 40;
++    st0.stage_htod_count += 20;
++    st0.stage_htod_bytes += 20LL * 2097152LL;
++    st0.cpu_ms += 4.5;
++
++    s1.record_batch_moe(280, 120, 310, 90);
++    st1.batch_cached += 280;
++    st1.batch_staged += 30;
++    st1.stage_htod_count += 15;
++    st1.stage_htod_bytes += 15LL * 2097152LL;
++    st1.stage_wait_ms += 2.25;
++
++    // Transition to Decode.
++    s0.transition_phase(TelemetryPhase::kDecode, st0, 1337);
++    s1.transition_phase(TelemetryPhase::kDecode, st1, 1231);
++
++    // Decode on stage 0 with card_moe + doorbell exact reconciliation and stage upload ahead.
++    s0.record_card_moe_pass(192, /*bell_active=*/true, /*all_cached_now=*/false, /*tail_skip=*/0);
++    s0.record_bell_job(/*cpu_misses=*/12, /*ecard_misses=*/0, /*job_inc=*/24);
++    st0.route_wait_ms += 1.5;
++
++    // Decode on stage 1 plus brief MTP draft scope on stage 1. Async swap completes during kDecode.
++    s1.record_host_moe(100, 28, 100, 28, 0);
++    st1.swap_htod_count += 2;
++    st1.swap_htod_bytes += 4194304;
++    s1.record_swap_promotion(2);
++    s1.record_swap_eviction(2);
++
++    // Simulate entering MTP on stage 1 while swap counters have not flushed into decode yet:
++    // async swap_htod_* must stay attributed to Decode, not brief MTP scopes.
++    st1.swap_htod_count += 1;
++    st1.swap_htod_bytes += 2097152;
++    s1.transition_phase(TelemetryPhase::kMtp, st1, 1231);
++    s1.record_host_moe(32, 4, 32, 4, 0);
++    s1.transition_phase(TelemetryPhase::kDecode, st1, 1231);
++
++    StageIdentity id0{0, 2, 0, 0, 24, false, -1};
++    StageIdentity id1{1, 2, 1, 24, 40, true, 40};
++    StageResidencySnapshot res0{1400, 1337, 6144, 2800000000LL, 2850000000LL};
++    StageResidencySnapshot res1{1250, 1231, 4352, 2500000000LL, 2550000000LL};
++
++    const auto r0 = s0.finish_request(st0, id0, res0);
++    const auto r1 = s1.finish_request(st1, id1, res1);
++
++    check(r0.size() == 2, "stage 0 has prefill and decode");
++    check(r1.size() == 3, "stage 1 has prefill, decode, and mtp");
++    check(std::string(r0[0].identity.role()) == "leader", "stage 0 role is leader");
++    check(std::string(r1[0].identity.role()) == "tail", "stage 1 role is tail");
++    check(r0[0].identity.device_id == 0 && r0[0].identity.layer_lo == 0 && r0[0].identity.layer_hi == 24,
++          "stage 0 device and layers preserved");
++    check(r1[2].phase == TelemetryPhase::kMtp && r1[2].identity.owns_draft_layer &&
++              r1[2].identity.draft_layer == 40,
++          "stage 1 MTP owns draft layer 40");
++
++    // Stage 0 decode: 192 card picks, 12 bell cpu misses -> 180 hits, 12 misses, 180 gpu_served, 12 cpu_served.
++    check(r0[1].phase == TelemetryPhase::kDecode, "r0[1] is decode");
++    check(r0[1].counters.expert_requests() == 192, "stage 0 decode requests");
++    check(r0[1].counters.optional_cache_hits() == 180, "stage 0 decode reconciled hits");
++    check(r0[1].counters.optional_cache_misses() == 12, "stage 0 decode reconciled misses");
++    check(r0[1].counters.gpu_served() == 180 && r0[1].counters.cpu_served() == 12, "stage 0 decode service");
++
++    // Stage 1 MTP: swap_htod_* must remain 0 in kMtp and be flushed into kDecode!
++    check(r1[1].phase == TelemetryPhase::kDecode, "r1[1] is decode");
++    check(r1[1].counters.swap_upload_ops == 3 && r1[1].counters.swap_upload_bytes == 6291456,
++          "async swap uploads attributed to decode across MTP transition");
++    check(r1[2].phase == TelemetryPhase::kMtp, "r1[2] is mtp");
++    check(r1[2].counters.upload_ops() == 0 && r1[2].counters.upload_bytes() == 0,
++          "brief MTP scope not polluted by async swap thread bytes");
++    check(r1[2].counters.expert_requests() == 36, "MTP requests = 36");
++
++    // Leader/follower aggregation without double counting (duplicate records ignored by stage_index).
++    std::vector<StagePhaseRecord> combined;
++    combined.insert(combined.end(), r0.begin(), r0.end());
++    combined.insert(combined.end(), r1.begin(), r1.end());
++    combined.push_back(r0[0]);  // Deliberate duplicate of stage 0 prefill.
++
++    const auto agg_prefill = aggregate_stage_records(combined, TelemetryPhase::kPrefill);
++    check(agg_prefill.expert_requests() == 800, "prefill aggregation sums s0+s1 once without duplicate");
++    check(agg_prefill.upload_ops() == 35 && agg_prefill.upload_bytes() == 35LL * 2097152LL,
++          "prefill upload bytes aggregated across distinct stages");
++
++    const auto agg_all = aggregate_all_records(combined);
++    check(agg_all.expert_requests() == 800 + 192 + 128 + 36, "total request aggregation matches s0+s1");
++}
++
++void test_cpu_misses_uploads_promotions_evictions_and_nullability() {
++    StageTelemetryTracker tr;
++    StageStatsSample st{};
++    tr.begin_request(2, TelemetryPhase::kDecode, st, 500);
++
++    // Pure CPU-served misses without any H2D upload.
++    tr.record_host_moe(70, 30, 70, 30, 5);
++    check(true, "host moe recorded");
++
++    // Stage upload via moe ahead + refill upload + shrink/swap transitions + next_copy_unaccounted.
++    tr.record_stage_upload(1, 2097152);
++    tr.record_refill_upload(3, 6291456);
++    tr.record_refill_promotion(2);
++    tr.record_swap_promotion(1);
++    tr.record_swap_eviction(1);
++    tr.record_shrink_eviction(4);
++    tr.note_next_copy_unaccounted();
++
++    const StageIdentity id{0, 1, 0, 0, 40, true, 40};
++    const StageResidencySnapshot res{520, 499, 10240, 1000000000LL, std::nullopt};
++    const auto recs = tr.finish_request(st, id, res);
++    check(recs.size() == 1, "one active decode bucket");
++    const auto& c = recs[0].counters;
++    check(c.expert_requests() == 100, "host hits+misses total");
++    check(c.cpu_served() == 30 && c.gpu_served() == 70, "cpu/gpu service split");
++    check(c.post_lookup_pruned == 5, "tail pruned tracked");
++    check(c.upload_ops() == 4 && c.upload_bytes() == 8388608, "upload ops/bytes accounted");
++    check(c.promotions() == 3 && c.evictions() == 5, "promotion/eviction sums match");
++    check(c.resident_experts_start == 500 && c.resident_experts_end == 499, "residency start/end captured");
++    check(c.next_copy_unaccounted, "non-mirror next_copy flag captured");
++
++    // CPU-served misses with zero H2D uploads cleanly remain 0 uploads.
++    StageTelemetryTracker cpu_only;
++    cpu_only.begin_request(3, TelemetryPhase::kDecode, st, 250);
++    cpu_only.record_host_moe(40, 10, 40, 10, 0);
++    const auto cpu_recs = cpu_only.finish_request(st, StageIdentity{0, 1, 0, 0, 40, true, 40}, res);
++    check(cpu_recs[0].counters.cpu_served() == 10 && cpu_recs[0].counters.upload_ops() == 0 &&
++              cpu_recs[0].counters.upload_bytes() == 0,
++          "CPU-served misses do not inflate H2D upload counters");
++
++    // Inexact card_moe (bell_active=false && !all_cached) AND tail_skip > 0 must yield nullopt cache_hits/misses.
++    StageTelemetryTracker inexact;
++    inexact.begin_request(4, TelemetryPhase::kDecode, st, 250);
++    inexact.record_card_moe_pass(64, /*bell_active=*/false, /*all_cached_now=*/false, /*tail_skip=*/0);
++    auto inexact_recs = inexact.finish_request(st, id, res);
++    check(!inexact_recs[0].counters.optional_cache_hits().has_value() &&
++              !inexact_recs[0].counters.optional_cache_misses().has_value(),
++          "card_far without doorbell marks cache_hits/cache_misses null");
++
++    StageTelemetryTracker tail_inexact;
++    tail_inexact.begin_request(5, TelemetryPhase::kDecode, st, 250);
++    tail_inexact.record_card_moe_pass(64, /*bell_active=*/true, /*all_cached_now=*/false, /*tail_skip=*/2);
++    auto tail_recs = tail_inexact.finish_request(st, id, res);
++    check(!tail_recs[0].counters.optional_cache_hits().has_value(),
++          "CUDA doorbell with tail_skip > 0 marks cache_hits null");
++
++    // Metal bell exact attribution (all_cached=false is still exact because Metal reports rr, cpu_jobs, tail_skipped).
++    StageTelemetryTracker metal_bell;
++    metal_bell.begin_request(6, TelemetryPhase::kDecode, st, 250);
++    metal_bell.record_metal_bell_slot(64, 5, 3);
++    auto mb_recs = metal_bell.finish_request(st, id, res);
++    check(mb_recs[0].counters.optional_cache_hits() == 56 &&
++              mb_recs[0].counters.optional_cache_misses() == 8 &&
++              mb_recs[0].counters.gpu_served() == 56 &&
++              mb_recs[0].counters.cpu_served() == 5 &&
++              mb_recs[0].counters.post_lookup_pruned == 3,
++          "metal bell exact hit/miss/gpu/cpu/tail accounting");
++}
++
++void test_single_multi_gpu_schema_and_resets() {
++    // 3-stage role compatibility check: single, leader, middle, tail.
++    StageIdentity single_id{0, 1, 0, 0, 40, true, 40};
++    StageIdentity leader_id{0, 3, 0, 0, 14, false, -1};
++    StageIdentity mid_id{1, 3, 1, 14, 28, false, -1};
++    StageIdentity tail_id{2, 3, 2, 28, 40, true, 40};
++    check(std::string(single_id.role()) == "single", "single role");
++    check(std::string(leader_id.role()) == "leader", "leader role");
++    check(std::string(mid_id.role()) == "middle", "middle role");
++    check(std::string(tail_id.role()) == "tail", "tail role");
++
++    // Schema compatibility and explicit null serialization vs 0.
++    StagePhaseRecord rec{};
++    rec.request_seq = 9;
++    rec.phase = TelemetryPhase::kDecode;
++    rec.identity = leader_id;
++    rec.residency = StageResidencySnapshot{500, 490, 2048, 123456789LL, std::nullopt};
++    rec.counters.active = true;
++    rec.counters.dur_ms = 12.345;
++    rec.counters.card_routed = 64;
++    rec.counters.hit_miss_exact = false;
++    rec.counters.cpu_ms = -std::numeric_limits<double>::infinity();  // Sanitized to 0.00.
++
++    const std::string json_line = format_stage_experts_ttrace(rec, 1734000000123LL);
++    check(json_line.rfind("TTRACE {", 0) == 0, "starts with TTRACE {");
++    check(!json_line.empty() && json_line.back() == '\n', "ends with newline");
++    check(contains(json_line, "\"kind\":\"stage_experts\""), "kind present");
++    check(contains(json_line, "\"schema\":\"polystrata.stage_experts/v1\""), "schema present");
++    check(contains(json_line, "\"role\":\"leader\""), "role present");
++    check(contains(json_line, "\"draft_layer\":null"), "non-draft stage has null draft_layer");
++    check(contains(json_line, "\"arena_mapped_bytes\":null"), "non-VMM stage has null arena_mapped_bytes");
++    check(contains(json_line, "\"cache_hits\":null"), "inexact stage has null cache_hits");
++    check(contains(json_line, "\"cache_misses\":null"), "inexact stage has null cache_misses");
++    check(contains(json_line, "\"gpu_ms\":null"), "unmeasured gpu_ms is null");
++    check(contains(json_line, "\"upload_ms\":null"), "unmeasured upload_ms is null");
++    check(contains(json_line, "\"cpu_ms\":0.00"), "non-finite cpu_ms sanitized cleanly");
++
++    // Request-level resets, cumulative deltas across sequential requests, and abort recovery.
++    StageTelemetryTracker req_tracker;
++    StageStatsSample st{};
++    st.stage_htod_count = 100;
++    st.stage_htod_bytes = 999999;
++    st.cpu_ms = 50.0;
++
++    req_tracker.begin_request(1, TelemetryPhase::kPrefill, st, 200);
++    st.stage_htod_count += 4;
++    st.stage_htod_bytes += 8000;
++    st.cpu_ms += 3.0;
++    req_tracker.record_batch_moe(20, 4, 24, 0);
++    const auto r1 = req_tracker.finish_request(st, single_id, StageResidencySnapshot{300, 200, 1000, 0, 1024});
++    check(r1.size() == 1 && r1[0].counters.upload_ops() == 4 && r1[0].counters.upload_bytes() == 8000,
++          "request 1 uses delta above baseline cumulative stats");
++
++    // Aborted request leaves no residue in request 3.
++    req_tracker.begin_request(2, TelemetryPhase::kPrefill, st, 200);
++    req_tracker.record_batch_moe(999, 999, 999, 999);
++    req_tracker.abort_request();
++    check(!req_tracker.active() && req_tracker.finish_request(st, single_id, StageResidencySnapshot{}).empty(),
++          "aborted request clears active state");
++
++    st.stage_htod_count += 1;
++    st.stage_htod_bytes += 1000;
++    req_tracker.begin_request(3, TelemetryPhase::kPrefill, st, 200);
++    st.stage_htod_count += 2;
++    st.stage_htod_bytes += 2000;
++    req_tracker.record_batch_moe(10, 2, 12, 0);
++    const auto r3 = req_tracker.finish_request(st, single_id, StageResidencySnapshot{300, 200, 1000, 0, 1024});
++    check(r3.size() == 1 && r3[0].request_seq == 3 && r3[0].counters.expert_requests() == 12 &&
++              r3[0].counters.upload_ops() == 2 && r3[0].counters.upload_bytes() == 2000,
++          "request 3 isolated from request 1 and aborted request 2");
++}
++
++void test_no_cache_policy_change() {
++    const CacheSimResult off = run_cache_sim(false, nullptr);
++    StagePhaseRecord on_rec{};
++    const CacheSimResult on = run_cache_sim(true, &on_rec);
++    check(off.decisions == on.decisions, "routing decisions identical with telemetry on/off");
++    check(off.final_resident == on.final_resident, "final resident experts identical with telemetry on/off");
++    check(off.hits == on.hits && off.misses == on.misses && off.evictions == on.evictions,
++          "simulation outcomes identical");
++    check(on_rec.counters.optional_cache_hits() == on.hits &&
++              on_rec.counters.optional_cache_misses() == on.misses &&
++              on_rec.counters.evictions() == on.evictions,
++          "telemetry counters match simulated cache events");
++}
++
++}  // namespace
++
++int main() {
++    test_disabled_by_default();
++    test_per_device_and_phase_separation();
++    test_cpu_misses_uploads_promotions_evictions_and_nullability();
++    test_single_multi_gpu_schema_and_resets();
++    test_no_cache_policy_change();
++    if (g_failures != 0) {
++        std::fprintf(stderr, "stage_telemetry_test: %d check(s) FAILED\n", g_failures);
++        return 1;
++    }
++    std::printf("stage_telemetry_test: PASS\n");
++    return 0;
++}
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index e5ea6085a339e3f1306a2abdf43a76fa9e2def66..355ed0b524885931ceb2e5d7d37453564a67af56 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -5729,24 +5729,36 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+             takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None,
+         )
+     args = trace_events_args(args, exe or cfg.get("exe"), cfg)
++    args = trace_stage_experts_args(args, exe or cfg.get("exe"), cfg)
+     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+ 
+ 
+-def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
+-    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+-    if "--trace-events" in args:
++def _opt_in_env_flag_args(
++    args: list[str], flag: str, env_name: str, exe: str | None = None, cfg: dict | None = None
++) -> list[str]:
++    if flag in args:
+         return args
+     cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
+-    if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
+-        val = cfg_env.get("STRATA_TRACE_EVENTS")
++    if isinstance(cfg_env, dict) and env_name in cfg_env:
++        val = cfg_env.get(env_name)
+         raw = "" if val is None else str(val).strip().lower()
+     else:
+-        raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
++        raw = (os.environ.get(env_name) or "").strip().lower()
+     if raw not in ("1", "true", "yes", "on"):
+         return args
+-    if not exe or engine_has_text(exe, b"--trace-events") is not True:
++    if not exe or engine_has_text(exe, flag.encode("ascii")) is not True:
+         return args
+-    return [*args, "--trace-events"]
++    return [*args, flag]
++
++
++def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
++    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
++    return _opt_in_env_flag_args(args, "--trace-events", "STRATA_TRACE_EVENTS", exe=exe, cfg=cfg)
++
++
++def trace_stage_experts_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
++    """Opt-in per-stage/per-phase expert telemetry TTRACE lines when STRATA_TRACE_STAGE_EXPERTS is truthy."""
++    return _opt_in_env_flag_args(args, "--trace-stage-experts", "STRATA_TRACE_STAGE_EXPERTS", exe=exe, cfg=cfg)
+ 
+ 
+ CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
+diff --git a/terminal/serve/test_trace_events.py b/terminal/serve/test_trace_events.py
+index 97af29571b9986d96050cffcb2b23731796a79b5..5113f739bb4d02b8caa809fdb158e2a7fa8bd989 100644
+--- a/terminal/serve/test_trace_events.py
++++ b/terminal/serve/test_trace_events.py
+@@ -571,3 +571,158 @@ def test_monitor_ttrace_viewer_structure_and_node_aggregation() -> None:
+     assert bad["stall_count"] == 0
+     assert bad["decode"]["cpu_ms"] == 0
+ 
++
++def test_trace_stage_experts_args_opt_in_and_precedence(monkeypatch, tmp_path: Path) -> None:
++    exe = tmp_path / "strata-poly"
++    exe.write_bytes(b"binary with --trace-events and --trace-stage-experts flags")
++    old_exe = tmp_path / "strata-poly-old"
++    old_exe.write_bytes(b"binary with --trace-events only")
++
++    monkeypatch.delenv("STRATA_TRACE_STAGE_EXPERTS", raising=False)
++    assert server.trace_stage_experts_args(["--max-context", "8192"], str(exe)) == ["--max-context", "8192"]
++
++    monkeypatch.setenv("STRATA_TRACE_STAGE_EXPERTS", "true")
++    assert server.trace_stage_experts_args(["--max-context", "8192"], str(exe)) == [
++        "--max-context",
++        "8192",
++        "--trace-stage-experts",
++    ]
++    # Idempotent if already passed on CLI.
++    assert server.trace_stage_experts_args(["--trace-stage-experts", "--max-context", "8192"], str(exe)) == [
++        "--trace-stage-experts",
++        "--max-context",
++        "8192",
++    ]
++    # Guarded by binary capability check.
++    assert server.trace_stage_experts_args(["--max-context", "8192"], str(old_exe)) == ["--max-context", "8192"]
++
++    # cfg["env"] overrides os.environ cleanly.
++    assert server.trace_stage_experts_args(
++        ["--max-context", "8192"], str(exe), {"env": {"STRATA_TRACE_STAGE_EXPERTS": "0"}}
++    ) == ["--max-context", "8192"]
++    monkeypatch.delenv("STRATA_TRACE_STAGE_EXPERTS", raising=False)
++    assert server.trace_stage_experts_args(
++        ["--max-context", "8192"], str(exe), {"env": {"STRATA_TRACE_STAGE_EXPERTS": "on"}}
++    ) == ["--max-context", "8192", "--trace-stage-experts"]
++
++
++def test_pump_and_snapshot_preserve_stage_experts_events() -> None:
++    prefill_ev = {
++        "kind": "stage_experts",
++        "schema": "polystrata.stage_experts/v1",
++        "ts_ms": 5100,
++        "dur_ms": 140.25,
++        "request_seq": 1,
++        "phase": "prefill",
++        "stage_index": 0,
++        "stage_count": 2,
++        "role": "leader",
++        "device_id": 0,
++        "layer_lo": 0,
++        "layer_hi": 24,
++        "owns_draft_layer": False,
++        "draft_layer": None,
++        "resident_capacity": 1400,
++        "resident_experts": 1337,
++        "resident_experts_start": 1337,
++        "resident_experts_end": 1337,
++        "total_experts": 6144,
++        "cache_bytes_used": 2800000000,
++        "arena_mapped_bytes": None,
++        "expert_requests": 400,
++        "cache_hits": 300,
++        "cache_misses": 100,
++        "cpu_served": 60,
++        "gpu_served": 340,
++        "batch_cached": 300,
++        "batch_staged": 40,
++        "tail_pruned": 0,
++        "post_lookup_pruned": 0,
++        "deferred_experts": 0,
++        "tmac_cpu_experts": 0,
++        "ahead_sent": 0,
++        "ahead_used": 0,
++        "bell_jobs": 0,
++        "upload_ops": 20,
++        "upload_bytes": 41943040,
++        "stage_upload_ops": 20,
++        "stage_upload_bytes": 41943040,
++        "swap_upload_ops": 0,
++        "swap_upload_bytes": 0,
++        "next_copy_unaccounted": False,
++        "promotions": 0,
++        "evictions": 0,
++        "swap_promotions": 0,
++        "refill_promotions": 0,
++        "swap_evictions": 0,
++        "shrink_evictions": 0,
++        "cpu_ms": 4.5,
++        "route_wait_ms": 0.5,
++        "stage_wait_ms": 2.25,
++        "gpu_ms": None,
++        "upload_ms": None,
++    }
++    inexact_decode_ev = {
++        **prefill_ev,
++        "phase": "decode",
++        "stage_index": 1,
++        "role": "tail",
++        "device_id": 1,
++        "layer_lo": 24,
++        "layer_hi": 40,
++        "owns_draft_layer": True,
++        "draft_layer": 40,
++        "cache_hits": None,
++        "cache_misses": None,
++        "upload_ops": 0,
++        "upload_bytes": 0,
++        "stage_upload_ops": 0,
++        "stage_upload_bytes": 0,
++    }
++    req_done_ev = {
++        "kind": "request_done",
++        "ts_ms": 5100,
++        "dur_ms": 300.0,
++        "prompt_tokens": 32,
++        "reused": 0,
++        "prompt_read": 32,
++        "prompt_ms": 140.0,
++        "generated": 16,
++        "decode_ms": 160.0,
++        "gpu_experts": 600,
++        "cpu_experts": 100,
++        "finish": "stop",
++    }
++
++    eng = server.StrataEngine("strata-poly", ["--max-context", "4096"], lazy=True)
++    eng.lines = queue.Queue()
++    eng.slot_q = []
++    eng.slot_busy = []
++    eng.proc = types.SimpleNamespace(
++        stdout=[
++            f"TTRACE {json.dumps(req_done_ev)}\n",
++            f"TTRACE {json.dumps(prefill_ev)}\n",
++            f"TTRACE {json.dumps(inexact_decode_ev)}\n",
++            "DONE 16 32 140.0 160.0 stop 1 2 0 600 700 0 0 0.0 32 0\n",
++        ]
++    )
++    eng._pump()
++    assert eng.binary_trace_events is True
++    assert list(eng.trace_events) == [req_done_ev, prefill_ev, inexact_decode_ev]
++    assert eng.lines.get_nowait().startswith("DONE ")
++
++    svc = object.__new__(server.Service)
++    svc.model = "swift-qwen4-35b-a3b-ud-iq4_xs"
++    svc.backend = "cuda"
++    svc.status_lock = threading.Lock()
++    svc.history = collections.deque()
++    svc.reported_ctx = lambda: 131072
++    svc.engine = eng
++    snap = svc.trace_snapshot(since_ms=5000, until_ms=5200)
++    assert snap["schema"] == "polystrata.trace/v1"
++    assert [ev["kind"] for ev in snap["events"]] == ["request_done", "stage_experts", "stage_experts"]
++    assert snap["events"][1]["cache_hits"] == 300
++    assert snap["events"][2]["cache_hits"] is None
++    assert snap["events"][2]["gpu_ms"] is None
++    assert snap["events"][1]["draft_layer"] is None
++    assert snap["events"][2]["draft_layer"] == 40

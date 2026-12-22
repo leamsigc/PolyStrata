@@ -34,6 +34,7 @@ public:
     bool can_fuse_draft() const override;
     int draft_block_cap() const override;
     bool card_cache_bias() const override { return true; }
+    bool bell_on(int n) const override;
 
 protected:
     void load_geometry() override;
@@ -44,6 +45,8 @@ protected:
     size_t recurrent_floats() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;
@@ -57,6 +60,7 @@ protected:
     int streams() const override { return 1; }
     void reset_call() override;
     void on_reset() override;
+    void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     bool can_record(int n) const override;
     void on_before_capture() override;
@@ -103,6 +107,7 @@ protected:
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override;
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
@@ -112,6 +117,8 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
     static constexpr int kBlocks = 4;   ///< the most residual streams before the current one
 
@@ -181,6 +188,7 @@ private:
     // experts' sum comes in after the card's
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_ && !rows_of_; }
     bool bells() const override { return true; }
+    bool metal_bell_defer_ok() const override { return defer_inject_fo_; }
     // follow()'s half-life: 32 tokens, not 128.  Replayed on routing traces of 18 answers (code, chat and prose
     // after 2K-32K prompts, 512 tokens each, IQ4_NL on an 8 GB RTX 2070), the experts found in VRAM went from 80.7%
     // to 82.3% at 2 swaps a token instead of 0.6: an answer moves from topic to topic faster than 128 tokens follow.
@@ -200,8 +208,8 @@ private:
     // more than the memset: with experts on the CPU and no doorbell a token's layers are launched one by one
     bool shared_recorded() const override { return false; }
 #endif
-    // routed on the card in that recording: the host reads neither
-    bool router_rows_to_host(int) const override { return !whole_rec_; }
+    // routed on the card in that recording (or via the doorbell): the host reads neither
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !bell_; }
     // Both GGUFs' routers are F32 of BF16 values: as BF16 a token reads half of their bytes, the same scores
     // (gemv_bf16() is gemv_f32()'s sums, a prompt batch's gemm_f32() takes them widened).  Idea: merbanan's Strata
     // branch inkling2-turing.
@@ -342,6 +350,7 @@ private:
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state
+    void save_slot_swa(const Slot& s, int64_t pos, uint8_t* dst);
     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
     float* in_[3] = {};
     float* xin_[3] = {};
@@ -367,10 +376,15 @@ private:
     enum class DeferScope { kSamePass = 0, kBlock = 1, kPost = 2, kNoLoop = 3, kAll = 4 };
     DeferScope defer_scope_ = DeferScope::kSamePass;
     bool defer_inject_fo_ = false;
+    bool inkling_bell_multi_ = false;
     float* defer_target(int cur_il, int cur_pass) const;
-    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
+    // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
     bool basinkv_on() const noexcept { return opt_.basinkv; }
-    std::unique_ptr<BasinKvPool> basinkv_;
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     std::vector<int32_t> basin_layer_of_;   ///< slots_ index -> BasinKvPool layer index (-1 for SWA slots)
     uint16_t* basin_stage_k_ = nullptr;     ///< fixed-size F16 NHD chunk stage for BasinKV long prefill
     uint16_t* basin_stage_v_ = nullptr;

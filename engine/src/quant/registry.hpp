@@ -43,6 +43,7 @@ DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-a
 
 #ifdef STRATA_QUANT_ARM_TIERS
 DotTable neon_dot_table() noexcept;      // arm/dot_neon.cpp     (Arith::Neon, Isa::Neon)
+DotRowsFn neon_dot_rows(Type w) noexcept; // arm/dot_neon.cpp    (dot_rows_kernel() of the Neon contract, opt-in)
 ActTable neon_act_table() noexcept;      // arm/act_neon.cpp
 #endif
 

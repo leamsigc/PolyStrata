@@ -1,0 +1,285 @@
+{
+ "date": "2026-12-07",
+ "measured_runs_per_point": 5,
+ "generated_tokens": 128,
+ "warmup": "one discarded warm request per warm point",
+ "arms": {
+  "no LUT": {
+   "rss_load_gb": 13.83,
+   "points": {
+    "8K": {
+     "cold": {
+      "prompt": 7344,
+      "reused": 0,
+      "read": 7344,
+      "prefill_ms": 10324,
+      "prefill_tps": 711.3,
+      "gen": 83,
+      "decode_ms": 4592,
+      "decode_tps": 18.1
+     },
+     "warm": [
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 37,
+       "prefill_tps": 27.0,
+       "gen": 48,
+       "decode_ms": 1040,
+       "decode_tps": 46.2
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 39,
+       "prefill_tps": 25.5,
+       "gen": 43,
+       "decode_ms": 948,
+       "decode_tps": 45.4
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 38,
+       "prefill_tps": 26.6,
+       "gen": 43,
+       "decode_ms": 812,
+       "decode_tps": 53.0
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 35,
+       "prefill_tps": 28.9,
+       "gen": 46,
+       "decode_ms": 922,
+       "decode_tps": 49.9
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 37,
+       "prefill_tps": 26.7,
+       "gen": 46,
+       "decode_ms": 817,
+       "decode_tps": 56.3
+      }
+     ]
+    },
+    "32K": {
+     "cold": {
+      "prompt": 29326,
+      "reused": 6144,
+      "read": 23182,
+      "prefill_ms": 22330,
+      "prefill_tps": 1038.1,
+      "gen": 124,
+      "decode_ms": 4265,
+      "decode_tps": 29.1
+     },
+     "warm": [
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 55,
+       "prefill_tps": 18.2,
+       "gen": 85,
+       "decode_ms": 1788,
+       "decode_tps": 47.5
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 50,
+       "prefill_tps": 20.1,
+       "gen": 44,
+       "decode_ms": 885,
+       "decode_tps": 49.7
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 39,
+       "prefill_tps": 25.9,
+       "gen": 44,
+       "decode_ms": 844,
+       "decode_tps": 52.1
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 39,
+       "prefill_tps": 25.7,
+       "gen": 46,
+       "decode_ms": 976,
+       "decode_tps": 47.1
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 42,
+       "prefill_tps": 23.6,
+       "gen": 46,
+       "decode_ms": 851,
+       "decode_tps": 54.1
+      }
+     ]
+    }
+   },
+   "load_s": 10.9,
+   "requantise_s": null,
+   "cold_pool_gib": null,
+   "rss_peak_gb": 18.18
+  },
+  "--cold-q2-lut": {
+   "rss_load_gb": 19.37,
+   "points": {
+    "8K": {
+     "cold": {
+      "prompt": 7344,
+      "reused": 0,
+      "read": 7344,
+      "prefill_ms": 20464,
+      "prefill_tps": 358.9,
+      "gen": 93,
+      "decode_ms": 6124,
+      "decode_tps": 15.2
+     },
+     "warm": [
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 27,
+       "prefill_tps": 36.7,
+       "gen": 42,
+       "decode_ms": 730,
+       "decode_tps": 57.6
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 27,
+       "prefill_tps": 36.5,
+       "gen": 41,
+       "decode_ms": 682,
+       "decode_tps": 60.1
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 37,
+       "prefill_tps": 27.1,
+       "gen": 42,
+       "decode_ms": 639,
+       "decode_tps": 65.8
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 26,
+       "prefill_tps": 38.3,
+       "gen": 43,
+       "decode_ms": 614,
+       "decode_tps": 70.0
+      },
+      {
+       "prompt": 7344,
+       "reused": 7343,
+       "read": 1,
+       "prefill_ms": 25,
+       "prefill_tps": 39.9,
+       "gen": 44,
+       "decode_ms": 640,
+       "decode_tps": 68.7
+      }
+     ]
+    },
+    "32K": {
+     "cold": {
+      "prompt": 29326,
+      "reused": 6144,
+      "read": 23182,
+      "prefill_ms": 23248,
+      "prefill_tps": 997.2,
+      "gen": 64,
+      "decode_ms": 1870,
+      "decode_tps": 34.2
+     },
+     "warm": [
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 28,
+       "prefill_tps": 35.2,
+       "gen": 93,
+       "decode_ms": 1535,
+       "decode_tps": 60.6
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 29,
+       "prefill_tps": 34.3,
+       "gen": 108,
+       "decode_ms": 1619,
+       "decode_tps": 66.7
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 27,
+       "prefill_tps": 37.0,
+       "gen": 75,
+       "decode_ms": 1108,
+       "decode_tps": 67.7
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 29,
+       "prefill_tps": 34.5,
+       "gen": 89,
+       "decode_ms": 1354,
+       "decode_tps": 65.7
+      },
+      {
+       "prompt": 29326,
+       "reused": 29325,
+       "read": 1,
+       "prefill_ms": 33,
+       "prefill_tps": 30.7,
+       "gen": 128,
+       "decode_ms": 1993,
+       "decode_tps": 64.2
+      }
+     ]
+    }
+   },
+   "load_s": 34.1,
+   "requantise_s": 27.16,
+   "cold_pool_gib": [
+    14.08,
+    8.06
+   ],
+   "rss_peak_gb": 21.95
+  }
+ }
+}

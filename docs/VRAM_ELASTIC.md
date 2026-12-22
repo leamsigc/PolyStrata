@@ -118,8 +118,9 @@ expert outside the cache), but I have not run a fault-injection test of these tw
 An encoder on the CPU (`"gpu": false` in the `"vision"` section) starts with the first picture and stops when idle by
 default, as below but without the `VRAM` commands: it takes no VRAM. `"elastic": false` keeps it running.
 
-With strata-poly a GPU encoder starts with the model whatever `"elastic"` says, and the server says so: the turns
-below ask for a reserve of 0, which strata-poly reads another way (above). Its CPU encoder is on demand as here.
+With strata-poly an elastic GPU encoder is on demand as here: its turns ask for the reserve strata-poly started with plus
+`elastic_mib`, and a bare `VRAM` gives the cache back (a reserve of 0 would leave strata-poly its smallest one, above). Its
+CPU encoder is on demand as here.
 
 On an NVIDIA card with one GPU the GPU picture reader is on demand **by default** (since 0.2.9): it is not started with the server or with a
 load, the first picture starts it (1.2-1.4 s on an RTX A6000, 1,342 MiB of VRAM), and `"elastic_idle_s"` (default 120) without a picture stops

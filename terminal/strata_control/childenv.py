@@ -11,6 +11,14 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Any, Mapping
+
+# Windows process creation flags (WinBase.h). Defined as plain ints so they remain available on all platforms
+# and never depend on optional subprocess attributes or lose caller flags when combined via bitwise OR.
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+CREATE_NO_WINDOW = 0x08000000
+_CONFLICTING_CONSOLE_FLAGS = 0x00000008 | 0x00000010  # DETACHED_PROCESS | CREATE_NEW_CONSOLE
 
 NO_BACKTRACE = "GGML_NO_BACKTRACE"
 DEVELOPER_SWITCH = "STRATA_BACKTRACE"
@@ -62,3 +70,112 @@ def quiet_crash_env(env: dict | None = None) -> dict:
     if NO_BACKTRACE not in target and not developer_wants_backtrace(target):
         target[NO_BACKTRACE] = "1"
     return target
+
+
+def _is_windows(platform: str | None = None) -> bool:
+    if platform is not None:
+        return platform in ("nt", "win32")
+    return os.name == "nt" or sys.platform == "win32"
+
+
+def windows_no_window_flags(flags: int = 0, platform: str | None = None) -> int:
+    """Windows ``creationflags`` with ``CREATE_NO_WINDOW`` OR'd in; ``0`` off Windows.
+
+    Preserves compatible caller-supplied flags (such as ``CREATE_NEW_PROCESS_GROUP``,
+    ``CREATE_BREAKAWAY_FROM_JOB``, or ``CREATE_SUSPENDED``) via bitwise OR, and clears
+    mutually exclusive console-creation bits (``DETACHED_PROCESS``, ``CREATE_NEW_CONSOLE``)
+    that would otherwise cause Windows to ignore ``CREATE_NO_WINDOW``.
+    """
+    return ((int(flags) & ~_CONFLICTING_CONSOLE_FLAGS) | CREATE_NO_WINDOW) if _is_windows(platform) else 0
+
+
+def windows_no_window_kwargs(flags: int = 0, platform: str | None = None) -> dict[str, int]:
+    """Optional ``{"creationflags": ...}`` kwargs dict for ``subprocess.run`` / ``Popen`` / ``call``.
+
+    Returns ``{}`` off Windows so POSIX calls never inject ``creationflags``.
+    """
+    resolved = windows_no_window_flags(flags, platform)
+    return {"creationflags": resolved} if resolved else {}
+
+
+def merge_windows_no_window_kwargs(
+    kwargs: Mapping[str, Any] | None = None,
+    flags: int = 0,
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """Return a shallow copy of ``kwargs`` with ``CREATE_NO_WINDOW`` (and optional ``flags``)
+    OR'd into ``creationflags`` on Windows, preserving any existing caller ``creationflags``.
+
+    Off Windows, returns a shallow copy of ``kwargs`` without injecting ``creationflags``.
+    """
+    merged = dict(kwargs) if kwargs else {}
+    if _is_windows(platform):
+        existing = merged.get("creationflags") or 0
+        merged["creationflags"] = windows_no_window_flags(int(existing) | int(flags), platform=platform)
+    return merged
+
+
+def windows_stdio_kwargs(platform: str | None = None) -> dict[str, Any]:
+    """Explicit valid OS stdio handle kwargs for passthrough ``subprocess.call``/``Popen`` calls
+    paired with ``CREATE_NO_WINDOW`` on Windows.
+
+    When ``stdin``/``stdout``/``stderr`` are all ``None``, CPython omits ``STARTF_USESTDHANDLES``
+    and ``CREATE_NO_WINDOW`` drops the child's inherited stdout/stderr even when redirected to
+    pipes. Forwarding valid OS handles preserves piped and console output while skipping replaced
+    ``StringIO`` streams or invalid windowless handles. Returns ``{}`` off Windows.
+    """
+    if not _is_windows(platform):
+        return {}
+    try:
+        import msvcrt
+    except ImportError:
+        return {}
+    out: dict[str, Any] = {}
+    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
+        if stream is None:
+            continue
+        try:
+            fd = stream.fileno()
+            if msvcrt.get_osfhandle(fd) >= 0:
+                out[name] = stream
+        except (OSError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def has_attached_console(platform: str | None = None) -> bool:
+    """Whether this Windows process is attached to an existing console session.
+
+    Returns ``False`` off Windows, when running windowless (GUI host, ``pythonw``, service, or a
+    parent spawned with ``CREATE_NO_WINDOW``), or when kernel32 cannot be queried.
+    """
+    if not _is_windows(platform):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_cw = k32.GetConsoleWindow
+        get_cw.argtypes = ()
+        get_cw.restype = wintypes.HWND
+        return bool(get_cw())
+    except (AttributeError, OSError):
+        return False
+
+
+def windows_passthrough_kwargs(flags: int = 0, platform: str | None = None) -> dict[str, Any]:
+    """Subprocess kwargs for foreground passthrough CLI wrappers (``strata`` handover, ``strata install``).
+
+    When the parent already has an attached Windows console, sharing it opens no new window and
+    preserves Ctrl+C / ``CTRL_CLOSE_EVENT`` delivery and interactive console APIs (TUI / prompts).
+    When the parent is windowless (e.g., desktop host or ``CREATE_NO_WINDOW`` parent), applies
+    ``CREATE_NO_WINDOW`` and forwards valid OS stdio handles so redirected pipes stay intact and
+    no black console window flashes. Returns ``{}`` off Windows.
+    """
+    if not _is_windows(platform):
+        return {}
+    if has_attached_console(platform):
+        resolved = int(flags)
+        return {"creationflags": resolved} if resolved else {}
+    return {**windows_stdio_kwargs(platform), **windows_no_window_kwargs(flags, platform)}

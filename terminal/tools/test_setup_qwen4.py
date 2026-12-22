@@ -38,6 +38,13 @@ GPU_NV = {"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "arch": 89, "driver":
 GPU_AMD = {"index": 0, "name": "Radeon RX 9070 XT", "vram_gb": 16.0, "arch": "gfx1201", "archs": ["gfx1201"], "count": 1}
 
 
+def stage_shipped_profile(root: Path):
+    data = root / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    name = setup.QWEN4_FAMILIES["qwen4"]["profile"]
+    (data / name).write_bytes((ROOT / "data" / name).read_bytes())
+
+
 def quiet(fn, *args, **kw):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -181,7 +188,11 @@ class Qwen4CatalogAndPins(unittest.TestCase):
 
         self.assertEqual(
             setup.HF_REVISIONS["unsloth/Qwen4-35B-A3B-GGUF"],
-            "85a51187d937d87d799be9a10fa30732ee31432c",
+            "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        )
+        self.assertEqual(
+            setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO],
+            "5ad37d0645bfce69cab202c1077fad1243e25bed",
         )
         self.assertEqual(
             setup.HF_REVISIONS["LiquidAI/LFM2.5-24B-A2B-GGUF"],
@@ -210,7 +221,10 @@ class Qwen4CatalogAndPins(unittest.TestCase):
 
         qwen4_doc = (ROOT.parent / "docs" / "models" / "qwen4.md").read_text(encoding="utf-8")
         self.assertIn(setup.HF_REVISIONS[setup.QWEN4_REPO], qwen4_doc)
+        self.assertIn(setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO], qwen4_doc)
         self.assertNotIn("742bc191ff171a5678cc369d5d82436612426e23", qwen4_doc)
+        self.assertNotIn("85a51187d937d87d799be9a10fa30732ee31432c", qwen4_doc)
+        self.assertNotIn("59927ab1c064e8e822557d052bc92023ec7e26c3", qwen4_doc)
 
     @unittest.skipUnless(
         os.environ.get("STRATA_LIVE_HF_CHECK") == "1",
@@ -295,6 +309,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
     def _run_install(self, t: Path, a: argparse.Namespace | None, *, gpu=None, hip: bool = False, verify=None):
         gpu = gpu or GPU_NV
+        stage_shipped_profile(t)
         eng = t / setup.ENGINE_POLY_DIR
         eng.mkdir(parents=True, exist_ok=True)
         (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
@@ -337,7 +352,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             if a is None:
                 rc, out = quiet(setup.main)
             else:
-                rc, out = quiet(setup.install_qwen4, a, "qwen4", gpu, hip, 13, [], 64.0, t / "data", [], 8080, None)
+                rc, out = quiet(setup.install_qwen4, a, a.family, gpu, hip, 13, [], 64.0, t / "data", [], 8080, None)
         return rc, out, eng, ran_cmds, downloaded
 
     def test_custom_gguf_finds_shared_projector(self):
@@ -353,7 +368,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             gpu = dict(GPU_NV, arch="89")
             argv = ["setup.py", "--custom-gguf", str(folder), "--vision", "gpu", "--mtp", "off", "--yes", "--no-start"]
             # Exercise CLI detection and dispatch with no explicit family, size or GGUF directory.
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
                     mock.patch.dict(fam["sha256"], {projector.name: (4, "unused")}), \
                     mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
                                         installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
@@ -393,6 +408,19 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["vision"]["mmproj"], str(projector))
             self.assertFalse(any(dst.name == projector.name for _, dst in downloads))
+
+    def test_new_pack_gets_shipped_profile_and_rerun_keeps_learned_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = self._base_args(root)
+            self._run_install(root, args)
+            config = json.loads((root / "strata-qwen4-ud-q4_k_xl.json").read_text())
+            profile = Path(config["args"][config["args"].index("--expert-profile") + 1])
+            shipped = ROOT / "data" / "expert-profile-qwen4.txt"
+            self.assertEqual(profile.read_bytes(), shipped.read_bytes())
+            profile.write_text("0 1 42\n")
+            self._run_install(root, args)
+            self.assertEqual(profile.read_text(), "0 1 42\n")
 
     def test_install_qwen4_uses_strata_poly_tokenizer_and_no_iq_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -548,6 +576,299 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
                 cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-uncensored-q4_k_m.json").read_text(encoding="utf-8"))
                 self.assertNotIn("--draft-model", cfg["args"])
 
+    def _gsq_install(self, t: Path, model: str = "IQ3_XXS", **overrides):
+        """The install_qwen4 answers for the GSQ-RCO family (`_run_install` passes the family name itself)."""
+        return self._base_args(t, family="qwen4-gsq", model=model, vision="no", **overrides)
+
+    def test_qwen4_gsq_catalog_pins_and_recommendation(self):
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        self.assertEqual(fam["engine"], "poly")
+        self.assertEqual(fam["arch"], "qwen4exp")
+        self.assertEqual(fam["tag"], "qwen4-gsq-")
+        self.assertNotEqual(fam["title"], setup.QWEN4_FAMILIES["qwen4"]["title"])
+        self.assertEqual(list(fam["models"]), ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"])
+        self.assertRegex(setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO], HEX40)
+        self.assertIn(setup.QWEN4_GSQ_REPO, setup.REPO_PINS)
+        self.assertIs(setup.REPO_PINS[setup.QWEN4_GSQ_REPO], setup.QWEN4_GSQ_FILES)
+        for q in fam["models"]:
+            name = fam["file"].format(q=q, i=1)
+            self.assertIn(name, setup.QWEN4_GSQ_FILES)
+            size, sha = setup.QWEN4_GSQ_FILES[name]
+            self.assertRegex(sha, HEX64)
+            self.assertGreater(size, 10_000_000_000)
+            self.assertTrue(fam["hf"].format(q=q).endswith("/"))
+            # the file's second shard is the n-gram table: the same bytes as Unsloth's UD-Q6_K_XL / UD-Q8_K_XL shard 2,
+            # so the qwen4 path's cross-tier sharing finds it and every size's folder gets a link, not a download
+            second = name.replace("-00001-", "-00002-")
+            self.assertEqual(setup.model_file(fam, q, 2), second)
+            self.assertNotIn(second, setup.QWEN4_GSQ_FILES)     # a name the Hub does not publish is not pinned
+            self.assertEqual(setup.table_pin(fam, second),
+                             setup.QWEN4_FILES["Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"])
+            self.assertEqual(setup.shard_pin(fam, second), setup.table_pin(fam, second))
+            d = fam["models"][q]
+            self.assertAlmostEqual(d["download_gb"],
+                                   setup.QWEN4_GSQ_FILES[name][0] / 1e9 + d["ple_gb"], places=1)
+        self.assertEqual(setup.QWEN4_GSQ_FILES[fam["shard2_file"]][0], 21_760_487_616)
+        self.assertIsNone(setup.table_pin(fam, fam["shard2_file"]))   # the table's own name is its plain pin
+        self.assertIsNone(setup.shard_pin(fam, "something-else.gguf"))
+        self.assertTrue(fam["shard2_hf"].endswith("/ngram/"))
+        self.assertTrue(setup.file_pin(fam["shard2_hf"] + fam["shard2_file"]))
+        # shard 2 is fetched from ngram/ under the table's own name, not from a -00002-of-00002.gguf the Hub lacks
+        self.assertEqual(setup.shard_url(fam, "IQ3_XXS", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"),
+                         fam["shard2_hf"] + fam["shard2_file"])
+        self.assertTrue(setup.shard_url(fam, "IQ3_XXS", fam["file"].format(q="IQ3_XXS", i=1) + "").endswith(
+            fam["file"].format(q="IQ3_XXS", i=1)))
+        self.assertEqual(setup.file_pin(fam["hf"] + fam["file"].format(q="IQ2_S", i=1))[0], 13_386_391_840)
+        self.assertEqual(setup.qwen4_recommended_size(fam, 16), "IQ2_S")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 20), "Q2_K_XL")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 24), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(setup.QWEN4_FAMILIES["qwen4"], 32), "UD-Q4_K_XL")
+        # the n-gram table is not counted as model files by the fit label
+        from strata_control import fit_label
+        self.assertEqual(fit_label.files_gb("qwen4-gsq", "IQ2_S", fam["models"]["IQ2_S"]), 13.3)
+
+    def test_qwen4_gsq_installs_one_file_plus_the_shared_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._gsq_install(t)
+            rc, out, _eng, cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            urls = [u for u, _ in dl]
+            self.assertEqual(len(urls), 2, urls)       # shard 1 and the n-gram table; never the 40.96 GB BF16 one
+            self.assertTrue(any(u.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf") for u in urls), urls)
+            self.assertTrue(any(u.endswith("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf") for u in urls), urls)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-IQ3_XXS"
+            shard2 = folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(shard2.is_file(), shard2)
+            self.assertTrue(setup.done(shard2))
+            # the engine opens the second file as -00002-of-00002.gguf beside shard 1
+            self.assertIn(str(folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), cmds[-1])
+            cfg = json.loads((t / "strata-qwen4-gsq-iq3_xxs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["arch"], "qwen4exp")
+            self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-gsq-rco-iq3_xxs")
+            self.assertEqual(cfg["display_name"], "Qwen4-35B-A3B GSQ-RCO IQ3_XXS")
+            args = cfg["args"]
+            self.assertTrue(args[args.index("--model") + 1].endswith("-IQ3_XXS-00001-of-00002.gguf"))
+            self.assertNotIn("--draft-model", args)    # the MTP block is inside shard 1
+            self.assertEqual(setup.choices_from_config(t / "strata-qwen4-gsq-iq3_xxs.json")["family"], "qwen4-gsq")
+
+    def test_qwen4_gsq_reuses_a_table_another_qwen4_size_already_has(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            other = models_dir / "qwen4-qwen4-35b-a3b-ud-q6_k_xl"
+            other.mkdir(parents=True)
+            sibling = other / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+            sibling.write_bytes(b"stub")
+            setup.mark(sibling, f"sha256 {setup.QWEN4_GSQ_FILES[setup.QWEN4_FAMILIES['qwen4-gsq']['shard2_file']][1]}")
+            a = self._gsq_install(t)
+            rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(any("/ngram/" in u for u, _ in dl), dl)   # the identical table is already on the disk
+            linked = models_dir / "qwen4-gsq-IQ3_XXS" / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(linked.is_file(), linked)
+            if hasattr(os, "link"):                                   # the same bytes, not 21.8 GB copied
+                self.assertEqual(linked.stat().st_ino, sibling.stat().st_ino)
+
+    def test_qwen4_gsq_verifies_a_linked_table_against_the_pin_of_its_own_name(self):
+        """The name in each size's folder is not on the Hub: the SHA-256 check must ask the family's shard 2, not the
+        file name, or a link (and a finished download) would be refused with a KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-IQ3_XXS"
+            folder.mkdir(parents=True)
+            first = folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            first.write_bytes(b"stub")
+            setup.mark(first)
+            # a shard 2 of the pinned size, marked as verified: the mark is what verify_sha256 trusts
+            second = folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            second.write_bytes(b"x" * 16)
+            os.truncate(second, setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq"], second.name)[0])
+            pin = setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq"], second.name)
+            setup.mark(second, f"sha256 {pin[1]}")
+            a = self._gsq_install(t, gguf_dir=str(folder))
+            seen = []
+            rc, out, _eng, _cmds, dl = self._run_install(t, a, verify=lambda p, size, sha, **kw: seen.append((p.name, sha)))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(dl, [])                                 # both files are there
+            self.assertIn((second.name, pin[1]), seen)
+
+    def test_qwen4_does_not_link_incomplete_sibling_shard2(self):
+        """A partial/unmarked sibling shard 2 (interrupted download without .done) must never be hardlinked."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            other = models_dir / "qwen4-UD-Q2_K_XL"
+            other.mkdir(parents=True)
+            partial = other / "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf"
+            partial.write_bytes(b"partial-unmarked")
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no")
+            rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            urls = [u for u, _ in dl]
+            self.assertTrue(any(u.endswith("Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf") for u in urls), urls)
+
+    def test_install_qwen4_leaves_unmarked_pinned_shards_for_download_verification(self):
+        """#4088 parity: install_qwen4 uses mark_whole_unless_pinned so pre-existing unmarked pinned shards
+        (both qwen4 and qwen4-gsq, including the shared ngram/ shard 2) go through download()'s SHA-256 check."""
+        for family, model in (("qwen4", "UD-Q4_K_XL"), ("qwen4-gsq", "IQ3_XXS")):
+            with self.subTest(family=family, model=model), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                fam = setup.QWEN4_FAMILIES[family]
+                folder = t / "models" / (fam["tag"] + model)
+                folder.mkdir(parents=True)
+                shards = [folder / fam["file"].format(q=model, i=i) for i in (1, 2)]
+                for s in shards:
+                    s.write_bytes(b"existing-unmarked-shard")
+                a = self._base_args(t, family=family, model=model, vision="no")
+                with mock.patch.object(setup, "whole_shard", return_value=True):
+                    rc, out, _eng, _cmds, dl = self._run_install(t, a)
+                self.assertEqual(rc, 0, out)
+                downloaded_paths = [dst for _, dst in dl]
+                self.assertEqual(downloaded_paths, shards, "unmarked pinned shards must not be skipped via whole mark")
+
+    def test_install_qwen4_marks_whole_for_gguf_dir_own_files(self):
+        """User-supplied --gguf-dir files keep their whole mark and are not downloaded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            folder = t / "own-qwen4"
+            folder.mkdir()
+            shards = [folder / fam["file"].format(q="UD-Q4_K_XL", i=i) for i in (1, 2)]
+            for s in shards:
+                s.write_bytes(b"own-gguf")
+            a = self._base_args(t, family="qwen4", model="UD-Q4_K_XL", gguf_dir=str(folder), vision="no")
+            with mock.patch.object(setup, "whole_shard", return_value=True):
+                rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(dl, [])
+            for s in shards:
+                self.assertTrue(setup.done(s))
+                self.assertIn("whole", s.with_name(s.name + ".done").read_text(encoding="utf-8"))
+
+    def _swift_install(self, t: Path, model: str = "IQ3_XXS", **overrides):
+        """The install_qwen4 answers for UkisAI's Swift GSQ-RCO family (`_run_install` passes the family name itself)."""
+        return self._base_args(t, family="qwen4-gsq-swift", model=model, vision="no", **overrides)
+
+    def test_qwen4_gsq_swift_catalog_pins_and_recommendation(self):
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq-swift"]
+        self.assertEqual(fam["engine"], "poly")
+        self.assertEqual(fam["arch"], "qwen4exp")
+        self.assertEqual(fam["tag"], "qwen4-gsq-swift-")
+        self.assertNotEqual(fam["title"], setup.QWEN4_FAMILIES["qwen4-gsq"]["title"])
+        self.assertEqual(list(fam["models"]), ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"])
+        self.assertRegex(setup.HF_REVISIONS[setup.QWEN4_SWIFT_REPO], HEX40)
+        self.assertIn(setup.QWEN4_SWIFT_REPO, setup.REPO_PINS)
+        self.assertIs(setup.REPO_PINS[setup.QWEN4_SWIFT_REPO], setup.QWEN4_SWIFT_GSQ_FILES)
+        for q in fam["models"]:
+            name = fam["file"].format(q=q, i=1)
+            self.assertIn(name, setup.QWEN4_SWIFT_GSQ_FILES)
+            size, sha = setup.QWEN4_SWIFT_GSQ_FILES[name]
+            self.assertRegex(sha, HEX64)
+            self.assertGreater(size, 10_000_000_000)
+            self.assertTrue(fam["hf"].format(q=q).endswith("/"))
+            # the file's second shard is the n-gram table: the same bytes ISTA-DASLab's builds and Unsloth's Q6_K_XL
+            # shard 2 use, so the cross-tier sharing finds it and every size's folder gets a link, not a download
+            second = name.replace("-00001-", "-00002-")
+            self.assertEqual(setup.model_file(fam, q, 2), second)
+            self.assertNotIn(second, setup.QWEN4_SWIFT_GSQ_FILES)   # a name the Hub does not publish is not pinned
+            self.assertEqual(setup.table_pin(fam, second),
+                             setup.QWEN4_FILES["Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"])
+            self.assertEqual(setup.shard_pin(fam, second), setup.table_pin(fam, second))
+            d = fam["models"][q]
+            self.assertAlmostEqual(d["download_gb"],
+                                   setup.QWEN4_SWIFT_GSQ_FILES[name][0] / 1e9 + d["ple_gb"], places=1)
+        self.assertEqual(setup.QWEN4_SWIFT_GSQ_FILES[fam["shard2_file"]][0], 21_760_487_616)
+        self.assertIsNone(setup.table_pin(fam, fam["shard2_file"]))  # the table's own name is its plain pin
+        self.assertIsNone(setup.shard_pin(fam, "something-else.gguf"))
+        self.assertTrue(fam["shard2_hf"].endswith("/ngram/"))
+        self.assertTrue(setup.file_pin(fam["shard2_hf"] + fam["shard2_file"]))
+        # shard 2 is fetched from ngram/ under the table's own name, not from a -00002-of-00002.gguf the Hub lacks
+        self.assertEqual(setup.shard_url(fam, "IQ3_XXS", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"),
+                         fam["shard2_hf"] + fam["shard2_file"])
+        self.assertEqual(setup.file_pin(fam["hf"] + fam["file"].format(q="IQ2_S", i=1))[0], 13_386_391_776)
+        self.assertEqual(setup.qwen4_recommended_size(fam, 16), "IQ2_S")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 20), "Q2_K_XL")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 24), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_XXS")
+        # the n-gram table is not counted as model files by the fit label
+        from strata_control import fit_label
+        self.assertEqual(fit_label.files_gb("qwen4-gsq-swift", "IQ2_S", fam["models"]["IQ2_S"]), 13.3)
+
+    def test_qwen4_gsq_swift_installs_one_file_plus_the_shared_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._swift_install(t)
+            rc, out, _eng, cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            urls = [u for u, _ in dl]
+            self.assertEqual(len(urls), 2, urls)      # shard 1 and the n-gram table; never the 40.96 GB BF16 one
+            self.assertTrue(any(u.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file") for u in urls), urls)
+            self.assertTrue(any(u.endswith("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf") for u in urls), urls)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-swift-IQ3_XXS"
+            shard2 = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(shard2.is_file(), shard2)
+            self.assertTrue(setup.done(shard2))
+            # the engine opens the second file as -00002-of-00002.gguf beside shard 1
+            self.assertIn(str(folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), cmds[-1])
+            cfg = json.loads((t / "strata-qwen4-gsq-swift-iq3_xxs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["arch"], "qwen4exp")
+            self.assertEqual(cfg["model_name"], "swift-qwen4-35b-a3b-gsq-rco-iq3_xxs")
+            self.assertEqual(cfg["display_name"], "Swift Qwen4-35B-A3B GSQ-RCO IQ3_XXS")
+            args = cfg["args"]
+            self.assertTrue(args[args.index("--model") + 1].endswith("-IQ3_XXS-00001-of-00002.gguf"))
+            self.assertNotIn("--draft-model", args)   # the MTP block is inside shard 1
+            self.assertEqual(setup.choices_from_config(t / "strata-qwen4-gsq-swift-iq3_xxs.json")["family"],
+                             "qwen4-gsq-swift")
+
+    def test_qwen4_gsq_swift_reuses_a_table_another_qwen4_size_already_has(self):
+        """The Swift table is the same bytes the ISTA-DASLab GSQ-RCO builds link: a finished copy anywhere in the
+        qwen4 model folders is hardlinked into the Swift folder, not downloaded again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            other = models_dir / "qwen4-gsq-IQ3_XXS"
+            other.mkdir(parents=True)
+            sibling = other / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            sibling.write_bytes(b"stub")
+            setup.mark(sibling, f"sha256 {setup.QWEN4_SWIFT_GSQ_FILES[setup.QWEN4_FAMILIES['qwen4-gsq-swift']['shard2_file']][1]}")
+            a = self._swift_install(t)
+            rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(any("/ngram/" in u for u, _ in dl), dl)  # the identical table is already on the disk
+            linked = models_dir / "qwen4-gsq-swift-IQ3_XXS" / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(linked.is_file(), linked)
+            if hasattr(os, "link"):                                   # the same bytes, not 21.8 GB copied
+                self.assertEqual(linked.stat().st_ino, sibling.stat().st_ino)
+
+    def test_qwen4_gsq_swift_verifies_a_linked_table_against_the_pin_of_its_own_name(self):
+        """The name in each size's folder is not on the Hub: the SHA-256 check must ask the family's shard 2, not the
+        file name, or a link (and a finished download) would be refused with a KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-swift-IQ3_XXS"
+            folder.mkdir(parents=True)
+            first = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            first.write_bytes(b"stub")
+            setup.mark(first)
+            # a shard 2 of the pinned size, marked as verified: the mark is what verify_sha256 trusts
+            second = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            second.write_bytes(b"x" * 16)
+            os.truncate(second, setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq-swift"], second.name)[0])
+            pin = setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq-swift"], second.name)
+            setup.mark(second, f"sha256 {pin[1]}")
+            a = self._swift_install(t, gguf_dir=str(folder))
+            seen = []
+            rc, out, _eng, _cmds, dl = self._run_install(t, a, verify=lambda p, size, sha, **kw: seen.append((p.name, sha)))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(dl, [])                                 # both files are there
+            self.assertIn((second.name, pin[1]), seen)
+
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -578,7 +899,9 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
         # Install on Metal with embedded MTP on by default, --mtp off -> --no-draft, and shard-2 PLE hardlink reuse
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "engine"
+            root.mkdir()
+            stage_shipped_profile(root.parent / "terminal")
             models_dir = root / "models"
             other_dir = models_dir / "qwen4-UD-IQ2_XS"
             other_dir.mkdir(parents=True)
@@ -661,6 +984,297 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
                 self.assertTrue(dm_val.endswith("qwen4-dflash2" + os.sep + "model.safetensors"))
                 self.assertTrue((root / "drafters" / "qwen4-dflash2" / "config.json").is_file())
                 self.assertTrue((root / "drafters" / "qwen4-dflash2" / "model.safetensors").is_file())
+
+
+class Qwen4Nvfp4KvTests(unittest.TestCase):
+    """Issue #577: --kv nvfp4 (and CLI alias fp4) for Qwen4 on NVIDIA CUDA SM80+ and Apple Silicon Metal."""
+
+    GPU_SM86 = {"index": 0, "name": "RTX 3060 Laptop", "vram_gb": 6.0, "arch": "86", "driver": "580.0", "count": 1}
+    GPU_SM75 = {"index": 0, "name": "RTX 2060 Super", "vram_gb": 8.0, "arch": "75", "driver": "580.0", "count": 1}
+    GPU_APPLE = {"index": 0, "name": "Apple Silicon", "vram_gb": 16.0, "arch": None, "driver": "Metal", "count": 1}
+
+    def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
+        return InstallQwen4OnStrataPoly._base_args(self, t, **overrides)
+
+    def _run_install(self, t: Path, a: argparse.Namespace | None, *, gpu=None, hip: bool = False, verify=None):
+        return InstallQwen4OnStrataPoly._run_install(self, t, a, gpu=gpu, hip=hip, verify=verify)
+
+    def test_poly_kv_card_gates_nvfp4_and_fp4(self):
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            for kv in ("nvfp4", "fp4"):
+                self.assertTrue(setup.poly_kv_card(kv, {"arch": 80}, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, {"arch": "120"}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM75, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, {"arch": None}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, {}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, GPU_AMD, hip=True))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            for kv in ("nvfp4", "fp4"):
+                self.assertTrue(setup.poly_kv_card(kv, self.GPU_APPLE, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, {}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_APPLE, hip=True))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
+            self.assertFalse(setup.poly_kv_card("fp8", self.GPU_SM86, hip=False))
+
+    def test_qwen4_accepts_nvfp4_and_fp4_on_sm86_and_roundtrips(self):
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            for fam_name, model, cfg_name in (
+                ("qwen4", "UD-IQ2_XS", "strata-qwen4-ud-iq2_xs.json"),
+                ("qwen4-gsq", "IQ2_S", "strata-qwen4-gsq-iq2_s.json"),
+                ("qwen4-gsq-swift", "IQ2_S", "strata-qwen4-gsq-swift-iq2_s.json"),
+            ):
+                for cli_kv in ("nvfp4", "fp4"):
+                    with self.subTest(family=fam_name, kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                        t = Path(tmp)
+                        a = self._base_args(t, family=fam_name, model=model, vision="no", kv=cli_kv)
+                        rc, out, _eng, _cmds, _dl = self._run_install(t, a, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc, 0, out)
+                        self.assertNotIn("keeping fp16", out)
+                        cfg_path = t / cfg_name
+                        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertIn("--kv", cfg["args"])
+                        self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+                        # Roundtrip through choices_from_config and rerun preservation via poly_saved_kv
+                        ch = setup.choices_from_config(cfg_path)
+                        self.assertEqual(ch["kv"], "nvfp4")
+                        a_rerun = self._base_args(t, family=fam_name, model=model, vision="no", kv=None)
+                        rc2, out2, _, _, _ = self._run_install(t, a_rerun, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc2, 0, out2)
+                        cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertEqual(cfg2["args"][cfg2["args"].index("--kv") + 1], "nvfp4")
+
+                        # Explicit --kv fp16 resets back to default (omits --kv)
+                        a_fp16 = self._base_args(t, family=fam_name, model=model, vision="no", kv="fp16")
+                        rc3, out3, _, _, _ = self._run_install(t, a_fp16, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc3, 0, out3)
+                        cfg3 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertNotIn("--kv", cfg3["args"])
+
+            # Hand-edited --kv fp4 in an existing config also normalizes to nvfp4 in choices_from_config
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "strata-qwen4-ud-iq2_xs.json"
+                p.write_text(json.dumps({"args": ["--max-context", "32768", "--kv", "fp4"]}), encoding="utf-8")
+                self.assertEqual(setup.choices_from_config(p)["kv"], "nvfp4")
+
+    def test_qwen4_default_without_kv_stays_fp16(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_SM86, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
+
+    def test_qwen4_accepts_nvfp4_and_fp4_on_metal(self):
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            for cli_kv in ("nvfp4", "fp4"):
+                with self.subTest(kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                    t = Path(tmp)
+                    a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=cli_kv)
+                    rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_APPLE, hip=False)
+                    self.assertEqual(rc, 0, out)
+                    self.assertNotIn("keeping fp16", out)
+                    cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                    self.assertIn("--kv", cfg["args"])
+                    self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+    def test_qwen4_warns_and_keeps_fp16_on_sm75_and_hip(self):
+        cases = [
+            ("sm75_nvfp4", "linux", self.GPU_SM75, False, "nvfp4"),
+            ("sm75_fp4", "linux", self.GPU_SM75, False, "fp4"),
+            ("hip_nvfp4", "linux", GPU_AMD, True, "nvfp4"),
+        ]
+        for label, plat, gpu, hip, cli_kv in cases:
+            with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \
+                    tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=cli_kv)
+                rc, out, _, _, _ = self._run_install(t, a, gpu=gpu, hip=hip)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"--kv {cli_kv} needs an NVIDIA CUDA card from Ampere (SM80) on", out)
+                self.assertIn("keeping fp16 attention caches", out)
+                cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertNotIn("--kv", cfg["args"])
+
+    def test_qwen4_multi_gpu_warns_when_any_card_is_below_sm80(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            stage_shipped_profile(t)
+            c0 = dict(self.GPU_SM86, index=0, count=2)
+            c1 = dict(self.GPU_SM75, index=1, count=2)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv="nvfp4")
+            eng = t / setup.ENGINE_POLY_DIR
+            eng.mkdir(parents=True, exist_ok=True)
+            (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
+            (eng / "BUILD.json").write_text(json.dumps({"source": "release", "backend": "cuda", "archs": [75, 86]}),
+                                            encoding="utf-8")
+
+            def fake_download(url, dst, what=None):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"stub")
+                setup.mark(dst)
+
+            def fake_run(cmd, **kw):
+                if any("strata_tokenizer.py" in str(c) for c in cmd):
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.multiple(
+                setup, ROOT=t, home=lambda: t, free_gb=lambda p: 500.0, pip_install=lambda *a, **k: None,
+                get_llama_cpp=lambda: None, get_poly_prebuilt=lambda g: True, build_engine_poly=lambda *a, **k: eng,
+                engine_lib_dirs=lambda e: [], download=fake_download, check_shards=lambda s: None,
+                verify_sha256=lambda *a, **k: None, run=fake_run, gpus=lambda: [c0, c1],
+                write_run_script=lambda tag, cfg, port, *_: t / f"run-{tag}.bat",
+            ):
+                rc, out = quiet(setup.install_qwen4, a, "qwen4", c0, False, 13, [0, 1], 64.0, t / "data", [], 8080, None)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Ampere (SM80)", out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
+
+    def test_cli_main_accepts_kv_nvfp4_and_fp4_for_qwen4_custom_gguf(self):
+        for cli_kv in ("nvfp4", "fp4"):
+            with self.subTest(kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                folder = t / "UD-IQ2_XS"
+                folder.mkdir()
+                model = folder / "Qwen4-35B-A3B-UD-IQ2_XS.gguf"
+                _write_synthetic_gguf(model, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+                gpu = dict(self.GPU_SM86)
+                argv = ["setup.py", "--custom-gguf", str(folder), "--kv", cli_kv,
+                        "--vision", "no", "--mtp", "off", "--yes", "--no-start"]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
+                        mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
+                                            installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
+                                            gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
+                                            cpu_info=lambda: ("Test CPU", True, False), ram_gb=lambda: 32.0,
+                                            page_file_gb=lambda: None, pcie_link=lambda i: None):
+                    rc, out, _, _, _ = self._run_install(t, None, gpu=gpu, hip=False)
+                self.assertEqual(rc, 0, out)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertIn("--kv", cfg["args"])
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+    def test_non_qwen4_families_warn_or_reject_nvfp4(self):
+        # Non-Qwen4 strata-poly family (e.g. qwen36): POLY_KV does not include nvfp4/fp4 -> warns and drops
+        for cli_kv in ("nvfp4", "fp4"):
+            self.assertNotIn("qwen36", setup.POLY_KV.get(cli_kv, ()))
+            self.assertNotIn("inkling", setup.POLY_KV.get(cli_kv, ()))
+            self.assertNotIn(cli_kv, setup.STRATA_KV)
+
+        # End-to-end Flash-Next family rejects --kv nvfp4 cleanly with SystemExit
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gpu = dict(self.GPU_SM86, vram_gb=24.0)
+            argv = ["setup.py", "--family", "qwen", "--model", "IQ3_XXS", "--kv", "nvfp4", "--yes", "--no-start"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.multiple(setup, ROOT=t, GPU_PICK=None, OLD_GPUS=False,
+                                        move_over_old_layout=lambda: None, installed_configs=lambda: [],
+                                        data_folder_for=lambda a: (t / "data", []),
+                                        gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
+                                        cpu_info=lambda: ("Test CPU", True, False), ram_gb=lambda: 64.0,
+                                        page_file_gb=lambda: None, pcie_link=lambda i: None):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                    setup.main()
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertIn("has no --kv nvfp4", out.getvalue())
+
+        # Non-Qwen4 strata-poly family (qwen36) via poly_setup warns --kv is not used and omits --kv
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gpu = dict(GPU_NV)
+            eng = t / setup.ENGINE_POLY_DIR
+            eng.mkdir(parents=True, exist_ok=True)
+            (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
+            (eng / "BUILD.json").write_text(json.dumps({"source": "release", "backend": "cuda", "archs": [89]}),
+                                            encoding="utf-8")
+            q36_model = next(iter(setup.family_models("qwen36")))
+            a = self._base_args(t, family="qwen36", model=q36_model, vision="no", kv="nvfp4",
+                                kv_streaming="auto", draft_vocab=None, calibrate=False,
+                                experimental_speed_projection="off")
+
+            def fake_download(url, dst, what=None):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"stub")
+                setup.mark(dst)
+
+            def fake_run(cmd, **kw):
+                if any("strata_tokenizer.py" in str(c) for c in cmd):
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.object(setup.sys, "platform", "linux"), mock.patch.multiple(
+                setup, ROOT=t, home=lambda: t, free_gb=lambda p: 500.0, pip_install=lambda *a, **k: None,
+                get_llama_cpp=lambda: None, get_poly_prebuilt=lambda g: True, build_engine_poly=lambda *a, **k: eng,
+                engine_lib_dirs=lambda e: [], download=fake_download, check_shards=lambda s: None,
+                verify_sha256=lambda *a, **k: None, run=fake_run,
+                write_run_script=lambda tag, cfg, port, *_: t / f"run-{tag}.bat",
+            ):
+                rc, out = quiet(setup.poly_setup, a, "qwen36", gpu, False, 13, [], 64.0, t / "data", [], 8080, None)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("not used with Qwen3.6-35B-A3B", out)
+            self.assertIn("--kv", out)
+            cfg = json.loads((t / f"strata-qwen36-{q36_model.lower()}.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
+
+
+class Qwen4WindowsReserveGuardTests(unittest.TestCase):
+    """#8413: install_qwen4 writes the Windows WDDM VRAM floor on discrete cards (e.g. 640 MiB on 8 GB RTX 5060
+    Laptop) while keeping Linux, UMA iGPUs, and explicit --vram-reserve-mib untouched."""
+
+    GPU_5060_8G = {"index": 0, "name": "RTX 5060 Laptop", "vram_gb": 8.0, "arch": "120", "driver": "595.0", "count": 1}
+    GPU_UMA = {"index": 0, "name": "Radeon 8060S", "vram_gb": 64.0, "arch": "gfx1151", "archs": ["gfx1151"], "uma": True, "count": 1}
+
+    def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
+        return InstallQwen4OnStrataPoly._base_args(self, t, **overrides)
+
+    def _run_install(self, t: Path, a: argparse.Namespace, *, gpu=None, hip: bool = False):
+        return InstallQwen4OnStrataPoly._run_install(self, t, a, gpu=gpu, hip=hip)
+
+    def test_windows_discrete_sets_wddm_floor_and_honors_explicit_override(self):
+        for vram, want in ((8.0, "640"), (12.0, "960"), (16.0, "1280")):
+            with self.subTest(vram=vram), mock.patch.object(setup.sys, "platform", "win32"), \
+                    tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                gpu = dict(self.GPU_5060_8G, vram_gb=vram)
+                a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+                rc, out, _, _, _ = self._run_install(t, a, gpu=gpu, hip=False)
+                self.assertEqual(rc, 0, out)
+                cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertIn("--vram-reserve-mib", cfg["args"])
+                self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], want)
+
+        # Explicit --vram-reserve-mib wins on Windows
+        with mock.patch.object(setup.sys, "platform", "win32"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=512)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_5060_8G, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], "512")
+
+    def test_linux_and_uma_igpu_do_not_get_windows_wddm_reserve(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_5060_8G, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--vram-reserve-mib", cfg["args"])
+
+        with mock.patch.object(setup.sys, "platform", "win32"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_UMA, hip=True)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--vram-reserve-mib", cfg["args"])
 
 
 if __name__ == "__main__":

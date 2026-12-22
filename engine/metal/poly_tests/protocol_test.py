@@ -39,10 +39,39 @@ with tempfile.TemporaryFile(mode="w+") as log:
     try:
         until("READY ")
         prompt = ",".join(map(str, range(1, 161 if long_prompt else 65)))  # two 32-token MMQ prompt batches
+        prompt2 = ",".join(map(str, range(90, 122)))
         first = request(prompt)
-        request(",".join(map(str, range(90, 122))))
+        second = request(prompt2)
         again = request(prompt)
         assert first == again, (first, again)
+        if "--batch" in extra:
+            proc.stdin.write(
+                f"BGEN 0 4 temperature=0 turn_at=3 {prompt}\n"
+                f"BGEN 1 4 temperature=0 turn_at=3 {prompt2}\n"
+            )
+            proc.stdin.flush()
+            bdone = {}
+            btoks = {0: [], 1: []}
+            admit_tok = None
+            while len(bdone) < 2:
+                line = lines.get(timeout=30)
+                assert line is not None and not line.startswith("ERR"), line
+                parts = line.split()
+                if parts[0] == "T":
+                    admit_tok = parts[1]
+                elif parts[0] == "BADM":
+                    assert admit_tok is not None
+                    btoks[int(parts[1])].insert(0, admit_tok)
+                    admit_tok = None
+                elif parts[0] == "BT":
+                    btoks[int(parts[1])].append(parts[2])
+                elif parts[0] == "BDONE":
+                    bdone[int(parts[1])] = line
+            assert btoks[0] == [s.split()[1] for s in first], (btoks[0], first)
+            assert btoks[1] == [s.split()[1] for s in second], (btoks[1], second)
+            if "--batch-mtp" in extra:
+                for slot_id, dline in bdone.items():
+                    assert " drafts=" in dline, (slot_id, dline)
         proc.stdin.write("QUIT\n")
         proc.stdin.flush()
         assert proc.wait(timeout=30) == 0

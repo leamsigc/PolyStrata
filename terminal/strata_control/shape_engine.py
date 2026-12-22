@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 from strata_control import engine_component as ec
+from strata_control.childenv import windows_no_window_kwargs
 
 DIR = "shapes"
 FAMILY_PREFIX = "qwen4exp_"
@@ -212,7 +213,8 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     if dirs:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env,
+                              **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"it could not be started ({exc})"
     first = ((done.stdout or "").strip().splitlines() or [""])[0]
@@ -235,7 +237,8 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
     after the flag existed (0.2.13, and the Intel engine since 0.2.14), so one that cannot say its shape is refused (owner, 11-09). The Strata engine is never asked."""
     import subprocess
     try:
-        done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+        done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env,
+                              **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return False, NO_SHAPE_ANSWER
     named = ((done.stdout or "").strip().splitlines() or [""])[0].strip()

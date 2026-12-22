@@ -9,14 +9,15 @@ step and prefetches the highest-scoring blocks asynchronously over PCIe before t
 
 Supported in v1:
 - **Architectures**: `qwen35moe`, `clover_moe`, `qwen4exp`, and `inkling2` (`Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `Groot 19B-A3B`, `Ornith 1.5`, `Tiel Coder`, `Clover`, `Inkling 2 Mini`) on `strata-poly`.
-- **Backends**: CUDA (validated on NVIDIA RTX 4070 Laptop 8 GB on Windows and NVIDIA RTX 4090 D 24 GB on Linux) and HIP (shared `hip_compat` code; compiled and linked cleanly under ROCm `10.2.0a20260930` and community-verified on physical AMD Radeon RX 9070 XT 16 GB `gfx1201` with `UD-IQ4_XS` `8/8` exact NIAH `8K–505K` at flat `13.69–14.28 GB` VRAM — see [community RX 9070 XT report](bench-results/2026-12-04-community-rx-9070-xt-qwen4-35b-a3b-ud-iq4-xs/README.md)). Not supported on Metal unified memory (stubbed in `engine/metal/src/poly/unported.cpp`, compiled and passed 8/8 Metal `ctest` parity checks on Apple M5 Ultra).
-- **Limits**: single sequence (`--batch 0`), not combined with `--kv-resident` or `--kv` (BasinKV manages its own FP16 hot slab and quantized host tier).
+- **Backends**: CUDA (validated on NVIDIA RTX 4070 Laptop 8 GB on Windows and NVIDIA RTX 4090 D 24 GB on Linux), HIP (shared `hip_compat` code; compiled and linked cleanly under ROCm `10.2.0a20260930` and community-verified on physical AMD Radeon RX 9070 XT 16 GB `gfx1201` with `UD-IQ4_XS` `8/8` exact NIAH `8K–505K` at flat `13.69–14.28 GB` VRAM — see [community RX 9070 XT report](bench-results/2026-12-04-community-rx-9070-xt-qwen4-35b-a3b-ud-iq4-xs/README.md)), and Metal (`engine/metal/src/poly/basinkv.{cpp,metal}`, opt-in via `strata-poly --basinkv`).
+- **Limits**: not combined with `--kv-resident`, `--kv-block-cache` or `--kv` (BasinKV manages its own FP16 hot slab and quantized host tier). Multi-sequence batching (`--batch N`, `N > 0`) allocates an independent `BasinKvPool` per sequence slot (`N + 1` pools total, so pinned host RAM scales linearly with `N + 1`).
 - **Speculative decoding**: compatible with embedded MTP (`qwen35moe` and `qwen4exp` `blk.40`) and external DFlash2 (`qwen4exp` `--draft-model`). On `inkling2`, `--draft-model` is not yet combined with `--basinkv`.
 
 ## When to use BasinKV vs `--kv-resident`
 
 - **Default (dense KV in VRAM)**: fastest for short contexts when VRAM comfortably holds both KV and routed experts.
 - **`--kv-resident N`**: keeps exact full-history attention by streaming every cold KV row over PCIe on every decode token. Good when every single past token must be attended exactly, at the cost of linear decode slowdown with context length.
+- **`--kv-block-cache` (with the optional `--kv-block-stage-above`)** (Qwen4, CUDA and HIP): the exact alternative to `--basinkv`. Full-history attention stays exact (the tokens are the same as with the same `--kv` format in VRAM, shown with the default-on fused kernels rolled back: `fp16`, `q8_0`, `q4_0` or `nvfp4`) and the prompt is read at the default's speed, with a small VRAM ring and block cache and the pinned RAM holding the rest. On an RTX 4060 8 GB at 252K it decodes 69.6 to 74.2 tokens/s against BasinKV's 72.8 and the default's 62.3, and reads a prompt at 1,925 tokens/s against BasinKV's 486; at 160K BasinKV decodes faster (80.3 against 75.2). See [Qwen4](models/qwen4.md#exact-long-context-attention-cache-in-ram---kv-block-cache-and---kv-block-stage-above).
 - **`--basinkv`**: keeps VRAM KV fixed (`62–122 MiB` on Qwen4-35B-A3B at 128K, `84–204 MiB` at 256K; `69–137 MiB` on Qwen3.6-35B-A3B at 128K) so routed MoE experts stay in VRAM, and keeps decode time nearly constant (`O(1)` hot window + up to `--basinkv-cap` cold blocks prefetched per step). Best for long-context retrieval, coding, and agent sessions on 8–24 GB GPUs.
 
 ## Quick start
@@ -68,8 +69,11 @@ Via run config (`strata-*.json` read by `terminal/serve/server.py`):
 | `--basinkv-cap N` | `8` | Maximum cold blocks admitted from RAM per KV head per decode step (`1..64`). |
 | `--basinkv-index quest\|sphere` | `quest` | GPU block summary index: `quest` (outward-rounded INT8 min/max bounds, `2*D + 8` B/block) or `sphere` (WHT-rotated INT4 centroid + `(r_rope, r_nope)` radii, `D/2 + 8` B/block). |
 | `--basinkv-kv-quant int8\|wht_int4` | `int8` | Pinned host RAM KV storage: `int8` (per-token symmetric INT8) or `wht_int4` (randomized Walsh-Hadamard + symmetric INT4, ~2x smaller host RAM). |
+| `--basinkv-qsa` | off | Qwen4 (`qwen4exp`) only: select BasinKV blocks with the model's trained QSA indexer (trunk layers) instead of Quest/Sphere. Keeps trunk indexer weights and pooled keys resident; runs eager decode (no CUDA Graph). |
 | `--basinkv-alpha F` | `-1` (auto) | Quest Shrunk-Box radius weight in `[0, 1]`. Auto picks `0.25` for `head_dim >= 256` (partial-RoPE hybrids) and `1.0` below. |
 | `--basinkv-beta F` | `0.10` | SphereIndex subspace radius weight (`>= 0`). |
+| `--basinkv-pool-mib X` | `0` (off) | CUDA and Metal. One shared pool of cold blocks for all sequences: `X` MiB, `auto`, or `0` / `off`. See [Shared cold pool on CUDA and Metal](#shared-cold-pool-on-cuda-and-metal-opt-in). |
+| `--basinkv-paged` | off | The same as `--basinkv-pool-mib auto`. |
 
 ## How it works
 
@@ -77,6 +81,34 @@ Via run config (`strata-*.json` read by `terminal/serve/server.py`):
 2. **Zero-hole sparse steady state (`pos >= basinkv_resident`)**: slots `[0, sink)` hold fixed sink blocks, `[sink, lstart)` hold per-KV-head dynamic sparse blocks, `[lstart, W - 1)` hold the local ring of `local - 1` sealed blocks, and slot `W - 1` holds the open tail block. Every row in `[0, (W - 1)*B + open_valid)` is contiguous with no holes, so `strata-poly`'s unmodified attention kernels run without an attention mask.
 3. **Exact chunked prefill + priming**: prompts longer than `basinkv_resident` run exact chunked online-softmax attention over materialized host KV, and prime the sparse working set with the last prompt query so the first generated token already has top-scoring cold blocks in VRAM.
 4. **Lookahead prefetch & CUDA Graphs**: after each decode step, a background stream scores all eligible cold blocks, applies 1-hop successor co-fetch (`score'[b+1] = max(score[b+1], nextafter(score[b], -inf))`), runs 1-launch Radix Top-K + LRS eviction, and gathers admitted blocks via zero-copy UVA (with automatic non-UVA staging fallback). Single-token decode (`--window 1`) stays CUDA-graph-capturable across block boundaries; speculative decoding (`--window > 1` with MTP) steps across contiguous block segments with zero-sync intra-tail rollbacks.
+
+## Shared cold pool on CUDA and Metal (opt-in)
+
+By default every sequence gets its own cold area, sized for the whole context. With `--batch N` that is `N + 1`
+full areas, even when the sequences are short or share the same system prompt.
+
+`--basinkv-pool-mib X` (or `--basinkv-paged`) gives all sequences one shared pool of cold blocks instead. It works
+on CUDA and Metal. A sequence takes blocks from the pool as it grows and gives them back when it ends.
+
+- **Sizes**: `X` is in MiB. `auto` picks 256 to 512 MiB. The pool is never larger than the per-sequence areas would
+  be together. A pool too small for one sequence stops the start with a message that says the least it needs. A pool
+  smaller than the usable per-sequence floor (`L * min(M, W + 4)` blocks) times the number of sequences prints a warning.
+- **Same answers**: with the pool, a prompt gives the same tokens as without it. The engine regression tests check this
+  token by token on small test models, with `--batch 2`, and with the Q8_0 hot slab, the sphere index and `wht_int4`.
+- **Shared prompts**: when two sequences share a prefix through copy-on-write (`copy_seq` or the shared-prefix cache),
+  the second one uses the first one's cold blocks without a copy. A block is copied only when a sequence writes to a
+  block that another one still uses.
+- **Shared-prefix cache**: with `--shared-prefix-mib`, a captured prefix keeps the pool's blocks instead of a copy in
+  RAM. The next request with that prefix mounts it directly. Files in `--shared-prefix-dir` keep their format:
+  they are written from the rows as before, and a file loaded at start is a normal copy in RAM.
+- **When the pool is full**: the engine first drops the oldest captured prefixes (one with a file is read from the
+  file next time), then the rows of finished batch slots. If that is not enough, the answers of that step end with `length`, or a new prompt gets an error. The engine
+  keeps running and takes the next request.
+- **Limits**: CUDA and Metal only (HIP and SYCL refuse the flags). It needs `--basinkv` and UVA / mapped host memory. It is not
+  for Inkling 2. With `--basinkv-qsa`, a captured prefix also keeps a RAM copy of the indexer's block keys
+  (one row of keys per indexer block, per indexer layer).
+
+No speed or memory numbers are measured for the shared pool yet. Without the flags, nothing changes.
 
 ## Measured validation
 

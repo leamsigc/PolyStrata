@@ -219,7 +219,7 @@ class ConnectionTests(unittest.TestCase):
             thread.join(timeout=2)
 
     def test_deeply_nested_telemetry_returns_one_redacted_error(self):
-        depth = 20000  # Python 3.13 parses 1100 levels; the recursion limit is reached at a few thousand on every version
+        depth = 20000  # Python 3.13 parses 1100 levels; on 3.14+ Linux the 20,000 levels may parse as a list instead of raising RecursionError
         body = b"[" * depth + b"0" + b"]" * depth
 
         class Handler(BaseHTTPRequestHandler):
@@ -238,11 +238,15 @@ class ConnectionTests(unittest.TestCase):
         thread.start()
         try:
             root = f"http://127.0.0.1:{server.server_port}"
-            with self.assertRaisesRegex(ClientError, "malformed JSON telemetry"):
+            pattern = r"^server returned (malformed JSON telemetry|a non-object telemetry response)$"
+            with self.assertRaises(ClientError) as err:
                 Endpoint(root).snapshot()
+            self.assertEqual(err.exception.exit_code, 3)
+            self.assertRegex(str(err.exception), pattern)
+            message = str(err.exception)
             code, response = self._cli("status", "--url", root, "--json")
             self.assertEqual(code, 3)
-            self.assertEqual(response["error"]["message"], "server returned malformed JSON telemetry")
+            self.assertEqual(response["error"]["message"], message)
             bundle = Path(self.temp.name) / "deep-json-monitor.pyz"
             subprocess.run([sys.executable, str(ROOT.parent / "tools" / "packaging" / "monitor_bundle.py"),
                             "build", str(bundle)], capture_output=True, text=True, check=True)
@@ -251,8 +255,15 @@ class ConnectionTests(unittest.TestCase):
                                       capture_output=True, text=True, check=False)
             self.assertEqual(portable.returncode, 3)
             self.assertFalse(portable.stderr)
-            self.assertEqual(json.loads(portable.stdout)["error"]["message"],
-                             "server returned malformed JSON telemetry")
+            self.assertEqual(json.loads(portable.stdout)["error"]["message"], message)
+            # Force the RecursionError branch too: on Python 3.14+ Linux json.loads parses the deep
+            # nesting as a list, so this keeps the "malformed JSON telemetry" path covered everywhere.
+            with mock.patch("strata_cli.client.json.loads",
+                            side_effect=RecursionError("maximum recursion depth exceeded")):
+                with self.assertRaises(ClientError) as patched:
+                    Endpoint(root).snapshot()
+            self.assertEqual(patched.exception.exit_code, 3)
+            self.assertEqual(str(patched.exception), "server returned malformed JSON telemetry")
         finally:
             server.shutdown()
             server.server_close()

@@ -145,7 +145,7 @@ struct VitGpuImpl {
     bool f32_scores() const { return gemma() || g.minicpmv(); }
 
     // the product kernels chosen at load (the self-test): tensor op or plain, per product
-    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, use_fa = false;
+    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mma_fa = false, use_fa = false;
 
     int cap_patches = 0;
     // work buffers (as vit_gpu.cu): d_x residual [N][D]; d_ctx context [N][D] (also the patch matrix, and the projector's output at the end); d_y one
@@ -452,6 +452,10 @@ struct VitGpuImpl {
             const NSUInteger th = HD <= 64 ? 128 : 64;
             const int qb = HD <= 64 ? 64 : 16;
             go(fn, {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + qb - 1) / qb, H, 1), th);
+        } else if (HD <= 80 && pipe("vk_flash_attn_mma_80") != nil) {
+            go("vk_flash_attn_mma_80", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 31) / 32, H, 1), 128);
+        } else if (HD <= 128 && pipe("vk_flash_attn_mma") != nil) {
+            go("vk_flash_attn_mma", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 31) / 32, H, 1), 128);
         } else {
             go("vk_flash_attn", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 7) / 8, H, 1), 256);
         }
@@ -1206,11 +1210,15 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (std::getenv("STRATA_VIT_NO_MPP_S")) { m.mpp_s = false; w_s = "STRATA_VIT_NO_MPP_S"; }
         if (std::getenv("STRATA_VIT_NO_MPP_PV")) { m.mpp_pv = false; w_pv = "STRATA_VIT_NO_MPP_PV"; }
         if (std::getenv("STRATA_VIT_NO_MPP_FA")) { m.mpp_fa = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
-        m.use_fa = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32 && (m.mpp_fa || m.pipe("vk_flash_attn") != nil);
+        const bool fa_allowed = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32;
+        m.mma_fa = fa_allowed && !m.mpp_fa && (m.pipe("vk_flash_attn_mma") != nil);
+        // Never pick scalar vk_flash_attn automatically: if neither MPP nor MMA FlashAttention is available, fall back to tiled GEMM attention.
+        m.use_fa = fa_allowed && (m.mpp_fa || m.mma_fa);
         auto say = [&](bool on, const std::string& w) { return on ? std::string("tensor op") : "plain" + (w.empty() ? (mpp_why.empty() ? std::string() : " (" + mpp_why + ")") : " (" + w + ")"); };
+        const char* fa_mode = !m.use_fa ? "off" : (m.mpp_fa ? "MPP" : (m.mma_fa ? "MMA" : "plain"));
         std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
                      [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), say(m.mpp_f16, w_f16).c_str(), say(m.mpp_f32, w_f32).c_str(),
-                     m.use_fa ? (m.mpp_fa ? "MPP" : "plain") : "off", say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
+                     fa_mode, say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
         m.bytes = m.work_bytes = 0;
         footprint_note("kernels compiled, self-test done");
         // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)

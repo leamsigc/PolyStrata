@@ -81,6 +81,9 @@ DotRowsFn dot_rows_kernel(Type w, Arith a) noexcept {
 #ifdef STRATA_QUANT_X86_TIERS
     if (a == Arith::Avx2 && isa_ok(Isa::Avx2)) return avx2_dot_rows(w);
 #endif
+#ifdef STRATA_QUANT_ARM_TIERS
+    if (a == Arith::Neon && isa_ok(Isa::Neon)) return neon_dot_rows(w);
+#endif
     (void) w, (void) a;
     return nullptr;
 }

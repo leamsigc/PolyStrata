@@ -14,9 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # keys the split engine's parse_gen accepts (some only note that they change nothing: pin, pcie_frac, spec_min_p, pipe, aux_cpus, cvec)
 ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed", "keep", "ckpt", "pin",
             "pcie_frac", "spec_min_p", "pipe", "aux_cpus", "cvec", "img_keys"}
-# keys the server does not send to a split engine: pen_from is dropped (StrataEngine.pen_from_key), logprobs / allowed / logit_bias are refused with a 400 first
+# keys the server does not send to a split engine: pen_from is dropped (StrataEngine.pen_from_key), extra_marks is
+# gated by StrataEngine.extra_marks_key, grammar keys are dropped (StrataEngine.sampling_keys(..., split=True);
+# generate_batched disables grammar when split=True), and logprobs / allowed / logit_bias are refused with a 400 first
 # (refuse_for_split, logit_bias.validate_request)
-DROPPED = {"pen_from", "image_pad"}       # (PolyStrata) image_pad, strata-poly's image token, is not put in a split engine's keys (Service._run)
+DROPPED = {"pen_from", "image_pad", "extra_marks", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/grammar keys are dropped for split engines
 REFUSED = {"logprobs", "allowed", "logit_bias"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
@@ -83,6 +85,18 @@ class SplitGenKeys(unittest.TestCase):
         self.assertEqual(other.pen_from_key(100, 130), " pen_from=99")
         self.assertEqual(other.pen_from_key(100, 100), "")
 
+    def test_extra_marks_are_dropped_even_if_split_advertises_radix(self):
+        from serve import server
+
+        engine = object.__new__(server.StrataEngine)
+        engine.info = {"radix_prefix": 1}
+        sampling = {server.EXTRA_MARKS_KEY: [2, 5]}
+        engine.split_engine = True
+        self.assertEqual(engine.extra_marks_key(sampling, range(10)), "")
+        self.assertNotIn("extra_marks", parser_keys())
+        engine.split_engine = False
+        self.assertEqual(engine.extra_marks_key(sampling, range(10)), " extra_marks=2,5")
+
     def test_a_split_engine_name_is_found_by_its_executable(self):
         from serve import server
 
@@ -107,6 +121,22 @@ class SplitGenKeys(unittest.TestCase):
         other = object.__new__(server.StrataEngine)
         other.split_engine = False
         server.refuse_for_split(other, {"logprobs": True, "top_logprobs": 3})   # other engines unchanged
+
+    def test_grammar_keys_are_dropped_for_split_engine(self):
+        from serve import server
+
+        sampling = {
+            server.GRAMMAR_KEY: "0123456789abcdef",
+            server.GRAMMAR_TRIG_KEY: "100:200",
+            server.GRAMMAR_BAN_KEY: "300,301",
+            server.GRAMMAR_TOOL_KEY: "400:401",
+            server.GRAMMAR_REPLAY_KEY: 3,
+        }
+        split_keys = server.StrataEngine.sampling_keys(sampling, split=True)
+        normal_keys = server.StrataEngine.sampling_keys(sampling, split=False)
+        for key in ("grammar=", "gtrig=", "gban=", "gtool=", "greplay="):
+            self.assertNotIn(key, split_keys)
+            self.assertIn(key, normal_keys)
 
 
 if __name__ == "__main__":

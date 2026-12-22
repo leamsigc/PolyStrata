@@ -1,0 +1,118 @@
+{
+ "url_kind": "llama-server",
+ "max_tokens": 256,
+ "mode": "bench",
+ "runs": [
+  {
+   "prompt": "short",
+   "ttft_s": 0.389,
+   "total_s": 2.801,
+   "vram_peak_gib_card": 11.6,
+   "usage": {
+    "prompt_tokens": 21,
+    "completion_tokens": 256,
+    "total_tokens": 277,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "answer_head": "",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 21,
+   "cached_tokens": 0,
+   "prefill_tok_s": 55.5,
+   "output_tokens": 256,
+   "decode_tok_s": 106.1,
+   "drafts_offered": 176,
+   "drafts_accepted": 156,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 21,
+    "prompt_ms": 378.1,
+    "prompt_per_token_ms": 18.005,
+    "prompt_per_second": 55.5,
+    "predicted_n": 256,
+    "predicted_ms": 2412.5,
+    "predicted_per_token_ms": 9.424,
+    "predicted_per_second": 106.1,
+    "draft_n": 176,
+    "draft_n_accepted": 156
+   },
+   "draft_acceptance": 0.886
+  },
+  {
+   "prompt": "long-2000",
+   "ttft_s": 0.294,
+   "total_s": 2.896,
+   "vram_peak_gib_card": 11.6,
+   "usage": {
+    "prompt_tokens": 2947,
+    "completion_tokens": 256,
+    "total_tokens": 3203,
+    "prompt_tokens_details": {
+     "cached_tokens": 2946
+    }
+   },
+   "answer_head": "",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 1,
+   "cached_tokens": 2946,
+   "prefill_tok_s": 3.9,
+   "output_tokens": 256,
+   "decode_tok_s": 98.4,
+   "drafts_offered": 175,
+   "drafts_accepted": 152,
+   "timings": {
+    "cache_n": 2946,
+    "prompt_n": 1,
+    "prompt_ms": 259.3,
+    "prompt_per_token_ms": 259.3,
+    "prompt_per_second": 3.9,
+    "predicted_n": 256,
+    "predicted_ms": 2602.0,
+    "predicted_per_token_ms": 10.164,
+    "predicted_per_second": 98.4,
+    "draft_n": 175,
+    "draft_n_accepted": 152
+   },
+   "draft_acceptance": 0.869
+  },
+  {
+   "prompt": "long-8000",
+   "ttft_s": 0.325,
+   "total_s": 3.488,
+   "vram_peak_gib_card": 11.6,
+   "usage": {
+    "prompt_tokens": 10314,
+    "completion_tokens": 256,
+    "total_tokens": 10570,
+    "prompt_tokens_details": {
+     "cached_tokens": 10313
+    }
+   },
+   "answer_head": "",
+   "source": "llama-server timings",
+   "prompt_tokens_read": 1,
+   "cached_tokens": 10313,
+   "prefill_tok_s": 3.6,
+   "output_tokens": 256,
+   "decode_tok_s": 80.9,
+   "drafts_offered": 170,
+   "drafts_accepted": 147,
+   "timings": {
+    "cache_n": 10313,
+    "prompt_n": 1,
+    "prompt_ms": 280.3,
+    "prompt_per_token_ms": 280.3,
+    "prompt_per_second": 3.6,
+    "predicted_n": 256,
+    "predicted_ms": 3162.6,
+    "predicted_per_token_ms": 12.354,
+    "predicted_per_second": 80.9,
+    "draft_n": 170,
+    "draft_n_accepted": 147
+   },
+   "draft_acceptance": 0.865
+  }
+ ]
+}

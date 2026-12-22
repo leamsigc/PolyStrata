@@ -209,6 +209,83 @@ class UpdatePull(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# v2\n")
 
+    def test_poly_release_tag_at_latest_continues_to_update_install(self):
+        """#797: after `git checkout v0.2.20-poly.15` when `main` is ahead, `--update` must NOT reject the
+        detached release tag and bounce the user back to `main`; it returns None so update_install() runs."""
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# unreleased on main\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "ahead of poly.15")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.15")
+        (self.clone / "my-notes.txt").write_text("untracked\n", encoding="utf-8")
+        with mock.patch.object(setup, "poly_latest_release_tag", return_value="v0.2.20-poly.15"):
+            rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertIsNone(rc, out)
+        call.assert_not_called()
+        self.assertIn("up to date on release v0.2.20-poly.15", out)
+        self.assertNotIn("on a fixed release, not a branch", out)
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# v1\n")
+
+    def test_poly_release_tag_advances_to_newer_stable_tag_and_skips_rc(self):
+        """#797: a clone on v0.2.20-poly.14 advances to v0.2.20-poly.15 on `--update`, ignoring `-rc` tags."""
+        git(self.origin, "tag", "v0.2.20-poly.14")
+        (self.origin / "setup.py").write_text("# poly.15\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly.15")
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# poly.16-rc.1\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly.16-rc.1")
+        git(self.origin, "tag", "v0.2.20-poly.16-rc.1")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.14")
+        (self.clone / "untracked.txt").write_text("keep\n", encoding="utf-8")
+        with mock.patch.object(setup, "poly_latest_release_tag", return_value=None):
+            rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# poly.15\n")
+        self.assertEqual(setup.current_poly_release_tag(GIT, self.clone), "v0.2.20-poly.15")
+        self.assertIn("Got PolyStrata release v0.2.20-poly.15", out)
+        call.assert_called_once()
+        self.assertEqual(call.call_args[1]["env"][setup.PULLED_ENV], "1")
+
+    def test_poly_release_tag_respects_published_latest_over_unpublished_git_tag(self):
+        """#797: if a newer git tag exists before GitHub publishes its release, stay on the published latest."""
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# poly.16 unpublished\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly.16")
+        git(self.origin, "tag", "v0.2.20-poly.16")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.15")
+        with mock.patch.object(setup, "poly_latest_release_tag", return_value="v0.2.20-poly.15"):
+            rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertIsNone(rc, out)
+        call.assert_not_called()
+        self.assertEqual(setup.current_poly_release_tag(GIT, self.clone), "v0.2.20-poly.15")
+
+    def test_poly_release_tag_with_dirty_tracked_file_stops_cleanly(self):
+        git(self.origin, "tag", "v0.2.20-poly.14")
+        (self.origin / "setup.py").write_text("# poly.15\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly.15")
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.14")
+        (self.clone / "setup.py").write_text("# local edit\n", encoding="utf-8")
+        with mock.patch.object(setup, "poly_latest_release_tag", return_value="v0.2.20-poly.15"):
+            rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertEqual(rc, 1, out)
+        call.assert_not_called()
+        self.assertIn("local changes to tracked files", out)
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# local edit\n")
+
+    def test_poly_release_tag_fetch_failure_continues_engine_check(self):
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.15")
+        git(self.clone, "remote", "set-url", "origin", str(self.tmp / "gone"))
+        rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertIsNone(rc, out)
+        call.assert_not_called()
+        self.assertIn("could not check for newer releases", out)
+
     def test_an_update_started_by_a_pull_or_by_the_app_does_not_pull(self):
         (self.origin / "setup.py").write_text("# v2\n", encoding="utf-8")
         git(self.origin, "commit", "-q", "-am", "v2")

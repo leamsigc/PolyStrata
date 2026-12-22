@@ -6,6 +6,7 @@
 // in strata/kernels/cpu/pool.hpp is built around the other model's expert blob.
 #pragma once
 
+#include "strata/quant/dot.hpp"
 #include "strata/quant/tmac.hpp"
 
 #include <atomic>
@@ -134,6 +135,8 @@ struct CpuDotX4 {
 };
 CpuDotX4 cpu_dot_x4(int type);
 
+/// The several-activation-rows dot selected for CPU experts, including PolyStrata's own kernels.
+quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
 
 /// For each of `rows` tokens, with n_embd values of x and of out each:
 /// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),

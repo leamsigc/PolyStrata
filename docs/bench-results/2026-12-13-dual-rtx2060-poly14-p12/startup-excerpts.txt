@@ -1,0 +1,23 @@
+Pair 1, draft-cache boost 1.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1233 of 4096 routed experts in VRAM (2.0 GiB)
+
+Pair 1, draft-cache boost 4.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1223 of 4096 routed experts in VRAM (2.0 GiB)
+
+Pair 2, draft-cache boost 1.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1235 of 4096 routed experts in VRAM (2.0 GiB)
+
+Pair 2, draft-cache boost 4.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1222 of 4096 routed experts in VRAM (2.0 GiB)
+
+Pair 3, draft-cache boost 1.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1236 of 4096 routed experts in VRAM (2.0 GiB)
+
+Pair 3, draft-cache boost 4.0
+strata-poly: layers 0 to 24 on card 0: 1297 of 6400 routed experts in VRAM (2.1 GiB)
+strata-poly: layers 25 to 39 on card 1: 1226 of 4096 routed experts in VRAM (2.0 GiB)

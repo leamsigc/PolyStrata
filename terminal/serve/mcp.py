@@ -40,6 +40,7 @@ import urllib.error
 import urllib.request
 
 from serve import lifeline
+from strata_control.childenv import windows_no_window_kwargs
 
 PROTOCOL = "2025-06-18"               # the MCP revision PolyStrata asks for; the server's answer is used as given
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
@@ -141,15 +142,11 @@ class StdioTransport:
         command = str(self.cfg["command"])
         # On Windows `npx`, `uvx` and friends are .cmd files that CreateProcess finds only with their extension
         exe = shutil.which(command, path=env.get("PATH")) or command
-        extra = {}
-        if os.name == "nt":
-            extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            extra["start_new_session"] = True           # its own process group, so close() ends its children too
+        extra = {} if os.name == "nt" else {"start_new_session": True}  # POSIX: own process group, so close() ends its children too
         try:
             self.proc = lifeline.popen([exe, *[str(a) for a in self.cfg.get("args") or []]], "mcp", stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.cfg.get("cwd") or None,
-                                       env=env, **extra)
+                                       env=env, **extra, **windows_no_window_kwargs())
         except OSError as e:
             raise McpError(f"could not start {command!r}: {e}") from None
         self._err_reader = threading.Thread(target=self._read_stderr, daemon=True)
@@ -277,7 +274,7 @@ class StdioTransport:
         try:
             if os.name == "nt":                          # npx.cmd -> node: end the whole tree
                 subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=10)
+                               stderr=subprocess.DEVNULL, timeout=10, **windows_no_window_kwargs())
             else:
                 os.killpg(p.pid, signal.SIGTERM)
                 try:

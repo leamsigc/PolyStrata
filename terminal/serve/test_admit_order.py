@@ -116,6 +116,63 @@ class AdmitOrderTest(unittest.TestCase):
             self.until(lambda: len(self.order) == 2, s=15.0)
         self.assertEqual(sorted(self.order), ["chat", "continuation"])
 
+    def test_short_prompts_use_srtf_while_long_keep_arrival_order(self):
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0):
+            order = self.queue(("long1", 12000), ("short_med", 900), ("short_tiny", 120), ("long2", 5000))
+        self.assertEqual(order, ["short_tiny", "short_med", "long1", "long2"])
+
+    def test_coalesce_decode_cap_is_opt_in(self):
+        self.assertEqual(server.COALESCE_DECODE_CAP if "STRATA_COALESCE_DECODE_CAP" not in __import__("os").environ
+                         else 0, 0)
+        e = engine_without_process(4)
+        e.info = {"batch_slots": 4, "co_read": 1}
+        e.slot_busy[0] = True
+        e.slot_held = [[] for _ in range(4)]
+        e.slot_live = [None] * 4
+        e.pick_slot = lambda prompt: next((i for i, b in enumerate(e.slot_busy) if not b), None)
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        lead_cancel = threading.Event()
+        lead_prompt = [1] * 300
+        f1 = threading.Event()
+        f2 = threading.Event()
+        now = time.monotonic()
+        e.arrivals.extend([now, now, now])
+        e.wait_lens = [
+            [100, now, True, [2] * 100, f1],
+            [400, now, True, [3] * 400, f2],
+        ]
+        # Default COALESCE_DECODE_CAP=0: upstream COALESCE_TOKENS behavior is unchanged even with active decode.
+        with mock.patch.object(server, "COALESCE_DECODE_CAP", 0), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            e._coalesce(lead_cancel, lead_prompt)
+        self.assertEqual(len(sent), 2)
+
+        # Opt-in COALESCE_DECODE_CAP=512 with active decode: lead_prompt >= 256 skips coalescing.
+        sent.clear()
+        e.slot_busy = [True, False, False, False]
+        e.active_decode_slots = set()
+        f1 = threading.Event()
+        f2 = threading.Event()
+        e.wait_lens = [
+            [100, now, True, [2] * 100, f1],
+            [400, now, True, [3] * 400, f2],
+        ]
+        with mock.patch.object(server, "COALESCE_DECODE_CAP", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            e._coalesce(lead_cancel, [1] * 300)
+        self.assertEqual(sent, [])
+
+        # Opt-in COALESCE_DECODE_CAP=512 with short lead (128 < 256): picks 100-tok follower (228 <= 512), skips 400-tok (628 > 512).
+        with mock.patch.object(server, "COALESCE_DECODE_CAP", 512), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2):
+            e._coalesce(lead_cancel, [1] * 128)
+        self.assertEqual([n for _, n in sent], [100])
+
 
 if __name__ == "__main__":
     unittest.main()

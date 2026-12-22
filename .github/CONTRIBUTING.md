@@ -62,6 +62,13 @@ an AI-generated summary of the diff is not a substitute for this explanation.
   speculative roadmaps, and generated documentation with no actionable information.
 - Preserve existing behavior outside the intended change. New features are opt-in; follow the default-path
   and performance requirements in [AGENTS.md](../AGENTS.md).
+- **Keep a 0-byte diff on the Strata project's core files.** PolyStrata merges regularly from
+  [Strata](https://github.com/Niko1221/Strata) and keeps the Strata project's core files byte-identical
+  (`engine/src/` outside `engine/src/poly/`, `engine/include/`, and upstream `strata` core files in `engine/cmake/`,
+  `engine/metal/`, and `engine/sycl/`). Send fixes for upstream `strata` core to `Niko1221/Strata` first so they
+  land here through an upstream merge. Put PolyStrata and `strata-poly` changes in `engine/src/poly/` (and
+  `engine/cmake/strata_poly.cmake`), PolyStrata's `strata-poly` paths in `engine/metal/` and `engine/sycl/`,
+  `terminal/`, and `docs/`.
 - Read the complete diff, including generated files, before submitting. Remove debugging output, secrets,
   private paths, and accidental files.
 - Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only

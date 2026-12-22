@@ -1,0 +1,42 @@
+load 1 (A-default-run1), engine started 2026-12-12 07:56:28Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1685 -> 1697 experts
+  strata-poly: loaded in 23.6 s; 1697 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1697 -> 1750 experts (7.55 GiB) for the VRAM free now, 186 MiB left
+load 2 (A-default-run2), engine started 2026-12-12 07:57:41Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1685 -> 1700 experts
+  strata-poly: loaded in 11.9 s; 1700 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1700 -> 1753 experts (7.55 GiB) for the VRAM free now, 186 MiB left
+load 3 (A-default-run3), engine started 2026-12-12 07:58:39Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1686 -> 1699 experts
+  strata-poly: loaded in 12.1 s; 1699 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1699 -> 1752 experts (7.55 GiB) for the VRAM free now, 186 MiB left
+load 4 (A-24000-run1), engine started 2026-12-12 07:59:37Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1683 -> 1697 experts
+  strata-poly: loaded in 12.0 s; 1697 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1697 -> 1749 experts (7.54 GiB) for the VRAM free now, 186 MiB left
+load 5 (A-24000-run2), engine started 2026-12-12 08:01:12Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1683 -> 1697 experts
+  strata-poly: loaded in 12.1 s; 1697 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1697 -> 1749 experts (7.54 GiB) for the VRAM free now, 186 MiB left
+load 6 (A-24000-run3), engine started 2026-12-12 08:02:47Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1685 -> 1697 experts
+  strata-poly: loaded in 12.0 s; 1697 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1697 -> 1750 experts (7.55 GiB) for the VRAM free now, 186 MiB left
+load 7 (B-official), engine started 2026-12-12 08:04:22Z:
+  strata-poly: the expert staging buffer 1032 -> 1023 MiB (the most a layer's call copies); the expert cache 1686 -> 1698 experts
+  strata-poly: loaded in 12.1 s; 1698 of 3072 routed experts in VRAM (7.3 GiB), 7 CPU threads
+  strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+  strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+  strata-poly: the expert cache 1698 -> 1729 experts (7.55 GiB) for the VRAM free now, 185 MiB left

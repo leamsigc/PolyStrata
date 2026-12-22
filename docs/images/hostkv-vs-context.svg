@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 500" width="1260" height="500" font-family="system-ui,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="1260" height="500" fill="#ffffff"/>
+<text x="30" y="30" font-size="18" font-weight="700" fill="#111827">Exact long-context KV for Qwen4 on an 8 GB card: decode and prompt-read speed</text>
+<text x="30" y="50" font-size="12" fill="#6b7280">RTX 4060 8 GB, Qwen4-35B-A3B UD-IQ4_XS, --kv q8_0, 1,024 generated tokens (512 at 512K), one run per point (about 7% run to run). Staged: ring 4,096, switch-over at 128K; at 512K the prompt is cut where the card cannot map more (262K).</text>
+<text x="70" y="82" font-size="15" font-weight="600" fill="#111827">Decode speed (tok/s, higher is better)</text>
+<line x1="70" y1="390.0" x2="370" y2="390.0" stroke="#e5e7eb"/>
+<text x="62" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
+<line x1="70" y1="332.0" x2="370" y2="332.0" stroke="#e5e7eb"/>
+<text x="62" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">20</text>
+<line x1="70" y1="274.0" x2="370" y2="274.0" stroke="#e5e7eb"/>
+<text x="62" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">40</text>
+<line x1="70" y1="216.0" x2="370" y2="216.0" stroke="#e5e7eb"/>
+<text x="62" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">60</text>
+<line x1="70" y1="158.0" x2="370" y2="158.0" stroke="#e5e7eb"/>
+<text x="62" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">80</text>
+<line x1="70" y1="100.0" x2="370" y2="100.0" stroke="#e5e7eb"/>
+<text x="62" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">100</text>
+<text x="70.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="136.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="178.6" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="291.5" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="322.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">252K</text>
+<text x="370.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">512K</text>
+<text x="220.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="24" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 24 245.0)">tokens per second</text>
+<polyline points="70.0,137.7 136.2,138.7 178.6,146.8 291.5,185.8 322.2,209.2" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="70.0" cy="137.7" r="3.5" fill="#6b7280"/>
+<circle cx="136.2" cy="138.7" r="3.5" fill="#6b7280"/>
+<circle cx="178.6" cy="146.8" r="3.5" fill="#6b7280"/>
+<circle cx="291.5" cy="185.8" r="3.5" fill="#6b7280"/>
+<circle cx="322.2" cy="209.2" r="3.5" fill="#6b7280"/>
+<line x1="322.2" y1="209.2" x2="370.0" y2="209.2" stroke="#6b7280" stroke-width="1.5" stroke-dasharray="2 4"/>
+<text x="365.0" y="214.2" font-size="15" font-weight="700" fill="#6b7280">×</text>
+<polyline points="70.0,150.4 136.2,132.0 178.6,154.3 291.5,171.9 322.2,188.1 370.0,239.2" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="70.0" cy="150.4" r="3.5" fill="#2563eb"/>
+<circle cx="136.2" cy="132.0" r="3.5" fill="#2563eb"/>
+<circle cx="178.6" cy="154.3" r="3.5" fill="#2563eb"/>
+<circle cx="291.5" cy="171.9" r="3.5" fill="#2563eb"/>
+<circle cx="322.2" cy="188.1" r="3.5" fill="#2563eb"/>
+<circle cx="370.0" cy="239.2" r="3.5" fill="#2563eb"/>
+<polyline points="70.0,137.2 136.2,123.2 178.6,146.5 291.5,175.4 322.2,174.7 370.0,211.4" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="70.0" cy="137.2" r="3.5" fill="#7c3aed"/>
+<circle cx="136.2" cy="123.2" r="3.5" fill="#7c3aed"/>
+<circle cx="178.6" cy="146.5" r="3.5" fill="#7c3aed"/>
+<circle cx="291.5" cy="175.4" r="3.5" fill="#7c3aed"/>
+<circle cx="322.2" cy="174.7" r="3.5" fill="#7c3aed"/>
+<circle cx="370.0" cy="211.4" r="3.5" fill="#7c3aed"/>
+<polyline points="70.0,154.1 136.2,154.8 178.6,152.7 291.5,157.1 322.2,178.9 370.0,213.1" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="70.0" cy="154.1" r="3.5" fill="#ea580c"/>
+<circle cx="136.2" cy="154.8" r="3.5" fill="#ea580c"/>
+<circle cx="178.6" cy="152.7" r="3.5" fill="#ea580c"/>
+<circle cx="291.5" cy="157.1" r="3.5" fill="#ea580c"/>
+<circle cx="322.2" cy="178.9" r="3.5" fill="#ea580c"/>
+<circle cx="370.0" cy="213.1" r="3.5" fill="#ea580c"/>
+<polyline points="374.0,209.2 384.0,209.2" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="213.2" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  stops: out of VRAM</text>
+<polyline points="374.0,211.4 384.0,225.2" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="229.2" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  62</text>
+<polyline points="374.0,213.1 384.0,241.2" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="245.2" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  61</text>
+<polyline points="374.0,239.2 384.0,257.2" fill="none" stroke="#2563eb" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="261.2" font-size="11.5" fill="#2563eb" font-weight="600">This PR, 16K-block cache  52</text>
+<text x="700" y="82" font-size="15" font-weight="600" fill="#111827">Prompt-read speed (tok/s, higher is better)</text>
+<line x1="700" y1="390.0" x2="1000" y2="390.0" stroke="#e5e7eb"/>
+<text x="692" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
+<line x1="700" y1="332.0" x2="1000" y2="332.0" stroke="#e5e7eb"/>
+<text x="692" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">480</text>
+<line x1="700" y1="274.0" x2="1000" y2="274.0" stroke="#e5e7eb"/>
+<text x="692" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">960</text>
+<line x1="700" y1="216.0" x2="1000" y2="216.0" stroke="#e5e7eb"/>
+<text x="692" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">1,440</text>
+<line x1="700" y1="158.0" x2="1000" y2="158.0" stroke="#e5e7eb"/>
+<text x="692" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">1,920</text>
+<line x1="700" y1="100.0" x2="1000" y2="100.0" stroke="#e5e7eb"/>
+<text x="692" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">2,400</text>
+<text x="700.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="766.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="808.6" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="921.5" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="952.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">252K</text>
+<text x="1000.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">512K</text>
+<text x="850.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="654" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 654 245.0)">tokens per second</text>
+<polyline points="700.0,206.2 766.2,167.7 808.6,153.5 921.5,153.1 952.2,157.4" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="700.0" cy="206.2" r="3.5" fill="#6b7280"/>
+<circle cx="766.2" cy="167.7" r="3.5" fill="#6b7280"/>
+<circle cx="808.6" cy="153.5" r="3.5" fill="#6b7280"/>
+<circle cx="921.5" cy="153.1" r="3.5" fill="#6b7280"/>
+<circle cx="952.2" cy="157.4" r="3.5" fill="#6b7280"/>
+<line x1="952.2" y1="157.4" x2="1000.0" y2="157.4" stroke="#6b7280" stroke-width="1.5" stroke-dasharray="2 4"/>
+<text x="995.0" y="162.4" font-size="15" font-weight="700" fill="#6b7280">×</text>
+<polyline points="700.0,207.3 766.2,168.5 808.6,164.6 921.5,153.8 952.2,157.3 1000.0,340.8" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="700.0" cy="207.3" r="3.5" fill="#2563eb"/>
+<circle cx="766.2" cy="168.5" r="3.5" fill="#2563eb"/>
+<circle cx="808.6" cy="164.6" r="3.5" fill="#2563eb"/>
+<circle cx="921.5" cy="153.8" r="3.5" fill="#2563eb"/>
+<circle cx="952.2" cy="157.3" r="3.5" fill="#2563eb"/>
+<circle cx="1000.0" cy="340.8" r="3.5" fill="#2563eb"/>
+<polyline points="700.0,209.8 766.2,165.8 808.6,151.0 921.5,153.8 952.2,158.2 1000.0,339.5" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="700.0" cy="209.8" r="3.5" fill="#7c3aed"/>
+<circle cx="766.2" cy="165.8" r="3.5" fill="#7c3aed"/>
+<circle cx="808.6" cy="151.0" r="3.5" fill="#7c3aed"/>
+<circle cx="921.5" cy="153.8" r="3.5" fill="#7c3aed"/>
+<circle cx="952.2" cy="158.2" r="3.5" fill="#7c3aed"/>
+<circle cx="1000.0" cy="339.5" r="3.5" fill="#7c3aed"/>
+<polyline points="700.0,219.2 766.2,209.8 808.6,217.9 921.5,308.4 952.2,331.3 1000.0,357.1" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="700.0" cy="219.2" r="3.5" fill="#ea580c"/>
+<circle cx="766.2" cy="209.8" r="3.5" fill="#ea580c"/>
+<circle cx="808.6" cy="217.9" r="3.5" fill="#ea580c"/>
+<circle cx="921.5" cy="308.4" r="3.5" fill="#ea580c"/>
+<circle cx="952.2" cy="331.3" r="3.5" fill="#ea580c"/>
+<circle cx="1000.0" cy="357.1" r="3.5" fill="#ea580c"/>
+<polyline points="1004.0,157.4 1014.0,157.4" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="161.4" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  stops: out of VRAM</text>
+<polyline points="1004.0,339.5 1014.0,339.5" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="343.5" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  418</text>
+<polyline points="1004.0,340.8 1014.0,355.5" fill="none" stroke="#2563eb" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="359.5" font-size="11.5" fill="#2563eb" font-weight="600">This PR, 16K-block cache  407</text>
+<polyline points="1004.0,357.1 1014.0,371.5" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="375.5" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  272</text>
+<text x="30" y="462" font-size="12" fill="#374151">Solid lines give exactly the same output as the default. The dashed line (BasinKV) attends to a selected subset of the context, so its output can differ.</text>
+<text x="30" y="482" font-size="12" fill="#374151">"This PR" keeps the KV cache in RAM and only a small cache in VRAM, so the VRAM goes to experts; a prompt is read first with the whole cache in VRAM ("staged").</text>
+</svg>

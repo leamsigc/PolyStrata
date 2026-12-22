@@ -1,0 +1,12 @@
+5c5
+<   "<poly13-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+---
+>   "<older-qwen4-files>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+19c19
+<  "log": "<poly13-checkout>/terminal/strata-qwen4-ud-q4_k_xl.log",
+---
+>  "log": "<poly13-checkout>/terminal/strata-qwen4-oldfile.log",
+28c28
+<   "<poly13-data>/models/qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+---
+>   "<older-qwen4-files>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",

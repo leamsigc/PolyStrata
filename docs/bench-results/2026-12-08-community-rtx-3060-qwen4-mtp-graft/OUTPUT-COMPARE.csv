@@ -1,0 +1,14 @@
+prompt,A1==B1,A1==A2,A1==B2,A1==A3,A1==B3,B1==A2,B1==B2,B1==A3,B1==B3,A2==B2,A2==A3,A2==B3,B2==A3,B2==B3,A3==B3
+1,False,False,False,False,False,False,True,False,False,False,True,False,False,False,False
+2,False,False,False,False,False,False,False,False,False,False,False,False,False,False,False
+3,True,True,True,True,True,True,True,True,True,True,True,True,True,True,True
+4,True,True,True,True,True,True,True,True,True,True,True,True,True,True,True
+5,True,False,False,False,False,False,False,False,False,False,True,False,False,False,False
+6,False,False,False,False,False,True,False,True,True,False,True,True,False,False,True
+7,False,False,False,False,False,False,False,False,False,False,False,False,False,False,False
+8,True,False,True,False,False,False,True,False,False,False,True,True,False,False,True
+9,False,True,False,False,True,False,False,True,False,False,False,True,False,False,False
+10,True,True,True,False,True,True,True,False,True,True,False,True,False,True,False
+11,False,False,False,False,False,False,False,False,False,False,False,False,False,False,False
+12,False,False,False,False,False,False,False,False,False,False,False,False,False,False,False
+identical,5/12,4/12,4/12,2/12,4/12,4/12,5/12,4/12,4/12,3/12,6/12,6/12,2/12,3/12,4/12

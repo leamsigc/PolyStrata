@@ -1,0 +1,13 @@
+ 1 finish=length tokens=512 ttft=2.836 decode=23.5 draft=206/281 wall=24.596
+ 2 finish=length tokens=512 ttft=6.886 decode=31.5 draft=202/263 wall=23.155
+ 3 finish=length tokens=512 ttft=3.252 decode=46.4 draft=155/211 wall=14.299
+ 4 finish=length tokens=512 ttft=2.339 decode=34.9 draft=245/326 wall=17.029
+ 5 finish=length tokens=512 ttft=1.897 decode=54.3 draft=235/339 wall=11.317
+ 6 finish=length tokens=512 ttft=0.941 decode=62.2 draft=244/334 wall=9.177
+ 7 finish=length tokens=512 ttft=0.913 decode=53.9 draft=250/343 wall=10.417
+ 8 finish=length tokens=512 ttft=1.381 decode=57.0 draft=218/283 wall=10.361
+ 9 finish=length tokens=512 ttft=0.936 decode=58.3 draft=272/324 wall=9.726
+10 finish=length tokens=512 ttft=0.942 decode=59.7 draft=219/278 wall=9.524
+11 finish=length tokens=512 ttft=0.707 decode=61.0 draft=223/278 wall=9.104
+12 finish=length tokens=512 ttft=0.966 decode=60.7 draft=217/290 wall=9.406
+SUMMARY {"max_tokens": 512, "requests": 12, "counted": 12, "decode_median": 55.65, "decode_min": 23.5, "decode_max": 62.2, "ttft_median": 1.1735, "tokens_total": 6144}

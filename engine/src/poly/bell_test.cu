@@ -439,6 +439,250 @@ int main() {
                "sentinel expert ids (n_expert / -1): ignored with 0 rings and acc untouched");
     }
 
+    // 6. Multi-row doorbell (rows = 8, 8 * kUsed = 64 <= kBellJobs) inside a single 48-layer CUDA graph,
+    //    plus kBellJobs overflow clamping (rows = 20, 20 * 8 = 160 > 128) and abort recovery.
+    {
+        constexpr int kMultiRows = 8;
+        constexpr int kOverRows = 20;
+        float* hx_m = (float*) host_live((size_t) kOverRows * kEmbd * sizeof(float));
+        float* hy_m = (float*) host_live((size_t) kOverRows * kEmbd * sizeof(float));
+        int32_t* ids_m = nullptr;
+        float *w_m = nullptr, *x_m = nullptr, *acc_m = nullptr;
+        ck(cudaMalloc(&ids_m, (size_t) kLayers * kOverRows * kUsed * sizeof(int32_t)));
+        ck(cudaMalloc(&w_m, (size_t) kLayers * kOverRows * kUsed * sizeof(float)));
+        ck(cudaMalloc(&x_m, (size_t) kLayers * kOverRows * kEmbd * sizeof(float)));
+        ck(cudaMalloc(&acc_m, (size_t) kOverRows * kEmbd * sizeof(float)));
+
+        std::vector<int32_t> h_ids_m((size_t) kLayers * kMultiRows * kUsed);
+        std::vector<float> h_w_m(h_ids_m.size());
+        std::vector<float> h_x_m((size_t) kLayers * kMultiRows * kEmbd);
+        std::vector<float> acc0_m((size_t) kMultiRows * kEmbd);
+        make_layers(g, rng, false);
+        std::uniform_real_distribution<float> u(0.f, 1.f);
+        for (int il = 0; il < kLayers; ++il) {
+            for (int r = 0; r < kMultiRows; ++r) {
+                std::vector<int> pool(kExperts);
+                for (int e = 0; e < kExperts; ++e) pool[e] = e;
+                std::shuffle(pool.begin(), pool.end(), rng);
+                for (int k = 0; k < kUsed; ++k) {
+                    const size_t idx = ((size_t) il * kMultiRows + (size_t) r) * kUsed + (size_t) k;
+                    h_ids_m[idx] = pool[k];
+                    h_w_m[idx] = u(rng);
+                }
+            }
+        }
+        ck(cudaMemcpy(ids_m, h_ids_m.data(), h_ids_m.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(w_m, h_w_m.data(), h_w_m.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto multi_ans = [](int il, int row, int round, int i) {
+            return (float) ((il * 5 + row * 17 + round * 11 + i) % 89) * 0.125f - 2.f;
+        };
+        auto serve_multi = [&](int round, int abort_after, int* answered, bool* jobs_ok) {
+            ck(cudaEventRecord(g.done, g.st));
+            (void) cudaStreamQuery(g.st);
+            const Clock::time_point t0 = Clock::now();
+            *answered = 0;
+            for (;;) {
+                const uint32_t r = g.bell->ring;
+                if (r != g.seen) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    g.seen = r;
+                    if (abort_after >= 0 && *answered >= abort_after) {
+                        g.bell->abort = 1;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        ck(cudaStreamSynchronize(g.st));
+                        g.bell->abort = 0;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        g.seen = g.bell->ring;
+                        return true;
+                    }
+                    const int il = g.bell->layer, nj = g.bell->n, rows = g.bell->rows;
+                    bool ok = (rows == kMultiRows);
+                    std::vector<std::pair<int, int>> want;
+                    for (int t = 0; t < kMultiRows; ++t) {
+                        for (int k = 0; k < kUsed; ++k) {
+                            const size_t idx = ((size_t) il * kMultiRows + (size_t) t) * kUsed + (size_t) k;
+                            const int e = h_ids_m[idx];
+                            if (g.missing[(size_t) il * kExperts + (size_t) e]) want.emplace_back(t, k);
+                        }
+                    }
+                    ok = ok && (nj == (int) want.size());
+                    for (int j = 0; ok && j < nj; ++j) {
+                        const int t = want[(size_t) j].first, k = want[(size_t) j].second;
+                        const size_t idx = ((size_t) il * kMultiRows + (size_t) t) * kUsed + (size_t) k;
+                        ok = g.bell->e[j] == h_ids_m[idx] && g.bell->row[j] == t && g.bell->w[j] == h_w_m[idx];
+                    }
+                    for (int t = 0; ok && t < kMultiRows; ++t)
+                        for (int i = 0; ok && i < kEmbd; ++i)
+                            ok = hx_m[(size_t) t * kEmbd + (size_t) i] ==
+                                 h_x_m[((size_t) il * kMultiRows + (size_t) t) * kEmbd + (size_t) i];
+                    *jobs_ok = *jobs_ok && ok;
+                    for (int t = 0; t < kMultiRows; ++t)
+                        for (int i = 0; i < kEmbd; ++i)
+                            hy_m[(size_t) t * kEmbd + (size_t) i] = multi_ans(il, t, round, i);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    g.bell->ack = r;
+                    ++*answered;
+                    continue;
+                }
+                const cudaError_t q = cudaEventQuery(g.done);
+                if (q == cudaSuccess) return true;
+                if (q != cudaErrorNotReady) return false;
+                if (Clock::now() - t0 > std::chrono::seconds(10)) {
+                    g.bell->abort = 1;
+                    ck(cudaStreamSynchronize(g.st));
+                    g.bell->abort = 0;
+                    g.seen = g.bell->ring;
+                    return false;
+                }
+            }
+        };
+
+        cudaGraph_t mgraph = nullptr;
+        cudaGraphExec_t mexec = nullptr;
+        bool mrec = cudaStreamBeginCapture(g.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        for (int il = 0; il < kLayers && mrec; ++il) {
+            bell_ring(g.slots + (size_t) il * kExperts, ids_m + (size_t) il * kMultiRows * kUsed,
+                      w_m + (size_t) il * kMultiRows * kUsed, kExperts, kUsed, kUsed, il,
+                      x_m + (size_t) il * kMultiRows * kEmbd, hx_m, kEmbd, g.bell, g.seq, g.st, kMultiRows);
+            bell_add(g.bell, g.seq, hy_m, acc_m, kMultiRows * kEmbd, g.st);
+        }
+        mrec = mrec && cudaStreamEndCapture(g.st, &mgraph) == cudaSuccess &&
+               cudaGraphInstantiateWithFlags(&mexec, mgraph, 0) == cudaSuccess;
+        expect(mrec, "multi-row (rows=8): 48-layer graph captured");
+
+        int want_rings = 0;
+        std::vector<uint8_t> layer_rings(kLayers, 0);
+        for (int il = 0; il < kLayers; ++il) {
+            for (int t = 0; t < kMultiRows && !layer_rings[(size_t) il]; ++t)
+                for (int k = 0; k < kUsed; ++k)
+                    if (g.missing[(size_t) il * kExperts + (size_t) h_ids_m[((size_t) il * kMultiRows + (size_t) t) * kUsed + (size_t) k]])
+                        layer_rings[(size_t) il] = 1;
+            want_rings += layer_rings[(size_t) il];
+        }
+
+        bool multi_ok = mrec, multi_jobs_ok = true;
+        for (int round = 0; round < 5 && mrec; ++round) {
+            for (float& v : h_x_m) v = nd(rng);
+            for (float& v : acc0_m) v = nd(rng);
+            ck(cudaMemcpy(x_m, h_x_m.data(), h_x_m.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(acc_m, acc0_m.data(), acc0_m.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ck(cudaGraphLaunch(mexec, g.st));
+            int answered = 0;
+            const bool fin = serve_multi(round, -1, &answered, &multi_jobs_ok);
+            std::vector<float> want = acc0_m;
+            for (int il = 0; il < kLayers; ++il)
+                if (layer_rings[(size_t) il])
+                    for (int t = 0; t < kMultiRows; ++t)
+                        for (int i = 0; i < kEmbd; ++i)
+                            want[(size_t) t * kEmbd + (size_t) i] += multi_ans(il, t, round, i);
+            if (!fin || answered != want_rings || down(acc_m, want.size()) != want) multi_ok = false;
+        }
+        expect(multi_jobs_ok && multi_ok, "multi-row (rows=8): 48-layer graph jobs, inputs, and acc match across 5 rounds");
+
+        // Multi-row abort & recovery
+        if (mrec) {
+            ck(cudaGraphLaunch(mexec, g.st));
+            int answered = 0;
+            bool jobs_ok = true;
+            const bool ab_fin = serve_multi(99, 2, &answered, &jobs_ok);
+            expect(ab_fin && answered == 2, "multi-row abort: stream unwinds cleanly after 2 rings");
+            ck(cudaMemcpy(acc_m, acc0_m.data(), acc0_m.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ck(cudaGraphLaunch(mexec, g.st));
+            jobs_ok = true;
+            const bool rec_fin = serve_multi(100, -1, &answered, &jobs_ok);
+            expect(rec_fin && jobs_ok && answered == want_rings, "multi-row post-abort recovery: full 48-layer pass succeeds");
+        }
+
+        // kBellJobs overflow clamp: 20 rows * 8 misses = 160 misses -> bell->n clamped to kBellJobs (128), zero OOB
+        {
+            std::vector<void*> all_miss(kExperts, nullptr);
+            std::vector<int32_t> over_ids((size_t) kOverRows * kUsed, 0);
+            std::vector<float> over_w((size_t) kOverRows * kUsed, 0.25f);
+            for (int t = 0; t < kOverRows; ++t)
+                for (int k = 0; k < kUsed; ++k) over_ids[(size_t) t * kUsed + (size_t) k] = (t * kUsed + k) % kExperts;
+            ck(cudaMemcpy(g.slots, all_miss.data(), all_miss.size() * sizeof(void*), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(ids_m, over_ids.data(), over_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(w_m, over_w.data(), over_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+            bell_ring(g.slots, ids_m, w_m, kExperts, kUsed, kUsed, 0, x_m, hx_m, kEmbd, g.bell, g.seq, g.st, kOverRows);
+            bell_add(g.bell, g.seq, hy_m, acc_m, kOverRows * kEmbd, g.st);
+            ck(cudaEventRecord(g.done, g.st));
+            (void) cudaStreamQuery(g.st);
+            int seen_n = -1;
+            const Clock::time_point t0 = Clock::now();
+            while (Clock::now() - t0 < std::chrono::seconds(10)) {
+                const uint32_t r = g.bell->ring;
+                if (r != g.seen) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    g.seen = r;
+                    seen_n = g.bell->n;
+                    std::memset(hy_m, 0, (size_t) kOverRows * kEmbd * sizeof(float));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    g.bell->ack = r;
+                }
+                if (cudaEventQuery(g.done) == cudaSuccess) break;
+            }
+            expect(seen_n == kBellJobs, "kBellJobs overflow clamp: 160 misses clamped cleanly to kBellJobs (128)");
+        }
+
+        if (mexec) cudaGraphExecDestroy(mexec);
+        if (mgraph) cudaGraphDestroy(mgraph);
+        cudaFree(ids_m);
+        cudaFree(w_m);
+        cudaFree(x_m);
+        cudaFree(acc_m);
+#if defined(STRATA_USE_HIP)
+        hipHostFree(hx_m);
+        hipHostFree(hy_m);
+#else
+        cudaFreeHost(hx_m);
+        cudaFreeHost(hy_m);
+#endif
+    }
+
+    // 6. --tail-renorm parity on bell_ring(): scales surviving VRAM hits in w[] and CPU jobs in bell->w[],
+    //    leaves w[] untouched when tail_renorm=false, and handles all-skipped / zero-sum / Gemma 4 escale safely.
+    {
+        std::vector<void*> slots(kExperts, nullptr);
+        slots[0] = (void*) (uintptr_t) 0x1000;
+        slots[2] = (void*) (uintptr_t) 0x1002;
+        std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7};   // hits: 0(k=0), 2(k=2); misses kept (<4): 1,3; skipped (>=4): 4,5,6,7
+        std::vector<float> esc(kExperts, 1.f);
+        esc[0] = 2.0f; esc[2] = -1.5f; esc[1] = 0.5f; esc[3] = -0.25f; esc[4] = 50.0f;
+        std::vector<float> probs = {0.30f, 0.25f, 0.20f, 0.15f, 0.04f, 0.03f, 0.02f, 0.01f};
+        std::vector<float> w0(kUsed);
+        for (int k = 0; k < kUsed; ++k) w0[k] = probs[k] * esc[ids[k]];
+        float* d_esc = nullptr;
+        ck(cudaMalloc(&d_esc, esc.size() * sizeof(float)));
+        ck(cudaMemcpy(d_esc, esc.data(), esc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.slots, slots.data(), slots.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.w, w0.data(), w0.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // 6a. tail_renorm=false leaves w[] bit-identical
+        fresh();
+        bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/4, 0, g.x, g.hx, kEmbd, g.bell, g.seq, g.st, 1,
+                  false, d_esc);
+        ck(cudaStreamSynchronize(g.st));
+        const auto w_off = down(g.w, kUsed);
+        expect(std::memcmp(w_off.data(), w0.data(), w0.size() * sizeof(float)) == 0 && g.bell->n == 2 &&
+                   g.bell->w[0] == w0[1] && g.bell->w[1] == w0[3],
+               "tail_renorm=false: w[] and bell->w bit-identical");
+
+        // 6b. tail_renorm=true scales hits (0,2) and kept misses (1,3) by 1.0 / 0.90
+        fresh();
+        bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/4, 0, g.x, g.hx, kEmbd, g.bell, g.seq, g.st, 1,
+                  true, d_esc);
+        ck(cudaStreamSynchronize(g.st));
+        const auto w_on = down(g.w, kUsed);
+        const float sc = 1.0f / 0.90f;
+        const bool hits_ok = std::fabs(w_on[0] - w0[0] * sc) < 1e-5f && std::fabs(w_on[2] - w0[2] * sc) < 1e-5f;
+        const bool jobs_scaled = g.bell->n == 2 && std::fabs(g.bell->w[0] - w0[1] * sc) < 1e-5f &&
+                                 std::fabs(g.bell->w[1] - w0[3] * sc) < 1e-5f;
+        expect(hits_ok && jobs_scaled, "tail_renorm=true: GPU hits and CPU jobs scaled identically with escale");
+        cudaFree(d_esc);
+    }
+
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));
         ++failed;

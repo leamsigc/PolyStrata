@@ -1,0 +1,21 @@
+config,strata_bench_metric,pairs,poly12_per_load,poly13_per_load,poly12_median,poly13_median,poly13_vs_poly12,poly13_older_qwen4_file,older_file_vs_poly13_pinned_file
+qwen36-ud-q4_k_m,chat_decode,1,99.8,98.7,99.8,98.7,-1.1%,,
+qwen36-ud-q4_k_m,agent_decode,1,94.0,96.1,94.0,96.1,+2.2%,,
+qwen36-ud-q4_k_m,clients_total,1,61.2,60.4,61.2,60.4,-1.2%,,
+qwen36-ud-q4_k_m,prompt_4K,1,1201.7,1222.7,1201.7,1222.7,+1.7%,,
+qwen36-ud-q4_k_m,prompt_16K,1,1160.8,1184.7,1160.8,1184.7,+2.1%,,
+groot-q4_k_m,chat_decode,1,89.1,88.2,89.1,88.2,-1.0%,,
+groot-q4_k_m,agent_decode,1,88.6,88.6,88.6,88.6,+0.0%,,
+groot-q4_k_m,clients_total,1,52.0,51.2,52.0,51.2,-1.4%,,
+groot-q4_k_m,prompt_4K,1,1673.3,1735.9,1673.3,1735.9,+3.7%,,
+groot-q4_k_m,prompt_16K,1,1263.5,1287.3,1263.5,1287.3,+1.9%,,
+inkling-ud-q4_k_xl,chat_decode,1,46.1,45.7,46.1,45.7,-0.9%,,
+inkling-ud-q4_k_xl,agent_decode,1,44.3,43.9,44.3,43.9,-0.9%,,
+inkling-ud-q4_k_xl,clients_total,1,33.5,33.4,33.5,33.4,-0.4%,,
+inkling-ud-q4_k_xl,prompt_4K,1,595.3,584.7,595.3,584.7,-1.8%,,
+inkling-ud-q4_k_xl,prompt_16K,1,572.0,576.6,572.0,576.6,+0.8%,,
+qwen4-ud-q4_k_xl,chat_decode,3,65.6 / 67.7 / 60.3,68.2 / 67.2 / 68.2,65.6,68.2,+4.0%,68.4,+0.3%
+qwen4-ud-q4_k_xl,agent_decode,3,70.1 / 71.7 / 66.5,71.0 / 71.6 / 71.7,70.1,71.6,+2.1%,70.8,-1.1%
+qwen4-ud-q4_k_xl,clients_total,3,45.8 / 43.3 / 42.0,46.0 / 45.6 / 45.5,43.3,45.6,+5.3%,45.6,+0.0%
+qwen4-ud-q4_k_xl,prompt_4K,3,923.7 / 1018.7 / 934.6,930.7 / 996.7 / 979.2,934.6,979.2,+4.8%,1042.5,+6.5%
+qwen4-ud-q4_k_xl,prompt_16K,3,1232.7 / 1261.7 / 1190.6,1298.2 / 1277.8 / 1261.5,1232.7,1277.8,+3.7%,1266.6,-0.9%

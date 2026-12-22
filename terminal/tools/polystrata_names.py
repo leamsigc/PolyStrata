@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SKIP = ("engine/src/", "engine/include/", "engine/tests/", "engine/cmake/", "engine/third_party/", "engine/bench/",
+SKIP = (".agents/", "engine/src/", "engine/include/", "engine/tests/", "engine/cmake/", "engine/third_party/", "engine/bench/",
         "engine/sycl/src/", "engine/sycl/tools/", "terminal/tools/vision/", "terminal/tools/polystrata_names.py",
         "terminal/strata_cli/", "terminal/strata_control/", "terminal/tests/", "terminal/tools/gen_quant_header.py",
         "tools/packaging/", "tools/research/", "tools/nix/", "tools/layout/", "tools/check/",
@@ -36,7 +36,7 @@ KEEP = "|".join((
     r"Niko1221/Strata\">Strata",                        # an HTML link to it
     r"(?:Niko1221|eddoursul)/Strata",                   # their repositories, in an address or by name
     r"[Tt]he\s+Strata project|Strata 项目|Strata maintainers",
-    r"(?:Projekts|proyecto|projet|projeto)\s+Strata|Strata\s*プロジェクト|Strata\s+projesi",   # "the Strata project", translated
+    r"(?:Projekts|proyecto|projet|projeto)\s+Strata|Strata\s*プロジェクト|Strata\s+projesi|Strata\s+projekt(?:é)?",   # "the Strata project", translated
     r"Strata-Paper",                                    # the paper's file
     r"Strata-(?=\S*?(?:windows-x64-setup|linux-x86_64\\?\.AppImage|macos-arm64))",   # the Strata app's installers (docs/data/release.json)
     r"Strata\.Example",                                 # a host name a test spells in capitals
@@ -50,6 +50,7 @@ KEEP = "|".join((
     r'replace\("Strata ",',                             # the engine's own build_info, which the benchmark strips
     r"NVFP4(?:-GPTQ)?-Strata",                          # the NVFP4 packs' Hugging Face repositories
     r"Hy4-Flash-Strata",                                # strata-engine/Hy4-Flash-Strata, the Hy4-Flash packs' repository
+    r"X-Strata-Progress",                               # opt-in per-request SSE prefill progress HTTP header
 ))
 WORD = re.compile(f"{KEEP}|(?<![A-Za-z0-9_])(Strata)(?![A-Za-z0-9_])")
 
@@ -99,8 +100,8 @@ def demo() -> None:
     same = ("https://github.com/Niko1221/Strata/releases", "[Strata](https://github.com/Niko1221/Strata) by",
             "StrataEngine", "PolyStrata", "paper/Strata-Paper.pdf", "class Strata:", "M.Strata(root)",
             "strata: Strata)", "The Strata project's author", "the\nStrata project's 0.1.41",
-            "Strata.ports()", "des Projekts Strata", "Strata プロジェクト", "strata-engine/Hy4-Flash-Strata",
-            '<a href="https://github.com/Niko1221/Strata">Strata</a>')
+            "Strata.ports()", "des Projekts Strata", "Strata プロジェクト", "a Strata projekté", "strata-engine/Hy4-Flash-Strata",
+            '<a href="https://github.com/Niko1221/Strata">Strata</a>', "X-Strata-Progress")
     for s in same:
         assert rename(s) == s, s
     assert rename("Strata's folder, Strata-data and Strata.") == "PolyStrata's folder, PolyStrata-data and PolyStrata."

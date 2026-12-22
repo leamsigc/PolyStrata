@@ -672,6 +672,38 @@ int main() {
                "bell_ring_defer: sentinel expert ids (n_expert / -1) ignored with 0 rings");
     }
 
+    // 8. --tail-renorm parity on bell_ring_defer(): scales GPU hits, immediate CPU jobs, and deferred CPU jobs equally.
+    {
+        std::vector<void*> slots(kExperts, nullptr);
+        slots[0] = (void*) (uintptr_t) 0x2000;
+        std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7};
+        // k=0 hit(0.40); k=1,2 imm misses(0.20,0.15); k=3,4 def misses(0.10,0.05); k=5,6,7 skipped misses(0.04,0.03,0.03)
+        std::vector<float> w0 = {0.40f, 0.20f, 0.15f, 0.10f, 0.05f, 0.04f, 0.03f, 0.03f};
+        ck(cudaMemcpy(g.slots, slots.data(), slots.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.w, w0.data(), w0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/5, /*defer_from=*/3, 0, g.x, g.hx_def[0],
+                        g.hx_def[1], kEmbd, g.bell, g.seq, g.st, 1, /*tail_renorm=*/false, nullptr);
+        ck(cudaStreamSynchronize(g.st));
+        const auto w_off = down(g.w, kUsed);
+        const BellDeferSlot& ds_off = g.bell->dslot[g.bell->ring & 1u];
+        expect(std::memcmp(w_off.data(), w0.data(), w0.size() * sizeof(float)) == 0 && ds_off.n_imm == 2 &&
+                   ds_off.n_def == 2 && ds_off.w[0] == w0[1] && ds_off.w[3] == w0[4],
+               "bell_ring_defer tail_renorm=false: w[] and dslot.w bit-identical");
+
+        bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/5, /*defer_from=*/3, 0, g.x, g.hx_def[0],
+                        g.hx_def[1], kEmbd, g.bell, g.seq, g.st, 1, /*tail_renorm=*/true, nullptr);
+        ck(cudaStreamSynchronize(g.st));
+        const uint32_t r = g.bell->ring;
+        const BellDeferSlot& ds = g.bell->dslot[r & 1u];
+        const auto w_on = down(g.w, kUsed);
+        const float sc = 1.0f / 0.90f;
+        const bool ok = ds.n_imm == 2 && ds.n_def == 2 && std::fabs(w_on[0] - 0.40f * sc) < 1e-5f &&
+                        std::fabs(ds.w[0] - 0.20f * sc) < 1e-5f && std::fabs(ds.w[1] - 0.15f * sc) < 1e-5f &&
+                        std::fabs(ds.w[2] - 0.10f * sc) < 1e-5f && std::fabs(ds.w[3] - 0.05f * sc) < 1e-5f;
+        expect(ok, "bell_ring_defer tail_renorm: GPU hit, immediate, and deferred CPU weights scaled identically");
+    }
+
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));
         ++failed;

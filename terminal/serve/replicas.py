@@ -334,7 +334,7 @@ class Router:
 class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
-    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
+    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv", "pin_cur", "pin_load", "pin_session", "unpin", "unpin_slot"}       # not offered: one conversation file / VRAM resize / control line / single-engine pins
     PROPAGATE = {"silence_s", "gpu_busy"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
@@ -346,12 +346,15 @@ class ReplicaEngine:
         d["load_tokens"] = load_tokens
         d["inflight"] = [0] * len(engines)
         d["run_locks"] = [threading.Lock() for _ in engines]    # an engine without batch slots: one request at a time
+        d["run_waiting"] = [0] * len(engines)
+        d["replica_live"] = [None] * len(engines)
         d["lock"] = threading.Lock()
         d["tl"] = threading.local()
         d["healing"] = {}
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
+        d["_grammar_stop_ids"] = ()
 
     # ---- attribute plumbing
     @property
@@ -393,7 +396,8 @@ class ReplicaEngine:
 
     @property
     def waiting(self) -> int:
-        return sum(int(getattr(e, "waiting", 0) or 0) for e in self.engines)
+        run_waiting = self.__dict__.get("run_waiting") or ()
+        return sum(int(getattr(e, "waiting", 0) or 0) for e in self.engines) + sum(run_waiting)
 
     @property
     def max_context(self) -> int:
@@ -415,9 +419,17 @@ class ReplicaEngine:
 
     @property
     def info(self) -> dict:
-        i = dict(self.engines[0].info)
+        alive = [e for e in self.engines if e.alive()]
+        base = alive[0] if alive else self.engines[0]
+        i = dict(base.info)
+        if alive and any((getattr(e, "info", None) or {}).get("grammar") != 1 for e in alive):
+            if "grammar" in i:
+                i["grammar"] = 0
+        if alive and any((getattr(e, "info", None) or {}).get("grammar_tool") != 1 for e in alive):
+            if "grammar_tool" in i:
+                i["grammar_tool"] = 0
         i["replicas"] = len(self.engines)
-        i["replicas_alive"] = sum(1 for e in self.engines if e.alive())
+        i["replicas_alive"] = len(alive)
         return i
 
     @info.setter
@@ -475,8 +487,36 @@ class ReplicaEngine:
         out, base = [], 0
         for k, e in enumerate(self.engines):
             n = int(getattr(e, "batch", 0) or 0)
-            view = e.slots_view() if n and hasattr(e, "slots_view") else \
-                [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+            if n and hasattr(e, "slots_view"):
+                view = e.slots_view()
+            else:
+                view = [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+            for s in view:
+                out.append({**s, "slot": base + s["slot"], "replica": k})
+            base += max(1, n)
+        return out
+
+    def _slot_status_entries(self) -> list[dict]:
+        """Per-slot live entries for GET /slots and /v1/status across all replicas (batched and unbatched)."""
+        out, base = [], 0
+        replica_live = self.__dict__.get("replica_live")
+        for k, e in enumerate(self.engines):
+            n = int(getattr(e, "batch", 0) or 0)
+            if hasattr(e, "_slot_status_entries"):
+                view = e._slot_status_entries()
+            elif n and hasattr(e, "slots_view"):
+                view = e.slots_view()
+                solo_live = getattr(e, "_solo_live", None)
+                if isinstance(solo_live, dict) and all(s.get("state") == "idle" for s in view) and view:
+                    view = [{**solo_live, "slot": view[0]["slot"]}, *view[1:]]
+            else:
+                live = replica_live[k] if replica_live is not None and k < len(replica_live) else None
+                if isinstance(live, dict):
+                    view = [dict(live, slot=0)]
+                elif self.inflight[k]:
+                    view = [{"slot": 0, "state": "busy", "held_tokens": 0}]
+                else:
+                    view = [{"slot": 0, "state": "idle", "held_tokens": 0}]
             for s in view:
                 out.append({**s, "slot": base + s["slot"], "replica": k})
             base += max(1, n)
@@ -565,9 +605,139 @@ class ReplicaEngine:
                     self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
+    _compile_accepts_cancel = True
+    _compile_accepts_deadline = True
+
+    @staticmethod
+    def _call_child_compile(eng, gid, kind, strict, schema_json, *, stop_ids=None, cancel=None, deadline=None):
+        kw = {"stop_ids": stop_ids}
+        if getattr(eng, "_compile_accepts_cancel", False):
+            kw["cancel"] = cancel
+        if getattr(eng, "_compile_accepts_deadline", False):
+            kw["deadline"] = deadline
+        return eng.compile_grammar(gid, kind, strict, schema_json, **kw)
+
+    def _on_replica(self, k: int, fn, cancel=None, deadline=None):
+        e = self.engines[k]
+        if cancel is not None or deadline is not None:
+            from serve.server import ClientGone, QueueWaitExpired
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+        if not int(getattr(e, "batch", 0) or 0):
+            lock = self.run_locks[k]
+            if cancel is None and deadline is None:
+                with lock:
+                    return fn(e)
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    wait = min(0.25, left)
+                else:
+                    wait = 0.25
+                if lock.acquire(timeout=wait):
+                    if cancel is not None and cancel.is_set():
+                        lock.release()
+                        raise ClientGone()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        lock.release()
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    break
+            try:
+                return fn(e)
+            finally:
+                lock.release()
+        return fn(e)
+
+    def sync_grammar_stops(self, stop_ids) -> bool:
+        if stop_ids:
+            self._grammar_stop_ids = tuple(sorted({int(i) for i in stop_ids}))
+        stops = self._grammar_stop_ids
+        if not stops:
+            return False
+        ok = True
+        for k, e in enumerate(self.engines):
+            if e.alive() and hasattr(e, "sync_grammar_stops"):
+                if not self._on_replica(k, lambda eng: eng.sync_grammar_stops(stops)):
+                    ok = False
+        return ok
+
+    def is_grammar_compiled(self, gid: str, stop_ids=None) -> bool:
+        stops = stop_ids if stop_ids else (self._grammar_stop_ids or None)
+        for e in self.engines:
+            if not e.alive():
+                continue
+            cached_fn = getattr(e, "is_grammar_compiled", None)
+            if cached_fn is not None and cached_fn(gid, stops):
+                return True
+        return False
+
+    def touch_compiled_grammar(self, gid: str) -> None:
+        for e in self.engines:
+            if not e.alive():
+                continue
+            touch_fn = getattr(e, "touch_compiled_grammar", None)
+            if touch_fn is not None:
+                touch_fn(gid)
+
+    def compile_grammar(self, gid: str, kind: str, strict: bool | int, schema_json: str,
+                        stop_ids=None, cancel=None, deadline=None):
+        if stop_ids:
+            self._grammar_stop_ids = tuple(sorted({int(i) for i in stop_ids}))
+        stops = stop_ids if stop_ids else (self._grammar_stop_ids or None)
+        # 1) Lock-free warm cache hit across any alive replica: never stall behind a busy replica 0
+        alive_idxs = [idx for idx, e in enumerate(self.engines) if e.alive()]
+        for idx in alive_idxs:
+            e = self.engines[idx]
+            cached_fn = getattr(e, "is_grammar_compiled", None)
+            if cached_fn is not None and cached_fn(gid, stops):
+                touch_fn = getattr(e, "touch_compiled_grammar", None)
+                if touch_fn is not None:
+                    touch_fn(gid)
+                return True, None, 0.0
+        # 2) Cold compile: prefer a batched or idle alive replica, else least-loaded alive replica
+        if alive_idxs:
+            with self.lock:
+                loads = {idx: self.inflight[idx] for idx in alive_idxs}
+
+            def _pick_key(idx: int):
+                e = self.engines[idx]
+                is_batch = int(getattr(e, "batch", 0) or 0) > 0
+                is_idle = loads[idx] == 0 and (is_batch or not self.run_locks[idx].locked())
+                return (0 if is_batch else (1 if is_idle else 2), loads[idx], idx)
+
+            k = min(alive_idxs, key=_pick_key)
+        else:
+            k = 0
+        e = self.engines[k]
+        if not hasattr(e, "compile_grammar"):
+            return False, "replica does not support grammar compilation", 0.0
+        return self._on_replica(
+            k,
+            lambda eng: self._call_child_compile(
+                eng, gid, kind, strict, schema_json,
+                stop_ids=stops, cancel=cancel, deadline=deadline,
+            ),
+            cancel=cancel,
+            deadline=deadline,
+        )
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
+        from serve.server import ClientGone, EngineDied, EngineNonFinite, QueueWaitExpired
+        from serve.server_parts.base import (
+            GRAMMAR_BAN_KEY,
+            GRAMMAR_KEY,
+            GRAMMAR_REPLAY_KEY,
+            GRAMMAR_SPEC_KEY,
+            GRAMMAR_TOOL_KEY,
+            GRAMMAR_TRIG_KEY,
+        )
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
@@ -576,6 +746,7 @@ class ReplicaEngine:
         _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
+        rlive = None
         gen = None
         native_before = None
         nonfinite = False
@@ -586,10 +757,88 @@ class ReplicaEngine:
             self.router.note(k, ids)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
-                while not lock.acquire(timeout=0.25):
-                    if cancel is not None and cancel.is_set():
-                        return
+                tracker = getattr(cancel, "_strata_progress", None)
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if cancel is not None and cancel.is_set():
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                got = lock.acquire(blocking=False)
+                if not got:
+                    run_waiting = self.__dict__.setdefault("run_waiting", [0] * len(self.engines))
+                    with self.lock:
+                        run_waiting[k] += 1
+                    try:
+                        beat = time.monotonic()
+                        if tracker is not None and tracker.mark_queued():
+                            yield None
+                        while not got:
+                            if cancel is not None and cancel.is_set():
+                                return
+                            left = deadline - time.monotonic() if deadline is not None else 0.25
+                            if deadline is not None and left <= 0:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            got = lock.acquire(timeout=min(0.25, left))
+                            if got:
+                                if cancel is not None and cancel.is_set():
+                                    lock.release()
+                                    return
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    lock.release()
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                break
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                    finally:
+                        with self.lock:
+                            run_waiting[k] = max(0, run_waiting[k] - 1)
                 held = True
+                if deadline is not None and cancel is not None:
+                    cancel._strata_queue_deadline = None
+                started = getattr(cancel, "_strata_queue_started", None)
+                if started is not None:
+                    started()
+                replica_live = self.__dict__.setdefault("replica_live", [None] * len(self.engines))
+                rlive = {
+                    "slot": 0, "state": "reading", "prefill_started": True,
+                    "prompt_tokens": len(ids), "prompt_total": len(ids),
+                    "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
+                    "generated": 0, "started": time.time(), "first_token": None,
+                }
+                replica_live[k] = rlive
+            grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
+            if isinstance(grammar_spec, tuple) and len(grammar_spec) == 4:
+                is_tool_gram = grammar_spec[1] == "structural_tag"
+                eng_info = getattr(e, "info", None) or {}
+                cap_ok = (hasattr(e, "compile_grammar") and eng_info.get("grammar") == 1
+                          and (not is_tool_gram or eng_info.get("grammar_tool") == 1))
+                strip_gram = (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY,
+                              GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY)
+                if not cap_ok:
+                    if is_tool_gram:
+                        print(f"[strata] tool-call grammar: replica {k} lacks grammar_tool; falling back to unconstrained",
+                              flush=True)
+                        sampling = {sk: sv for sk, sv in (sampling or {}).items() if sk not in strip_gram}
+                    else:
+                        raise EngineDied(f"replica {k} does not support constrained decoding")
+                else:
+                    try:
+                        ok, reason, _ = self._call_child_compile(
+                            e, *grammar_spec,
+                            stop_ids=self._grammar_stop_ids or None,
+                            cancel=cancel,
+                            deadline=getattr(cancel, "_strata_queue_deadline", None),
+                        )
+                    except ClientGone:
+                        return
+                    if not ok:
+                        if is_tool_gram:
+                            print(f"[strata] tool-call grammar: compile failed on replica {k} ({reason}); "
+                                  "falling back to unconstrained", flush=True)
+                            sampling = {sk: sv for sk, sv in (sampling or {}).items() if sk not in strip_gram}
+                        else:
+                            raise EngineDied(f"grammar compile failed on replica {k}: {reason}")
             native_before = e.last
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
@@ -598,6 +847,20 @@ class ReplicaEngine:
             for t in gen:
                 if t is not None:
                     produced.append(t)
+                    if rlive is not None:
+                        if rlive["first_token"] is None:
+                            rlive["state"] = "decoding"
+                            rlive["first_token"] = time.time()
+                        rlive["generated"] = len(produced)
+                elif rlive is not None and rlive["state"] == "reading":
+                    reused = int(getattr(e, "reused", 0) or 0)
+                    if rlive["initial_reused"] is None and reused > 0:
+                        rlive["initial_reused"] = reused
+                        rlive["prompt_reused"] = reused
+                    prog = getattr(e, "progress", None)
+                    if prog and len(prog) >= 2:
+                        rlive["prompt_read"] = max(rlive["prompt_read"], int(prog[0]))
+                        rlive["prompt_total"] = int(prog[1])
                 yield t
         except EngineNonFinite:
             nonfinite = True
@@ -622,6 +885,10 @@ class ReplicaEngine:
                     if gen is not None and e.last is not native_before:
                         self.tl.last = dict(e.last)
                 finally:
+                    if rlive is not None:
+                        replica_live = self.__dict__.get("replica_live")
+                        if replica_live is not None and k < len(replica_live) and replica_live[k] is rlive:
+                            replica_live[k] = None
                     if held:
                         self.run_locks[k].release()
                     with self.lock:

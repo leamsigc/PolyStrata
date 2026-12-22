@@ -1,12 +1,15 @@
-"""JSON response formats at the HTTP boundary: prompt once, validate before delivery.
+"""JSON response formats at the HTTP boundary: constrained decoding when the engine supports it,
+otherwise prompt once and validate before delivery.
 
-The native engine has no grammar decoder. Failed generations are errors, never
-silently retried or returned as successful structured output.
+Failed generations on the prompt-and-validate path are errors, never silently retried or returned as
+successful structured output.
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+import copy
+import hashlib
 import json
 import threading
 
@@ -28,6 +31,30 @@ class _ObjectError:
     message = "the answer is not a JSON object"
 
 
+class _FormatValidator:
+    """Thin wrapper carrying constrained-decoding grammar metadata alongside any inner validator
+    (_ObjectOnly, jsonschema validator, or _Repairing) without monkey-patching third-party instances."""
+
+    def __init__(self, inner, *, grammar_kind: str, grammar_schema: dict,
+                 grammar_schema_json: str, grammar_strict: bool, grammar_gid: str):
+        self.inner = inner
+        self.grammar_kind = grammar_kind
+        self.grammar_schema = grammar_schema
+        self.grammar_schema_json = grammar_schema_json
+        self.grammar_strict = grammar_strict
+        self.grammar_gid = grammar_gid
+
+    @property
+    def repair_escapes(self) -> bool:
+        return bool(getattr(self.inner, "repair_escapes", False))
+
+    def iter_errors(self, value):
+        return self.inner.iter_errors(value)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class _Repairing:
     """A validator that also tells validated_json to retry once, after a strict parse failed, with the backslashes that
     are not valid JSON escapes doubled (response_format "repair_latex_escapes": true, #2893)."""
@@ -38,6 +65,9 @@ class _Repairing:
 
     def iter_errors(self, value):
         return self.inner.iter_errors(value)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
 
 
 _HEX = "0123456789abcdefABCDEF"
@@ -130,6 +160,7 @@ def prepare_format(response_format, messages, with_tools=False):
         return messages, None
     if kind == "json_object":
         schema = {"type": "object"}
+        strict = False
         modules = None                 # the standard library is enough for "one JSON object"
     elif kind == "json_schema":
         spec = response_format.get("json_schema")
@@ -140,6 +171,7 @@ def prepare_format(response_format, messages, with_tools=False):
         if "strict" in spec and not isinstance(spec["strict"], bool):
             raise ValueError("response_format.json_schema.strict must be boolean")
         schema = spec["schema"]
+        strict = bool(spec.get("strict", False))
         if not _only_objects(schema, schema):
             raise ValueError("response_format schema must accept only JSON objects at its root "
                              "(type object, or anyOf/oneOf of object schemas)")
@@ -171,11 +203,21 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    grammar_gid = hashlib.sha256(f"{kind}:{int(strict)}:{schema_json}".encode("utf-8")).hexdigest()[:16]
+    validator = _FormatValidator(
+        validator,
+        grammar_kind=kind,
+        grammar_schema=schema,
+        grammar_schema_json=schema_json,
+        grammar_strict=strict,
+        grammar_gid=grammar_gid,
+    )
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
                  "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n" +
-                 json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+                 schema_json)
     if with_tools:
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
@@ -282,3 +324,156 @@ def validated_json(text, validator, finish):
         path = "/" + "/".join(str(part) for part in error.absolute_path)
         raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
     return canonical
+
+
+_STRIP_TOOL_SCHEMA_KEYS = frozenset({
+    "minLength", "maxLength", "format", "pattern",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "minItems", "maxItems", "uniqueItems",
+    "minProperties", "maxProperties",
+    "description", "title", "default", "examples",
+    "$schema", "$id", "$comment", "readOnly", "writeOnly", "deprecated",
+})
+_SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
+_SCHEMA_LIST_KEYS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+_SCHEMA_SINGLE_KEYS = frozenset({
+    "items", "additionalProperties", "additionalItems", "not", "if", "then", "else", "contains", "propertyNames",
+})
+_TOOL_WS_FORMAT = {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"}
+
+
+class _UnsupportedToolSchema(Exception):
+    pass
+
+
+def _sanitize_tool_param_schema(node):
+    """Deep-copy a tool parameter JSON Schema node, stripping keywords that cause XGrammar's
+    XMLToolCallingConverter to blow up compilation or lose `</parameter>` exclusion, and rejecting
+    remote `$ref` / `$dynamicRef` references."""
+    if not isinstance(node, dict):
+        return copy.deepcopy(node)
+    out = {}
+    for key, value in node.items():
+        if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
+            raise _UnsupportedToolSchema("remote schema reference")
+        if key in _STRIP_TOOL_SCHEMA_KEYS:
+            continue
+        if key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            out[key] = {
+                prop_name: _sanitize_tool_param_schema(prop_schema)
+                for prop_name, prop_schema in value.items()
+            }
+        elif key in _SCHEMA_LIST_KEYS and isinstance(value, list):
+            out[key] = [_sanitize_tool_param_schema(item) for item in value]
+        elif key in _SCHEMA_SINGLE_KEYS:
+            if isinstance(value, dict):
+                out[key] = _sanitize_tool_param_schema(value)
+            elif isinstance(value, list):
+                out[key] = [_sanitize_tool_param_schema(item) for item in value]
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key in ("enum", "const"):
+            out[key] = copy.deepcopy(value)
+        elif isinstance(value, dict):
+            out[key] = _sanitize_tool_param_schema(value)
+        elif isinstance(value, list):
+            out[key] = [
+                _sanitize_tool_param_schema(item) if isinstance(item, dict) else copy.deepcopy(item)
+                for item in value
+            ]
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def build_qwen_tool_call_structural_tag(tools) -> tuple[str, str] | None:
+    """Build an XGrammar `structural_tag` JSON payload constraining the body inside `<tool_call>...</tool_call>`
+    for Qwen XML tool calls (`<function=NAME>...</function>` with `qwen_xml_parameter`).
+
+    Returns `(gid, payload_json)` with deterministic SHA-256 prefix `gid`, or `None` if `tools` is empty
+    or contains an invalid tool name / unsupported remote schema reference.
+    """
+    if not isinstance(tools, list) or not tools:
+        return None
+    seen_names: set[str] = set()
+    tool_tags: list[dict] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            return None
+        name = tool.get("name")
+        if not isinstance(name, str) or not name or any(ch in name for ch in "<>\r\n"):
+            return None
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        raw_params = tool.get("parameters")
+        if raw_params is None and "input_schema" in tool:
+            raw_params = tool.get("input_schema")
+        if raw_params is None or raw_params == {}:
+            content_format = dict(_TOOL_WS_FORMAT)
+        else:
+            if not isinstance(raw_params, dict):
+                return None
+            try:
+                params = _sanitize_tool_param_schema(raw_params)
+            except _UnsupportedToolSchema:
+                return None
+            if "properties" in params and "type" not in params:
+                params["type"] = "object"
+            if (params.get("type") == "object"
+                    and not any(k in params for k in ("anyOf", "oneOf", "allOf", "patternProperties"))):
+                props = params.get("properties")
+                if isinstance(props, dict) and len(props) > 0:
+                    if "additionalProperties" not in params:
+                        params["additionalProperties"] = False
+                    req_keys = params.get("required")
+                    if isinstance(req_keys, list):
+                        params["required"] = [k for k in req_keys if isinstance(k, str) and k in props]
+                    content_format = {
+                        "type": "qwen_xml_parameter",
+                        "json_schema": params,
+                        "any_order": True,
+                        "max_whitespace_cnt": 16,
+                    }
+                elif (not props) and params.get("additionalProperties") in (None, False):
+                    content_format = dict(_TOOL_WS_FORMAT)
+                else:
+                    content_format = {
+                        "type": "qwen_xml_parameter",
+                        "json_schema": params,
+                        "any_order": True,
+                        "max_whitespace_cnt": 16,
+                    }
+            else:
+                content_format = {
+                    "type": "qwen_xml_parameter",
+                    "json_schema": params,
+                    "any_order": True,
+                    "max_whitespace_cnt": 16,
+                }
+        tool_tags.append({
+            "type": "tag",
+            "begin": f"<function={name}>",
+            "content": content_format,
+            "end": "</function>",
+        })
+    if not tool_tags:
+        return None
+    body = tool_tags[0] if len(tool_tags) == 1 else {"type": "or", "elements": tool_tags}
+    doc = {
+        "type": "structural_tag",
+        "format": {
+            "type": "sequence",
+            "elements": [
+                dict(_TOOL_WS_FORMAT),
+                body,
+                dict(_TOOL_WS_FORMAT),
+            ],
+        },
+    }
+    try:
+        payload = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+    gid = hashlib.sha256(f"structural_tag:0:{payload}".encode("utf-8")).hexdigest()[:16]
+    return gid, payload

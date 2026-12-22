@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from strata_control import paths
+from strata_control.childenv import windows_passthrough_kwargs
 
 ENV_GUARD = "STRATA_HANDOVER"
 ENV_OFF = "STRATA_NO_HANDOVER"
@@ -157,7 +158,9 @@ def maybe_hand_over(argv, environ=None, root=None, running=None, execv=None, run
             warn(f"strata: could not start the updated Control {version} ({exc.strerror or exc}); running {running} instead.")
         return None
     try:
-        return (run or subprocess.call)(command, env=env, cwd=os.getcwd())
+        return (run or subprocess.call)(
+            command, env=env, cwd=os.getcwd(), **windows_passthrough_kwargs()
+        )
     except KeyboardInterrupt:
         return 130
     except OSError as exc:

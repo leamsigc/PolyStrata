@@ -1,0 +1,92 @@
+{
+  "exe": "<POLYSTRATA_ROOT>/terminal/engine-poly/strata-poly.exe",
+  "args": [
+    "--model",
+    "<MODEL_DIR>/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
+    "--max-context",
+    "524288",
+    "--expert-profile",
+    "<POLYSTRATA_DATA>/packs/<MODEL_PACK>/expert-profile.txt",
+    "--conversation-cache-mib",
+    "auto",
+    "--basinkv",
+    "--vram-reserve-mib",
+    "960",
+    "--stage-ring",
+    "1",
+    "--stage-next",
+    "1"
+  ],
+  "args_written": [
+    "--model",
+    "<MODEL_DIR>/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
+    "--max-context",
+    "524288",
+    "--expert-profile",
+    "<POLYSTRATA_DATA>/packs/<MODEL_PACK>/expert-profile.txt",
+    "--conversation-cache-mib",
+    "auto",
+    "--basinkv",
+    "--vram-reserve-mib",
+    "960",
+    "--stage-ring",
+    "1",
+    "--stage-next",
+    "1"
+  ],
+  "user_args": [
+    "--window",
+    "3",
+    "--dmtp",
+    "<DMTP_DIR>",
+    "--dmtp-weights",
+    "q8",
+    "--draft-screen",
+    "--leviathan"
+  ],
+  "cwd": "<POLYSTRATA_ROOT>/terminal",
+  "tokenizer": "<POLYSTRATA_DATA>/packs/<MODEL_PACK>/tokenizer",
+  "model_name": "swift-qwen4-35b-a3b-q4_k_xl",
+  "display_name": "Swift-Qwen4-35B-A3B-Q4_K_XL",
+  "arch": "qwen4exp",
+  "log": "<POLYSTRATA_ROOT>/strata-qwen4-swift-qwen4-35b-a3b-q4_k_xl.log",
+  "lib_dirs": [
+    "<PYTHON_ENV>/Lib/site-packages/nvidia/cu13/bin/x86_64"
+  ],
+  "port": 8080,
+  "gpu": 0,
+  "gpus_asked": true,
+  "vision": {
+    "exe": "<POLYSTRATA_ROOT>/terminal/engine-poly/strata-vision.exe",
+    "mmproj": "<MODEL_DIR>/mmproj-BF16.gguf",
+    "model": "<MODEL_DIR>/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 18
+  },
+  "drafting": "mtp",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0
+  },
+  "path_redaction": {
+    "<POLYSTRATA_ROOT>": "PolyStrata installation root",
+    "<MODEL_DIR>": "model folder",
+    "<POLYSTRATA_DATA>": "PolyStrata data root",
+    "<MODEL_PACK>": "model pack folder",
+    "<DMTP_DIR>": "DMTP model folder",
+    "<PYTHON_ENV>": "Python environment root"
+  },
+  "provenance": "Sanitized from the launcher configuration supplied by the user. Absolute local paths were replaced with generic placeholders. The values in args, args_written, and user_args are preserved exactly; no arguments were appended from the separate engine log.",
+  "server_endpoint": "http://127.0.0.1:8080",
+  "capture_limitations": [
+    "The benchmark connected to an already-running HTTP server; its results JSON does not capture the live process argv.",
+    "The supplied launcher JSON does not include a --serve argument. Server availability on port 8080 is confirmed by the benchmark URL, but the exact process command line is not independently captured.",
+    "The detailed engine log available in this conversation belongs to a separate polystrata.py benchmark invocation; no flags or startup details from that log are merged into this configuration."
+  ]
+}

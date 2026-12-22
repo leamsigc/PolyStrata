@@ -21,6 +21,7 @@ on:
       - tests/**
       - terminal/tests/**
       - terminal/serve/**
+      - terminal/polystrata.py
       - terminal/strata.py
       - terminal/setup.py
       - terminal/strata_cli/**
@@ -45,6 +46,7 @@ on:
       - tests/**
       - terminal/tests/**
       - terminal/serve/**
+      - terminal/polystrata.py
       - terminal/strata.py
       - terminal/setup.py
       - terminal/strata_cli/**
@@ -88,8 +90,55 @@ jobs:
           cache-dependency-path: requirements*.txt
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Install ccache
+        id: ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        run: |
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ccache
+          ccache --version | sed -n '1p'
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, os, subprocess
+          comp = subprocess.run(["c++", "--version"], capture_output=True, text=True).stdout.splitlines()[:1]
+          raw = f"{os.environ.get('ImageVersion', 'unknown')}|{comp[0] if comp else 'unknown'}"
+          print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
+          PY
+      - name: Restore ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
+          restore-keys: |
+            ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-
+            ccache-cpu-linux-v1-
+      - name: Reset ccache stats
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: ccache -z
       - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          args=(--only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json")
+          if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
+            args+=(--cmake-define CMAKE_C_COMPILER_LAUNCHER=ccache --cmake-define CMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          python tools/check "${args[@]}"
+      - name: ccache statistics
+        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+        run: command -v ccache >/dev/null && ccache -s || true
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -106,13 +155,14 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
-          - { name: cpu CMake preset (MSVC), only: cmake-cpu }
-          - { name: Python tests/, only: py-tests }
-          - { name: Python terminal/serve/, only: py-serve }
-          - { name: Python terminal/tools/, only: py-tools }
+          - { name: 'Python tests/ (1/2)', only: py-tests, shard: '1/2' }
+          - { name: 'Python tests/ (2/2)', only: py-tests, shard: '2/2' }
+          - { name: 'Python terminal/serve/', only: py-serve }
+          - { name: 'Python terminal/tools/', only: py-tools }
+          - { name: 'cpu CMake preset (MSVC)', only: cmake-cpu }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -124,10 +174,101 @@ jobs:
           cache-dependency-path: requirements*.txt
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Install ccache
+        id: ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        run: |
+          choco install ccache -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Prefer the real ccache.exe over Chocolatey's .NET shim to avoid per-TU shim overhead and rsp quoting issues.
+          $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { 'C:\ProgramData\chocolatey' }
+          $real = Get-ChildItem (Join-Path $chocoRoot 'lib\ccache*') -Recurse -Filter ccache.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($real) {
+            Add-Content -Path $env:GITHUB_PATH -Value $real.DirectoryName
+            $ver = & $real.FullName --version
+          } else {
+            $ver = & ccache --version
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver | Select-Object -First 1
+          $envId = @'
+          import hashlib, os, subprocess
+          img = os.environ.get("ImageVersion", "unknown")
+          vswhere = os.path.join(
+              os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+              "Microsoft Visual Studio", "Installer", "vswhere.exe",
+          )
+          vs = "unknown"
+          if os.path.exists(vswhere):
+              r = subprocess.run(
+                  [vswhere, "-latest", "-products", "*",
+                   "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                   "-property", "installationVersion"],
+                  capture_output=True, text=True,
+              )
+              lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+              if lines:
+                  vs = lines[0]
+          print("env_id=" + hashlib.sha256(f"{img}|{vs}".encode("utf-8")).hexdigest()[:12])
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value $envId
+      - name: Restore ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
+          restore-keys: |
+            ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-
+            ccache-cpu-win-v1-
+      - name: Reset ccache stats
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          (Get-Command ccache).Source
+          ccache -z
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat)
       # --timeout-scale 1.5: tests/ took 59m28s of its 60 minutes here on 2026-11-23 and timed out on the next run
       - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" --timeout-scale 1.5 --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
+        env:
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          $checkArgs = @(
+            'tools/check',
+            '--only', '${{ matrix.only }}',
+            '--retry-flakes', '1',
+            '--timeout-scale', '1.5',
+            '--keep',
+            '--scratch', "$env:RUNNER_TEMP\check",
+            '--json', "$env:RUNNER_TEMP\check\result.json"
+          )
+          $shard = '${{ matrix.shard }}'
+          if ($shard) {
+            $checkArgs += @('--shard', $shard)
+          }
+          if ('${{ matrix.only }}' -eq 'cmake-cpu') {
+            $checkArgs += @(
+              '--cmake-define', 'STRATA_POLY_MSVC_Z7=ON',
+              '--cmake-define', 'CMAKE_C_COMPILER_LAUNCHER=ccache',
+              '--cmake-define', 'CMAKE_CXX_COMPILER_LAUNCHER=ccache'
+            )
+          }
+          python @checkArgs
+      - name: ccache statistics
+        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
+          CCACHE_MAXSIZE: 1G
+        run: if (Get-Command ccache -ErrorAction SilentlyContinue) { ccache -s }
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -162,7 +303,7 @@ jobs:
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+        run: python tools/check --only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

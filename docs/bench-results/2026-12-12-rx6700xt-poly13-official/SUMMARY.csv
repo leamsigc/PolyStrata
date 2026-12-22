@@ -1,0 +1,5 @@
+config,model_name,backend,experts_in_vram_load1,A_short_decode,A_3K_prefill,A_10K_prefill,A_31K_prompt_tokens,A_31K_prefill,A_31K_ttft_s,A_31K_decode,A_mtp_acceptance_median,B_chat_decode,B_4K_prompt,B_16K_prompt,B_agent_first_token_s,B_agent_decode,B_2clients_total,B_failed_requests,loads,loads_healthy,engine_requests
+qwen36-ud-q4_k_m,qwen3.6-35b-a3b-ud-q4_k_m,hip,4214,98.3,1070.5,1119.4,31757,883.9,36.6,72.8,0.853,100.30,1080.80,1158.40,4.17,89.70,54.81,0,7,7,58
+groot-q4_k_m,groot-19b-a3b-261023-q4_k_m,hip,4312,98.7,1824.9,1341.0,31757,966.9,33.6,82.2,0.762,88.10,1754.50,1286.80,3.50,89.70,52.34,0,7,7,58
+inkling-ud-q4_k_xl,inkling-2-mini-ud-q4_k_xl,hip,1697,45.0,556.0,532.2,30727,486.7,63.5,37.6,,45.10,580.40,561.90,7.66,43.10,33.25,0,7,7,58
+qwen4-ud-q4_k_xl,qwen4-35b-a3b-ud-q4_k_xl,hip,3509,63.6,874.3,1054.6,31769,1263.7,26.2,68.0,0.790,70.40,948.40,1278.20,4.38,74.50,45.26,0,7,7,58

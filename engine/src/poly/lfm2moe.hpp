@@ -27,6 +27,7 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override { return 1; }
+    bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
@@ -62,10 +63,10 @@ private:
         Dev probs_b_dev;
     };
 
-    void conv(Block& B, int n);
-    void attn(Block& B, int64_t pos, int n);
-    void attn_rows(Block& B, int n);
-    void dense_ffn(Block& B, int il, int n);
+    void conv(Block& B, int n, const void* xq_in, bool xq_is_half);
+    void attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half);
+    void dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
 
     std::vector<Block> blocks_;   ///< one a layer of layers_

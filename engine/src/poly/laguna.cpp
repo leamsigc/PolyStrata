@@ -37,7 +37,11 @@ float yarn_corr_dim(int n_dims, float n_ctx_orig, float n_rot, float base) {
 
 }  // namespace
 
-void Laguna::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
+void Laguna::begin_pass() {
+    blocks_.assign(layers_.size(), Block{});
+    n_swa_ = 0;
+    swa_wm_.clear();
+}
 
 void Laguna::load_geometry() {
     check_tu_abi("laguna");
@@ -206,6 +210,11 @@ void Laguna::load_layer(int il) {
 void Laguna::alloc_caches() {
     ring_ = window_ > 0 ? std::min(opt_.max_context, window_ + rows_) : 0;
     keep_ = std::min(window_, ring_);
+    int n_swa = 0;
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].swa) ++n_swa;
+    n_swa_ = n_swa;
+    swa_wm_.ensure(std::max<int>({opt_.batch + 1, bound_ + 1, 1}));
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const size_t row = (size_t) n_kv_ * head_dim_;
     const size_t scale_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);   // a Q8_0 block's scale
@@ -369,6 +378,30 @@ size_t Laguna::extra_bytes() const {
     return layers * 2 * (size_t) keep_ * (code_row + scale_row);
 }
 
+void Laguna::save_ring(const Block& B, int64_t pos, uint8_t*& dst) {
+    const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
+    const size_t code_row = (size_t) n_kv_ * head_dim_ * (q8 ? 1 : sizeof(uint16_t));
+    const size_t scale_row = q8 ? (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t) : 0;
+    auto copy_ring = [&](const uint8_t* cache, size_t one_row) {
+        std::memset(dst, 0, (size_t) keep_ * one_row);   // the places of positions before the sequence's start
+        window_runs(pos, [&](size_t slot, size_t at, size_t m) {
+            ck(cudaMemcpyAsync(dst + slot * one_row, cache + at * one_row, m * one_row, cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "save state");
+        });
+        dst += (size_t) keep_ * one_row;
+    };
+    if (q8) {
+        copy_ring((const uint8_t*) B.k_codes, code_row);
+        copy_ring((const uint8_t*) B.k_scales, scale_row);
+        copy_ring((const uint8_t*) B.v_codes, code_row);
+        copy_ring((const uint8_t*) B.v_scales, scale_row);
+        return;
+    }
+    copy_ring((const uint8_t*) B.keys, code_row);
+    copy_ring((const uint8_t*) B.vals, code_row);
+}
+
 // A window layer's rows, behind the window layers before it (there is no recurrent state).
 void Laguna::save_layer(int il, int64_t pos, uint8_t* dst) {
     if (!blocks_[(size_t) il].swa) return;
@@ -379,37 +412,51 @@ void Laguna::save_layer(int il, int64_t pos, uint8_t* dst) {
     dst += state_n_ * sizeof(float);
     for (int j = 0; j < il; ++j)
         if (blocks_[(size_t) j].swa) dst += whole;
-    const Block& B = blocks_[(size_t) il];
-    auto save_ring = [&](const uint8_t* cache, size_t one_row) {
-        std::memset(dst, 0, (size_t) keep_ * one_row);   // the places of positions before the sequence's start
-        window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-            ck(cudaMemcpyAsync(dst + slot * one_row, cache + at * one_row, m * one_row, cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "save state");
-        });
-        dst += (size_t) keep_ * one_row;
-    };
-    if (q8) {
-        save_ring((const uint8_t*) B.k_codes, code_row);
-        save_ring((const uint8_t*) B.k_scales, scale_row);
-        save_ring((const uint8_t*) B.v_codes, code_row);
-        save_ring((const uint8_t*) B.v_scales, scale_row);
-        return;
-    }
-    save_ring((const uint8_t*) B.keys, code_row);
-    save_ring((const uint8_t*) B.vals, code_row);
+    save_ring(blocks_[(size_t) il], pos, dst);
 }
 
-void Laguna::load_extra(const uint8_t* src, int64_t pos) {
+// The window layers' rows alone, as restore_extra_only() / load_extra() read them back: what burst_window() saves
+// before a burst and puts back when not all guesses are accepted.
+void Laguna::save_extra_only(uint8_t* dst) {
+    if (!dst || n_swa_ <= 0 || keep_ <= 0) return;
+    for (const Block& B : blocks_)
+        if (B.swa) save_ring(B, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Laguna::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
+int64_t Laguna::live_trim_floor() const {
+    int64_t local = INT64_MAX;
+    if (state_n_ == 0 && !draft_) {
+        local = (ring_ <= 0 || n_swa_ <= 0) ? (card_state_bytes() == 0 ? 0 : INT64_MAX)
+                                            : swa_wm_.floor(bound_, keep_);
+    }
+    return next_ ? std::max(local, next_->live_trim_floor()) : local;
+}
+
+void Laguna::on_reset() { swa_wm_.reset(bound_); }
+
+void Laguna::on_copy_seq(int from, int to) { swa_wm_.copy(to, from); }
+
+void Laguna::on_seq_write(int seq, int64_t end_pos) {
+    if (n_swa_ > 0) swa_wm_.note_write(seq, end_pos, ring_);
+}
+
+void Laguna::restore_extra_only(const uint8_t* src, int64_t pos) {
+    if (!src) return;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const size_t code_row = (size_t) n_kv_ * head_dim_ * (q8 ? 1 : sizeof(uint16_t));
     const size_t scale_row = q8 ? (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t) : 0;
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         auto load_ring = [&](uint8_t* cache, size_t one_row) {
             window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-                ck(cudaMemcpy(cache + at * one_row, src + slot * one_row, m * one_row, cudaMemcpyHostToDevice),
-                   "load state");
+                h2d(cache + at * one_row, src + slot * one_row, m * one_row);
+                copied = true;
             });
             src += (size_t) keep_ * one_row;
         };
@@ -423,6 +470,19 @@ void Laguna::load_extra(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, code_row);
         load_ring((uint8_t*) B.vals, code_row);
     }
+    if (copied) sync_st("load state");
+}
+
+void Laguna::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ <= 0 || n_swa_ <= 0) return;
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        return;
+    }
+    restore_extra_only(src, pos);
+    if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }
 
 // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
@@ -604,7 +664,7 @@ void Laguna::route(int il, const float* logits, int32_t, int* ids, float* w, flo
 
 bool Laguna::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 

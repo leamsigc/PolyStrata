@@ -1,0 +1,2 @@
+failures: 0
+No load failed, no stop rule fired, every tool exited 0. Nothing was rerun.

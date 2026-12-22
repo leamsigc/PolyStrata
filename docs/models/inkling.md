@@ -320,7 +320,7 @@ RX 9060 XT on Linux ([#309](https://github.com/simplexai-labs/PolyStrata/issues/
 
 Not run yet: `--expert-gpu` on two cards (built but not run), `--layer-split`
 on two unequal cards (below; it has run on two RTX 2070 Super), UD-Q4_K_XL on the 8 GB card and UD-Q4_K_XL on a Mac.
-Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA or Apple Silicon Metal) or on the CPU (`--vision cpu`).
+Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA, AMD HIP on Linux, or Apple Silicon Metal) or on the CPU (`--vision cpu`). On an AMD card on Linux pictures are opt-in: without `--vision` the model answers in text as before, and with `--vision gpu` (or `cpu`) setup builds the picture readers beside strata-poly (`tools/vision`: the HIP reader, and the CPU reader to fall back on), as for the own-path families. Measured on an RX 7900 XTX (gfx1100, ROCm 7 wheels, Linux): the HIP reader matched the CPU reader on three pictures (`compare_towers.py`: global cosine 0.999998, smallest per-token cosine 0.99973) in 0.26-0.40 s a picture against 2.1-3.2 s on the CPU, took 791 MiB of VRAM at 1,024 image tokens, and the model described an illustration and a Blender render correctly through the server (6-8 s a request). The Windows HIP build has no picture reader beside strata-poly yet.
 Setup downloads the DFlash2 drafter (`Inkling-2-Mini-DFlash2-mix.safetensors`, 0.55 GB) and enables `--draft-model` by default on
 a Mac or an NVIDIA card that holds all of the model's experts (`--no-draft` or `--mtp off` at setup leaves it off; on a
 card that holds only part of the experts it stays off by default so it does not crowd out cached experts, and `--mtp on`
@@ -328,6 +328,32 @@ opts in; it is also left off on AMD, with `--layer-split`, and when `"parallel"`
 are opt-in on NVIDIA cards and Apple Silicon Macs (up to 16 slots), not with the draft file, not with `--layer-split` and not on AMD. With
 `--tail-skip` (setup's small-card flags) a chat's answer can then depend on the other chats writing at the same time. Its
 license is Apache 2.0.
+
+**Testing the multi-row doorbell.** By default the host schedules missing experts for parallel Inkling 2
+requests. Leave this setting alone for normal use. To test GPU scheduling, set
+`STRATA_POLY_INKLING_BELL_MULTI=1` before loading the model. It applies to independent decode rows
+with some experts outside GPU memory. Prompts and draft checks keep their existing paths.
+The single-token doorbell keeps its own settings.
+
+* On NVIDIA all picks must fit both the device scratch space and the doorbell.
+  With `--defer-rank` they must fit one mailbox (128 picks).
+  The multi-row path still needs checks on NVIDIA hardware.
+* On a Mac, use Metal optimization. The usual limits are at least 12 workers and at least 10% of
+  experts cached. The regression test uses `STRATA_METAL_BELL_FORCE=1` to exercise the path on smaller
+  Macs. With `--defer-rank`, Metal keeps the host scheduler so each sequence gets its own
+  convolution update from the previous pass.
+* Use FP16 or FP8 KV and unpruned routing without cache or consensus bias. Draft models, secondary
+  expert cards, split layers, AMD and Intel Arc are outside this test. With a bounded read pool, `STRATA_POLY_BELL=nopool`
+  turns off the doorbell for both single and parallel requests. `STRATA_POLY_BELL_MULTI=0` turns off
+  the multi-row test with or without a pool. `STRATA_POLY_BELL=0` turns off the doorbell for all requests.
+
+On a 16 GB Apple M4 with macOS 15.7.4, `poly_inkling2_bell_test` ran a small generated looped
+model (IQ3_S and IQ4_NL experts, FP16 KV, 8 or 10 of 24 experts cached). With four workers and
+the doorbell forced on, two and three rows matched solo and host decode. The largest logit
+difference was 0 (limit 0.00001) and all six greedy tokens matched per slot. With 10 experts
+cached, two rows and no deferral or read pool, those six steps took 30.85 ms with the doorbell
+and 28.56 ms with the default scheduler (medians of three runs, including graph recording).
+This small test gives no reason to turn the doorbell on by default.
 
 **DFlash2 and DSpark drafters (`--draft-model`).** `strata-poly` runs DFlash2 drafters on both CUDA and Metal from either
 SafeTensors (`Inkling-2-Mini-DFlash2-mix.safetensors` with mixed I8/NVFP4 weights, or raw BF16 `model.safetensors`) or GGUF
@@ -441,10 +467,10 @@ On a card that holds only part of the experts, the engine fills the expert cache
 used most (`--expert-profile`, a file of `layer expert count` lines that the engine adds to as it routes). Setup copies a
 profile into the pack the first time it prepares one, and for Inkling 2 Mini there was none, so a new install began
 with a cache chosen by no counts and learned its profile from the first answers. `terminal/data/expert-profile-inkling-mini.txt`
-is now that first profile.
+now supplies that first profile. Its counts blend 65% Linger training traffic and 35% generic traffic.
 
-It was made on the Q4_K_XL file: 29 windows of 1,100 tokens, each read as a prompt with 96 tokens then written, from this
-repository's own files, of different kinds: its English documentation (8 windows), CUDA and C++ sources (8), Python (4), the
+The measurements below used the original generic profile. The Q4_K_XL model read 29 windows of 1,100 tokens and wrote
+96 tokens after each. The windows covered English documentation (8 windows), CUDA and C++ sources (8), Python (4), the
 README in seven other languages (6) and JSON data (3), 13.3 million picks in all. The files the measurements below read
 are not among them: `docs/models/inkling.md`, `terminal/strata_control/`, the web pages of `terminal/` and the C++ of the
 engine's `poly` directory.

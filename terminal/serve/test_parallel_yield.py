@@ -567,7 +567,995 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(res["r"]["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
 
+    def test_long_prompt_does_not_yield_to_heavy_waiter_or_lose_progress_on_concurrent_arrival(self):
+        """A long prompt must not BYIELD to a heavy waiter (> 2048 tokens), and a concurrent arrival
+        entering generate_batched() must not clobber the active ctl owner's progress or reused count."""
+        source = tp.FAKE_BATCH.replace("READY 4096 stop", "READY 16384 stop", 1)
+        source = source.replace("CH = 32", "CH = 64", 1)
+        anchor = "        given = None\n"
+        self.assertEqual(source.count(anchor), 1)
+        source = source.replace(
+            anchor,
+            '        if REUSE:\n            print(f"RESUME {reused(ids)}", flush=True)\n' + anchor,
+            1,
+        )
+        with mock.patch.object(tp, "FAKE_BATCH", source):
+            self.start(2, reuse=True)
+        e = self.engine
+        orig_shorter = e._shorter_waiting
+        observed_leg1 = []
+        observed_all = []
 
+        def tracked_shorter(plen, live=None):
+            with e.slot_cv:
+                waiters = [w[0] for w in e.wait_lens]
+            res = orig_shorter(plen, live=live)
+            if plen > 9000 and waiters:
+                rec = (e.progress, e.reused, res, waiters)
+                observed_all.append(rec)
+                if not (isinstance(live, dict) and live.get("generated")):
+                    observed_leg1.append(rec)
+            return res
+
+        long_q = "long " * 2000   # ~10,000 tokens
+        waiter_q = "wait " * 500  # ~2,500 tokens (> YIELD_WAITER_MAX_TOKENS)
+        replies, errors = {}, []
+
+        def run_req(name, text):
+            try:
+                replies[name] = self.chat(text, max_tokens=32)["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append((name, repr(exc)))
+
+        with mock.patch.object(e, "_shorter_waiting", side_effect=tracked_shorter):
+            t_long = threading.Thread(target=run_req, args=("long", long_q))
+            t_long.start()
+            deadline = time.time() + 10.0
+            while time.time() < deadline and (e.progress is None or e.reused != 3):
+                time.sleep(0.005)
+            before_prog = e.progress
+            self.assertIsNotNone(before_prog, "active long prefill never reported PP")
+            self.assertEqual(e.reused, 3, "active long prefill never reported RESUME")
+
+            t_wait = threading.Thread(target=run_req, args=("waiter", waiter_q))
+            t_wait.start()
+            t_long.join(30)
+            t_wait.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_long.is_alive())
+        self.assertFalse(t_wait.is_alive())
+        self.assertEqual(replies, {"long": "ok, done.", "waiter": "ok, done."})
+        self.assertTrue(observed_leg1, "heavy waiter never overlapped active long prefill")
+        for prog, reused, yielded, waiters in observed_leg1:
+            self.assertIsNotNone(prog, "concurrent arrival clobbered active prefill progress")
+            self.assertGreaterEqual(prog[0], before_prog[0], (prog, before_prog))
+            self.assertEqual(reused, 3, "concurrent arrival clobbered active prefill reused count")
+            self.assertFalse(yielded, (prog, reused, waiters))
+        for prog, reused, yielded, waiters in observed_all:
+            self.assertFalse(yielded, (prog, reused, waiters))
+        log = self.log.read_text().splitlines()
+        self.assertFalse(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_bgen_admission_does_not_yield_to_heavy_waiter_or_lose_progress_on_concurrent_arrival(self):
+        """With a background slot decoding, BGEN admission's ask() must not lose progress/reused on concurrent
+        arrival and must not BYIELD to a heavy (> 2048 tokens) waiter."""
+        source = tp.FAKE_BATCH.replace("READY 4096 stop", "READY 16384 stop", 1)
+        source = source.replace("CH = 32", "CH = 64", 1)
+        anchor = "        given = None\n"
+        self.assertEqual(source.count(anchor), 1)
+        source = source.replace(
+            anchor,
+            '        if REUSE:\n            print(f"RESUME {reused(ids)}", flush=True)\n' + anchor,
+            1,
+        )
+        with mock.patch.object(tp, "FAKE_BATCH", source):
+            self.start(3, reuse=True)
+        e = self.engine
+        orig_shorter = e._shorter_waiting
+        observed_bgen = []
+
+        def tracked_shorter(plen, live=None):
+            with e.slot_cv:
+                waiters = [w[0] for w in e.wait_lens]
+            res = orig_shorter(plen, live=live)
+            if plen > 9000 and waiters and isinstance(live, dict) and not live.get("generated"):
+                observed_bgen.append((e.progress, e.reused, res, waiters))
+            return res
+
+        long_q = "long " * 2000   # ~10,000 tokens
+        waiter_q = "wait " * 500  # ~2,500 tokens (> YIELD_WAITER_MAX_TOKENS)
+        replies, errors = {}, []
+
+        def run_req(name, text, max_tokens=32):
+            try:
+                replies[name] = self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append((name, repr(exc)))
+
+        with mock.patch.object(e, "_shorter_waiting", side_effect=tracked_shorter):
+            t_bg = threading.Thread(target=run_req, args=("bg", "LONGREPLY background", 60))
+            t_bg.start()
+            time.sleep(0.05)
+
+            t_long = threading.Thread(target=run_req, args=("long", long_q, 32))
+            t_long.start()
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                in_bgen = any(
+                    isinstance(s, dict) and s.get("prompt_tokens", 0) > 9000 and s.get("state") == "reading"
+                    for s in e.slot_live
+                )
+                if in_bgen and e.progress is not None and e.progress[1] > 9000 and e.reused == 3:
+                    break
+                time.sleep(0.005)
+            before_prog = e.progress
+            self.assertIsNotNone(before_prog, "active BGEN long prefill never reported PP")
+            self.assertGreater(before_prog[1], 9000, before_prog)
+            self.assertEqual(e.reused, 3, "active BGEN long prefill never reported RESUME")
+
+            t_wait = threading.Thread(target=run_req, args=("waiter", waiter_q, 32))
+            t_wait.start()
+            t_long.join(30)
+            t_wait.join(30)
+            t_bg.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_bg.is_alive() or t_long.is_alive() or t_wait.is_alive())
+        self.assertEqual(replies["long"], "ok, done.")
+        self.assertEqual(replies["waiter"], "ok, done.")
+        self.assertTrue(observed_bgen, "heavy waiter never overlapped active BGEN prefill")
+        for prog, reused, yielded, waiters in observed_bgen:
+            self.assertIsNotNone(prog, "concurrent arrival clobbered active BGEN progress")
+            self.assertGreaterEqual(prog[0], before_prog[0], (prog, before_prog))
+            self.assertEqual(reused, 3, "concurrent arrival clobbered active BGEN reused count")
+            self.assertFalse(yielded, (prog, reused, waiters))
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("BGEN ") and int(x.split()[2]) > 9000 for x in log), log)
+        self.assertFalse(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_bgen_yield_without_trailing_pp_or_resume_prevents_redundant_leg2_yield(self):
+        """A BGEN leg that yields near completion without a trailing PP or RESUME must preserve both
+        YIELDED prompt_read and DONE reused into leg 2 so a new short waiter cannot trigger a second BYIELD."""
+        source = tp.FAKE_BATCH.replace("READY 4096 stop", "READY 8192 stop", 1)
+        source = source.replace("slot_ids = {}", "slot_ids = {}\nyielded_slots = set()", 1)
+        old_loop = """        given = None
+        for q in range(CH, len(ids) - 1, CH):"""
+        self.assertEqual(source.count(old_loop), 1)
+        patched_loop = """        given = None
+        if slot is not None and len(ids) > 2500:
+            if slot not in yielded_slots:
+                print(f"PP 640 {len(ids)} 1 1", flush=True)
+                deadline_y = time.time() + 10.0
+                while time.time() < deadline_y and given is None:
+                    try:
+                        l2 = lines.get(timeout=0.02)
+                    except queue.Empty:
+                        continue
+                    if l2 and l2.startswith("BYIELD "):
+                        ys = int(l2.split()[1])
+                        if ys == slot:
+                            given = (ys, len(ids) - 200)
+                    elif l2 == "STOP":
+                        stop.set()
+                        break
+                    elif l2:
+                        lines.put(l2)
+                if given:
+                    yielded_slots.add(slot)
+            else:
+                # Quiet window > 0.5s with no PP so _control()'s on_quiet=ask runs while short2 waits.
+                quiet_until = time.time() + 0.75
+                while time.time() < quiet_until and given is None:
+                    try:
+                        l2 = lines.get(timeout=0.02)
+                    except queue.Empty:
+                        continue
+                    if l2 and l2.startswith("BYIELD "):
+                        ys = int(l2.split()[1])
+                        if ys == slot:
+                            given = (ys, len(ids) - 100)
+                    elif l2 == "STOP":
+                        stop.set()
+                        break
+                    elif l2:
+                        lines.put(l2)
+        for q in ([] if (slot is not None and len(ids) > 2500) else range(CH, len(ids) - 1, CH)):"""
+        source = source.replace(old_loop, patched_loop, 1)
+        with mock.patch.object(tp, "FAKE_BATCH", source):
+            self.start(3, reuse=True)
+        e = self.engine
+        orig_shorter = e._shorter_waiting
+        orig_send_gen = e._send_gen
+        leg2_checks = []
+        leg2_bgen_sent = threading.Event()
+        long_bgens = 0
+
+        def tracked_send_gen(cmd, max_new, keys, prompt, *args, **kwargs):
+            nonlocal long_bgens
+            if cmd == "BGEN" and len(prompt) > 2500:
+                long_bgens += 1
+                if long_bgens == 2:
+                    leg2_bgen_sent.set()
+            return orig_send_gen(cmd, max_new, keys, prompt, *args, **kwargs)
+
+        def tracked_shorter(plen, live=None):
+            with e.slot_cv:
+                waiters = [w[0] for w in e.wait_lens]
+            res = orig_shorter(plen, live=live)
+            if plen > 2500 and leg2_bgen_sent.is_set() and waiters:
+                leg2_checks.append((
+                    live.get("prompt_read") if isinstance(live, dict) else None,
+                    live.get("initial_reused") if isinstance(live, dict) else None,
+                    e._remaining_unread(plen, live=live),
+                    res,
+                    waiters,
+                ))
+            return res
+
+        long_q = "long " * 600  # ~3,037 tokens
+        replies, errors = {}, []
+
+        def run_req(name, text, max_tokens=60):
+            try:
+                replies[name] = self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append((name, repr(exc)))
+
+        with mock.patch.object(e, "_send_gen", side_effect=tracked_send_gen), \
+                mock.patch.object(e, "_shorter_waiting", side_effect=tracked_shorter):
+            t_bg = threading.Thread(target=run_req, args=("bg", "LONGREPLY background", 120))
+            t_bg.start()
+            time.sleep(0.05)
+
+            t_long = threading.Thread(target=run_req, args=("long", long_q, 32))
+            t_long.start()
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if any(isinstance(s, dict) and s.get("prompt_tokens", 0) > 2500 and s.get("state") == "reading"
+                       for s in e.slot_live):
+                    break
+                time.sleep(0.005)
+
+            # Short waiter 1 causes leg 1 to BYIELD at len(ids) - 200 (no trailing PP, no RESUME).
+            t_short1 = threading.Thread(target=run_req, args=("short1", "short1", 16))
+            t_short1.start()
+
+            # As soon as leg 2 sends its BGEN, queue short waiter 2 during leg 2's 0.75s quiet pre-PP window.
+            self.assertTrue(leg2_bgen_sent.wait(timeout=10.0), "leg 2 BGEN never started after leg 1 BYIELD")
+            t_short2 = threading.Thread(target=run_req, args=("short2", "short2", 16))
+            t_short2.start()
+
+            t_long.join(30)
+            t_short1.join(30)
+            t_short2.join(30)
+            t_bg.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_bg.is_alive() or t_long.is_alive() or t_short1.is_alive() or t_short2.is_alive())
+        self.assertEqual(replies["long"], "ok, done.")
+        self.assertEqual(replies["short1"], "ok, done.")
+        self.assertEqual(replies["short2"], "ok, done.")
+        self.assertTrue(leg2_checks, "leg 2 on_quiet ask() never ran while short2 waited")
+        for prompt_read, init_reused, rem_pair, yielded, waiters in leg2_checks:
+            self.assertGreater(prompt_read, 2500, leg2_checks)
+            self.assertEqual(init_reused, 3, "DONE reused was not backfilled into leg 2 initial_reused")
+            self.assertEqual(rem_pair[0], 200, rem_pair)
+            self.assertFalse(yielded, (prompt_read, init_reused, rem_pair, waiters))
+        yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+        self.assertEqual(len(yields), 1, yields)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_solo_promotion_into_bgen_never_yields_in_ask(self):
+        """A solo request that already emitted output tokens (out non-empty) promoted into BGEN must
+        never call _shorter_waiting or send BYIELD in ask() even while a tiny request waits."""
+        self.start(2, slot_cache=True)
+        e = self.engine
+        orig_shorter = e._shorter_waiting
+        orig_send_for = e._send_for
+        shorter_with_output = []
+        byields_sent = []
+
+        def tracked_shorter(plen, live=None):
+            if isinstance(live, dict) and live.get("generated"):
+                shorter_with_output.append((plen, dict(live)))
+            return orig_shorter(plen, live=live)
+
+        def tracked_send_for(born, line):
+            if isinstance(line, str) and line.startswith("BYIELD "):
+                byields_sent.append(line)
+            return orig_send_for(born, line)
+
+        long_solo = "LONGREPLY " + "pad " * 600  # ~2,440 tokens; exceeds 512 min remaining
+        replies, errors = {}, []
+
+        def run_req(name, text, max_tokens=200):
+            try:
+                replies[name] = self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append((name, repr(exc)))
+
+        with mock.patch.object(e, "_shorter_waiting", side_effect=tracked_shorter), \
+                mock.patch.object(e, "_send_for", side_effect=tracked_send_for):
+            t_long = threading.Thread(target=run_req, args=("long", long_solo, 200))
+            t_long.start()
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                sl = e._solo_live
+                if isinstance(sl, dict) and sl.get("generated", 0) >= 2:
+                    break
+                time.sleep(0.01)
+            self.assertIsNotNone(e._solo_live)
+            self.assertGreaterEqual(e._solo_live.get("generated", 0), 2)
+
+            # Arrival stops solo decoding and forces promotion to BGEN while "short" waits on ctl.
+            replies["short"] = self.chat("short", max_tokens=32)["choices"][0]["message"]["content"]
+            t_long.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_long.is_alive())
+        self.assertEqual(replies["short"], "ok, done.")
+        self.assertEqual(replies["long"], "ok, " + "la " * 15 + "done.")
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("BGEN ") and int(x.split()[2]) > 2400 for x in log), log)
+        self.assertEqual(shorter_with_output, [], "ask() consulted _shorter_waiting on a continuation with out")
+        self.assertEqual(byields_sent, [], "spurious BYIELD sent during solo->BGEN promotion")
+        self.assertFalse(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_quantum_resume_registers_short_waiter_and_preempts_long_cold_prefill(self):
+        """Under max_active_decode=2 and decode_quantum=8, a >2048-token streaming conversation resuming
+        decode (out non-empty) registers plen=1 in wait_lens and preempts a long cold prefill."""
+        source = tp.FAKE_BATCH.replace("READY 4096 stop", "READY 16384 stop", 1)
+        source = source.replace("CH = 32", "CH = 128", 1)
+        old_loop = "        for q in range(CH, len(ids) - 1, CH):"
+        self.assertEqual(source.count(old_loop), 1)
+        # Real engine reuses the slot's cached KV on quantum resume; only cold prefills run the chunk loop.
+        source = source.replace(
+            old_loop,
+            "        for q in ([] if continued(ids)[1] else range(CH, len(ids) - 1, CH)):",
+            1,
+        )
+        with mock.patch.object(tp, "FAKE_BATCH", source):
+            self.start(4, reuse=True, more=("--partial-cached",))
+        e = self.engine
+        e.max_active_decode = tp.server.parse_max_active_decode(2)
+        e.decode_quantum = tp.server.parse_decode_quantum(8)
+
+        orig_take = e._take_control
+        resume_plens = []
+
+        def tracked_take(cancel, plen, after_epoch=None, new=False, prompt=None):
+            if not new and after_epoch is None:
+                resume_plens.append(plen)
+            return (yield from orig_take(cancel, plen, after_epoch=after_epoch, new=new, prompt=prompt))
+
+        want_long = "ok, " + "la " * 15 + "done."
+        # All three streaming prompts exceed YIELD_WAITER_MAX_TOKENS (2048).
+        convs = [f"conv{i} " + f"{chr(ord('a') + i)} " * 1150 + " LONGREPLY" for i in range(3)]
+        cold_q = "cold " * 2000  # ~10,000-token cold prefill
+        replies, errors = {}, []
+
+        def run_req(name, text, max_tokens=64):
+            try:
+                replies[name] = self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append((name, repr(exc)))
+
+        with mock.patch.object(e, "_take_control", side_effect=tracked_take):
+            conv_threads = [threading.Thread(target=run_req, args=(f"c{i}", p, 64)) for i, p in enumerate(convs)]
+            for th in conv_threads:
+                th.start()
+            # Wait until all 3 streaming conversations have produced output tokens and are time-slicing.
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                streaming = sum(
+                    1 for s in e.slot_live
+                    if isinstance(s, dict) and s.get("prompt_tokens", 0) > 2048 and s.get("generated", 0) >= 1
+                )
+                if streaming >= 3:
+                    break
+                time.sleep(0.01)
+            self.assertGreaterEqual(
+                sum(1 for s in e.slot_live if isinstance(s, dict) and s.get("generated", 0) >= 1),
+                2,
+                e.slot_live,
+            )
+
+            t_cold = threading.Thread(target=run_req, args=("cold", cold_q, 32))
+            t_cold.start()
+            t_cold.join(30)
+            for th in conv_threads:
+                th.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_cold.is_alive() or any(th.is_alive() for th in conv_threads))
+        for i in range(3):
+            self.assertEqual(replies[f"c{i}"], want_long)
+        self.assertEqual(replies["cold"], "ok, done.")
+        self.assertIn(1, resume_plens, f"quantum resume did not register plen=1: {resume_plens}")
+        log = self.log.read_text().splitlines()
+        self.assertTrue(
+            any(x.startswith("YIELD ") for x in log),
+            f"long cold prefill did not yield to >2048-token streaming continuation: {log}",
+        )
+        self.assertFalse(any(e.slot_busy))
+        self.assertEqual(e.active_decode_slots, set())
+        self.assertEqual(e.slot_paused, set())
+
+    def test_cached_multiturn_foreground_preempts_long_background_prefill(self):
+        """A multi-turn foreground prompt (> 2048 total tokens, but ~50 unread after Turn 1) must record its
+        cached sequence, estimate low unread tokens in wait_lens, and BYIELD a long background prefill."""
+        source = tp.FAKE_BATCH.replace("READY 4096 stop", "READY 16384 stop", 1)
+        source = source.replace("CH = 32", "CH = 64", 1)
+        source = source.replace("slot_ids = {}", "slot_ids = {}\nrecent_prompt = []", 1)
+        old_loop = "        for q in range(CH, len(ids) - 1, CH):"
+        self.assertEqual(source.count(old_loop), 1)
+        patched_loop = (
+            "        lcp_prev = 0\n"
+            "        if recent_prompt:\n"
+            "            lim = min(len(recent_prompt), len(iids))\n"
+            "            while lcp_prev < lim and recent_prompt[lcp_prev] == iids[lcp_prev]:\n"
+            "                lcp_prev += 1\n"
+            "        start_q = lcp_prev + CH if lcp_prev >= 1000 else CH\n"
+            "        for q in range(start_q, len(ids) - 1, CH):"
+        )
+        source = source.replace(old_loop, patched_loop, 1)
+        done_anchor = '        if slot is not None:\n            cont = fin == "length" and max_new > 1'
+        self.assertEqual(source.count(done_anchor), 1)
+        source = source.replace(
+            done_anchor,
+            "        if len(iids) >= 1000:\n            recent_prompt = list(iids)\n" + done_anchor,
+            1,
+        )
+        with mock.patch.object(tp, "FAKE_BATCH", source):
+            self.start(2, reuse=True, more=("--pp-every", "16"))
+        e = self.engine
+
+        def post_messages(messages, max_tokens=32):
+            body = {"messages": messages, "max_tokens": max_tokens, "reasoning_effort": "none"}
+            req = urllib.request.Request(
+                self.base + "/v1/chat/completions",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode())
+
+        fg_body = "foreground context " * 195  # ~3,740 tokens (> YIELD_WAITER_MAX_TOKENS)
+        turn1 = post_messages([{"role": "user", "content": fg_body}], max_tokens=32)
+        self.assertEqual(turn1["choices"][0]["message"]["content"], "ok, done.")
+        self.assertTrue(e._recent_seqs, "Turn 1 solo request was not recorded in _recent_seqs")
+
+        bg_text = "background document " * 335  # ~6,700 tokens
+        fg_turn2_msgs = [
+            {"role": "user", "content": fg_body},
+            {"role": "assistant", "content": "ok, done."},
+            {"role": "user", "content": "quick follow up"},
+        ]
+
+        orig_take = e._take_control
+        orig_send_gen = e._send_gen
+        bg_started = threading.Event()
+        fg2_wait_plens = []
+
+        def tracked_take(cancel, plen, after_epoch=None, new=False, prompt=None):
+            if new:
+                fg2_wait_plens.append(plen)
+            return (yield from orig_take(cancel, plen, after_epoch=after_epoch, new=new, prompt=prompt))
+
+        def tracked_send_gen(cmd, max_new, keys, prompt, *args, **kwargs):
+            res_sg = orig_send_gen(cmd, max_new, keys, prompt, *args, **kwargs)
+            if len(prompt) > 5000:
+                bg_started.set()
+            return res_sg
+
+        res, errors = {}, []
+
+        def run_bg():
+            t0 = time.monotonic()
+            try:
+                r = post_messages([{"role": "user", "content": bg_text}], max_tokens=16)
+                res["bg"] = (r["choices"][0]["message"]["content"], time.monotonic() - t0)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(("bg", repr(exc)))
+
+        def run_fg2():
+            t0 = time.monotonic()
+            try:
+                r = post_messages(fg_turn2_msgs, max_tokens=16)
+                res["fg2"] = (r["choices"][0]["message"]["content"], time.monotonic() - t0)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(("fg2", repr(exc)))
+
+        with mock.patch.object(e, "_take_control", side_effect=tracked_take), \
+                mock.patch.object(e, "_send_gen", side_effect=tracked_send_gen):
+            t_bg = threading.Thread(target=run_bg)
+            t_bg.start()
+            self.assertTrue(bg_started.wait(timeout=10.0), "BG prefill never started")
+            t_fg2 = threading.Thread(target=run_fg2)
+            t_fg2.start()
+            t_fg2.join(30)
+            t_bg.join(30)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(t_bg.is_alive() or t_fg2.is_alive())
+        self.assertEqual(res["bg"][0], "ok, done.")
+        self.assertEqual(res["fg2"][0], "ok, done.")
+        self.assertGreaterEqual(len(fg2_wait_plens), 2, fg2_wait_plens)
+        # FG Turn 2 (> 3,750 total tokens) must have registered a small unread estimate, not raw len(prompt).
+        self.assertLess(min(fg2_wait_plens), 200, fg2_wait_plens)
+        self.assertLess(res["fg2"][1], res["bg"][1], res)
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_api_cvec_toggle_clears_recent_seqs(self):
+        """Flipping the global control-vector toggle (/api/cvec) clears _recent_seqs immediately."""
+        import serve.server as server
+        self.start(2)
+        e = self.engine
+        base = list(range(100, 3850))
+        turn2 = base + list(range(9000, 9050))
+        e._record_recent_seq(base, len(base), born=e.gen)
+        self.assertEqual(e._estimate_waiter_unread(turn2), 50)
+        old_state = dict(server.CVEC_STATE)
+        try:
+            server.CVEC_STATE["loaded"] = True
+            server.CVEC_STATE["enabled"] = True
+            req = urllib.request.Request(
+                self.base + "/api/cvec",
+                data=json.dumps({"on": False}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = json.loads(resp.read().decode())
+            self.assertEqual(body, {"loaded": True, "enabled": False})
+            self.assertEqual(len(e._recent_seqs), 0)
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+        finally:
+            server.CVEC_STATE.clear()
+            server.CVEC_STATE.update(old_state)
+
+
+class YieldPolicy(unittest.TestCase):
+    """Unit tests for BYIELD remaining-unread accounting and SRPT guardrails."""
+
+    def _engine(self):
+        e = tp.StrataEngine("missing-executable", [], lazy=True)
+        e.ended = False
+        e.slot_cv = threading.Condition()
+        e.wait_lens = []
+        return e
+
+    def test_srpt_remaining_unread_inversion_rejected(self):
+        e = self._engine()
+        e.reused = 4172
+        e.progress = (8524, 12379)
+        self.assertEqual(e._remaining_unread(12379), (3855, 8207))
+        e.wait_lens = [[4518, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379))
+
+    def test_high_kv_reuse_hot_prefill_below_min_remaining_rejected(self):
+        e = self._engine()
+        e.reused = 17600
+        e.wait_lens = [[50, 0.0, True]]
+        self.assertEqual(e._remaining_unread(18000), (400, 400))
+        self.assertFalse(e._shorter_waiting(18000))
+
+        e_live = self._engine()
+        e_live.wait_lens = [[50, 0.0, True]]
+        live = {"initial_reused": 17600, "prompt_read": 17600, "prompt_total": 18000}
+        self.assertEqual(e_live._remaining_unread(18000, live=live), (400, 400))
+        self.assertFalse(e_live._shorter_waiting(18000, live=live))
+
+    def test_min_remaining_boundary(self):
+        e = self._engine()
+        e.reused = 0
+        e.wait_lens = [[50, 0.0, True]]
+        e.progress = (489, 1000)  # remaining == 511 < 512
+        self.assertEqual(e._remaining_unread(1000), (511, 1000))
+        self.assertFalse(e._shorter_waiting(1000))
+        e.progress = (488, 1000)  # remaining == 512 == YIELD_MIN_REMAINING_TOKENS
+        self.assertEqual(e._remaining_unread(1000), (512, 1000))
+        self.assertTrue(e._shorter_waiting(1000))
+
+        # Exact 512 remaining while past half: 4x ratio allows <= 128, rejects 129.
+        e.progress = (512, 1024)
+        e.wait_lens = [[128, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(1024))
+        e.wait_lens = [[129, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(1024))
+        e.progress = (513, 1024)  # remaining == 511
+        e.wait_lens = [[50, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(1024))
+
+    def test_heavy_waiter_cap(self):
+        e = self._engine()
+        e.reused = 0
+        e.progress = (2000, 16000)
+        self.assertEqual(e._remaining_unread(16000), (14000, 16000))
+        e.wait_lens = [[2500, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(16000))
+        e.wait_lens = [[2048, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(16000))
+
+    def test_past_half_protection(self):
+        e = self._engine()
+        e.reused = 0
+        e.progress = (10000, 18000)
+        self.assertEqual(e._remaining_unread(18000), (8000, 18000))
+        e.wait_lens = [[1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(18000))
+        e.wait_lens = [[200, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(18000))
+        e.wait_lens = [[2100, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(18000))
+
+        # Past-half also enforces the 4x remaining ratio even when the waiter is <= 1024 tokens.
+        e.progress = (2200, 4000)
+        e.wait_lens = [[500, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(4000))
+        e.wait_lens = [[450, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(4000))
+
+    def test_exact_half_boundary(self):
+        e = self._engine()
+        e.reused = 0
+        # 1500 is accepted before half (<= 2048 and 1500*2 <= 5000) and rejected at/past half (> 1024).
+        e.wait_lens = [[1500, 0.0, True]]
+        e.progress = (4999, 10000)  # unread_done*2 == 9998 < 10000
+        self.assertTrue(e._shorter_waiting(10000))
+        e.progress = (5000, 10000)  # unread_done*2 == 10000 == unread_total
+        self.assertFalse(e._shorter_waiting(10000))
+
+        # Odd unread_total: unread_done*2 == unread_total - 1 is still before half.
+        e.progress = (5000, 10001)  # 10000 == 10001 - 1
+        self.assertTrue(e._shorter_waiting(10001))
+        e.progress = (5001, 10001)  # 10002 >= 10001
+        self.assertFalse(e._shorter_waiting(10001))
+
+    def test_fresh_only_pp_engine(self):
+        e = self._engine()
+        e.reused = 4172
+        e.progress = (4352, 8207)
+        self.assertEqual(e._remaining_unread(12379), (3855, 8207))
+        e.wait_lens = [[4518, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379))
+        e.wait_lens = [[1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379))
+        e.wait_lens = [[200, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(12379))
+
+    def test_across_leg_live_continuity(self):
+        e = self._engine()
+        e.progress = None
+        e.reused = 0
+        live = {"initial_reused": 4172, "prompt_read": 8524, "prompt_total": 12379}
+        self.assertEqual(e._remaining_unread(12379, live=live), (3855, 8207))
+        e.wait_lens = [[1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379, live=live))
+        e.wait_lens = [[200, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(12379, live=live))
+
+        # Once leg 2 resumes from the parked prefix, initial_reused still anchors total_unread.
+        e.reused = 8524
+        e.progress = (9000, 12379)
+        self.assertEqual(e._remaining_unread(12379, live=live), (3379, 8207))
+
+    def test_zero_initial_reused_and_fresh_only_leg2_anchor(self):
+        e = self._engine()
+        # initial_reused == 0 must not fall back to leg-2's parked self.reused.
+        live_zero = {"initial_reused": 0, "prompt_read": 8524, "prompt_total": 12379}
+        e.reused = 8524
+        e.progress = None
+        self.assertEqual(e._remaining_unread(12379, live=live_zero), (3855, 12379))
+        e.progress = (9000, 12379)
+        self.assertEqual(e._remaining_unread(12379, live=live_zero), (3379, 12379))
+
+        # Fresh-only PP on leg 2 (tot_tok < plen) uses initial_reused to preserve total_unread for past_half.
+        live_reused = {"initial_reused": 4172, "prompt_read": 8524, "prompt_total": 12379}
+        e.progress = (500, 3855)
+        self.assertEqual(e._remaining_unread(12379, live=live_reused), (3355, 8207))
+        e.wait_lens = [[1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379, live=live_reused))
+        e.wait_lens = [[800, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(12379, live=live_reused))
+
+        # Fresh-only PP on leg 2 with initial_reused == 0 keeps full plen as total_unread.
+        live_fresh_zero = {"initial_reused": 0, "prompt_read": 8000, "prompt_total": 12000}
+        e.progress = (500, 4000)
+        self.assertEqual(e._remaining_unread(12000, live=live_fresh_zero), (3500, 12000))
+        e.wait_lens = [[1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12000, live=live_fresh_zero))
+
+    def test_mixed_wait_lens_yields_for_short_waiter_alongside_heavy_waiter(self):
+        e = self._engine()
+        e.reused = 4172
+        e.progress = (8524, 12379)
+        e.wait_lens = [[4518, 0.0, True], [100, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(12379))
+        e.wait_lens = [[100, 0.0, True], [4518, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(12379))
+        e.wait_lens = [[4518, 0.0, True], [1200, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(12379))
+
+    def test_cached_multiturn_waiter_preempts_long_bg_prefill(self):
+        e = self._engine()
+        base = list(range(100, 3850))  # 3,750 tokens
+        e._record_recent_seq(base, len(base))
+        turn2 = base + list(range(9000, 9050))  # 3,800 total, 50 unread
+        est = e._estimate_waiter_unread(turn2)
+        self.assertEqual(est, 50)
+        e.reused = 0
+        e.progress = (1024, 6669)
+        # Raw len (3,800 > 2048) would have been rejected; cache-aware unread (50) triggers BYIELD.
+        e.wait_lens = [[len(turn2), 0.0, True]]
+        self.assertFalse(e._shorter_waiting(6669))
+        e.wait_lens = [[est, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(6669))
+
+    def test_cold_unrelated_heavy_prompt_does_not_preempt(self):
+        e = self._engine()
+        cached = list(range(100, 3850))
+        e._record_recent_seq(cached, len(cached))
+        cold = list(range(50000, 53800))  # 3,800 tokens, lcp = 0
+        est = e._estimate_waiter_unread(cold)
+        self.assertEqual(est, 3800)
+        e.reused = 0
+        e.progress = (1024, 6669)
+        e.wait_lens = [[est, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(6669))
+
+    def test_thinking_stripped_multiturn_continuation_recognized_as_cached(self):
+        e = self._engine()
+        turn1_prompt = list(range(100, 3850))  # prompt_len = 3,750
+        turn1_full = turn1_prompt + list(range(20000, 20200))  # +200 generated tokens (e.g. <think>...</think>reply)
+        e._record_recent_seq(turn1_full, len(turn1_prompt))
+        # Thinking-stripped Turn 2 matches prompt_len - 10 = 3,740 tokens (within 16-token template/header margin).
+        turn2 = turn1_prompt[:-10] + list(range(30000, 30060))  # 3,800 total, 60 unread
+        est = e._estimate_waiter_unread(turn2)
+        self.assertEqual(est, 60)
+        e.reused = 0
+        e.progress = (1024, 6669)
+        e.wait_lens = [[est, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(6669))
+
+    def test_cross_room_prefix_radix_vs_stateful(self):
+        e = self._engine()
+        room_a = list(range(100, 3900))  # 3,800 tokens
+        e._record_recent_seq(room_a, len(room_a))
+        # Room B shares 1,913-token system prompt (< 2048 and far below room_a's 3,800 - 128 tail).
+        room_b = room_a[:1913] + list(range(40000, 40287))  # 2,200 total
+
+        # Non-radix stateful engine: 1,913 < 2048 checkpoint floor -> est_reused = 0 -> no false preemption.
+        e.info = {"radix_prefix": 0}
+        est_stateful = e._estimate_waiter_unread(room_b)
+        self.assertEqual(est_stateful, 2200)
+        e.reused = 0
+        e.progress = (1024, 6669)
+        e.wait_lens = [[est_stateful, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(6669))
+
+        # Radix-prefix / stateless-KV engine: exact arbitrary prefix reuse (1,913) -> 287 unread -> preempts.
+        e.info = {"radix_prefix": 1}
+        est_radix = e._estimate_waiter_unread(room_b)
+        self.assertEqual(est_radix, 287)
+        e.wait_lens = [[est_radix, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(6669))
+
+        # Non-radix engine with >= 2048 shared prefix uses conservative 2048-token checkpoint floor.
+        e.info = {"radix_prefix": 0}
+        room_c = room_a[:2500] + list(range(45000, 45100))  # 2,600 total, lcp = 2,500
+        self.assertEqual(e._estimate_waiter_unread(room_c), 2600 - 2048)
+
+    def test_flush_cache_and_restart_clear_recent_seqs(self):
+        e = self._engine()
+        base = list(range(100, 3850))
+        turn2 = base + list(range(9000, 9050))
+        e._record_recent_seq(base, len(base))
+        self.assertEqual(e._estimate_waiter_unread(turn2), 50)
+
+        # flush_cache() on unloaded/lazy engine clears stale hints.
+        res_unloaded = e.flush_cache()
+        self.assertEqual(res_unloaded["status"], "not_loaded")
+        self.assertEqual(len(e._recent_seqs), 0)
+        self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+        # flush_cache() on live engine also clears _recent_seqs.
+        e._record_recent_seq(base, len(base))
+        self.assertEqual(e._estimate_waiter_unread(turn2), 50)
+        e.info = {"cache_flush": 1}
+        e.batch = 0
+        with mock.patch.object(e, "alive", return_value=True), \
+                mock.patch.object(e, "_flush_cache", return_value={"status": "ok", "flushed": 1, "skipped": 0, "timed_out": False, "ms": 1.0}):
+            res_live = e.flush_cache()
+        self.assertEqual(res_live["status"], "ok")
+        self.assertEqual(len(e._recent_seqs), 0)
+        self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+        # restart() clears _recent_seqs so new engine process never inherits stale cache hints.
+        e._record_recent_seq(base, len(base))
+        self.assertEqual(e._estimate_waiter_unread(turn2), 50)
+        with mock.patch.object(e, "close"), mock.patch.object(e, "__init__", return_value=None):
+            e.restart(tries=1)
+        self.assertEqual(len(e._recent_seqs), 0)
+        self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+    def test_vision_embeddings_waiter_falls_back_to_full_prompt_len(self):
+        e = self._engine()
+        base = list(range(100, 3850))
+        e._record_recent_seq(base, len(base))
+        turn2 = base + list(range(9000, 9050))
+        self.assertEqual(e._estimate_waiter_unread(turn2, embeddings=[b"img"]), len(turn2))
+        e.reused = 0
+        e.progress = (1024, 6669)
+        e.wait_lens = [[e._estimate_waiter_unread(turn2, embeddings=[b"img"]), 0.0, True]]
+        self.assertFalse(e._shorter_waiting(6669))
+
+    def test_recent_seqs_bounded_dedup_and_lcp_edges(self):
+        e = self._engine()
+        # _lcp_len edge cases (empty, single element, full match, mid diff, list/tuple mix)
+        self.assertEqual(e._lcp_len((), (1, 2)), 0)
+        self.assertEqual(e._lcp_len((1,), (1,)), 1)
+        self.assertEqual(e._lcp_len((1,), (2,)), 0)
+        self.assertEqual(e._lcp_len((1, 2), (1, 9)), 1)
+        self.assertEqual(e._lcp_len([1, 2, 3, 4], (1, 2, 9, 4)), 2)
+        self.assertEqual(e._lcp_len([1, 2, 3], (1, 2, 3, 4, 5)), 3)
+
+        # Sequences shorter than WAIT_EST_MIN_LCP (128) do not pollute or evict _recent_seqs.
+        e._record_recent_seq(list(range(1, 65)), 64)
+        self.assertEqual(len(e._recent_seqs), 0)
+
+        # Extension deduplication keeps one slot per conversation.
+        conv = list(range(1000, 2000))
+        e._record_recent_seq(conv[:500], 500)
+        e._record_recent_seq(conv, 500)
+        self.assertEqual(len(e._recent_seqs), 1)
+        self.assertEqual(len(e._recent_seqs[0][0]), 1000)
+
+        # Bounded deque (max 8 entries) and per-entry int32 array cap (65,536 tokens).
+        huge = list(range(1, 70001))
+        e._record_recent_seq(huge, 70000)
+        self.assertEqual(len(e._recent_seqs[-1][0]), 65536)
+        self.assertEqual(e._recent_seqs[-1][1], 70000)
+        for k in range(12):
+            e._record_recent_seq([100000 * (k + 1) + i for i in range(200)], 200)
+        self.assertEqual(len(e._recent_seqs), 8)
+
+    def test_record_recent_seq_generation_and_ended_guards(self):
+        e = self._engine()
+        base = list(range(100, 500))
+        e.gen = 2
+        proc_old = object()
+        proc_new = object()
+        e.proc = proc_new
+
+        # Ended engine rejects recordings cleanly.
+        e.ended = True
+        e._record_recent_seq(base, len(base), born=2)
+        self.assertEqual(len(e._recent_seqs), 0)
+        e.ended = False
+
+        # Stale born generation (from pre-restart request) must not pollute new engine.
+        e._record_recent_seq(base, len(base), born=1)
+        self.assertEqual(len(e._recent_seqs), 0)
+        e._record_recent_seq(base, len(base), born=2)
+        self.assertEqual(len(e._recent_seqs), 1)
+
+        # Stale proc0 (from replaced solo process) must not pollute new engine.
+        e._clear_recent_seqs()
+        e._record_recent_seq(base, len(base), proc0=proc_old)
+        self.assertEqual(len(e._recent_seqs), 0)
+        e._record_recent_seq(base, len(base), proc0=proc_new)
+        self.assertEqual(len(e._recent_seqs), 1)
+
+    def test_err_drain_and_cancelled_empty_solo_do_not_pollute_recent_seqs(self):
+        # 1) _generate_solo_once: DONE with finish == "cancel" and empty solo_out must NOT record.
+        e = self._engine()
+        e.batch = 0
+        e.silence_s = 0.0
+        e.proc = mock.Mock()
+        e.lines = queue.Queue()
+        e.wlock = threading.Lock()
+        e.can_stop = True
+        e._send_gen = lambda *a, **kw: None
+        prompt = list(range(100, 600))
+        e.lines.put("DONE 0 500 5.0 0.0 cancel 0 0 0")
+        toks = list(e._generate_solo_once(prompt, 16, {}, threading.Event()))
+        self.assertEqual(toks, [])
+        self.assertEqual(len(e._recent_seqs), 0)
+
+        # 2) _generate_solo_once: prefill_only DONE with finish == "stop" DOES record.
+        e.lines.put("DONE 0 500 5.0 0.0 stop 0 0 0")
+        toks_pf = list(e._generate_solo_once(prompt, 0, {}, threading.Event(), prefill_only=True))
+        self.assertEqual(toks_pf, [])
+        self.assertEqual(len(e._recent_seqs), 1)
+
+        # 3) generate_batched finally (phase == "solo"): ERR drain must NOT record into _recent_seqs.
+        eb = self._engine()
+        eb.batch = 2
+        eb.gen = 1
+        eb.proc = mock.Mock()
+        eb.proc.poll.return_value = None
+        eb.lines = queue.Queue()
+        eb.slot_q = [queue.Queue(), queue.Queue()]
+        eb.slot_busy = [False, False]
+        eb.slot_claims = set()
+        eb.slot_releasing = set()
+        eb.slot_held = [[], []]
+        eb.slot_used = [0.0, 0.0]
+        eb.slot_live = [None, None]
+        eb.waiting = 0
+        eb.admitting = 0
+        eb.arrivals = tp.server.collections.deque(maxlen=64)
+        eb.ctl_epoch = 0
+        eb.ctl = threading.Lock()
+        eb.wlock = threading.Lock()
+        eb._send_gen = lambda *a, **kw: None
+        eb._send_for = lambda *a, **kw: None
+        eb.lines.put("T 42")
+        gen = eb.generate_batched(prompt, 16, {}, threading.Event())
+        self.assertEqual(next(gen), 42)
+        with mock.patch.object(eb, "_drain_control", return_value="ERR failed during stop\n"):
+            gen.close()
+        self.assertEqual(len(eb._recent_seqs), 0)
+
+    def test_cvec_flip_clears_recent_seqs_and_blocks_cross_cvec_hint(self):
+        e = self._engine()
+        base = list(range(100, 3850))
+        turn2 = base + list(range(9000, 9050))
+        e._note_cvec(1)
+        e._record_recent_seq(base, len(base))
+        self.assertEqual(e._estimate_waiter_unread(turn2, cvec=1), 50)
+        # Waiter with opposite cvec cannot reuse KV hints from prior cvec setting.
+        self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+        # Flipping active cvec clears _recent_seqs completely.
+        e._note_cvec(0)
+        self.assertEqual(len(e._recent_seqs), 0)
+        self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+
+    def test_long_20k_multiturn_cached_and_over_64k_truncated_no_false_tail_match(self):
+        e = self._engine()
+        # 20,000-token multi-turn continuation (within 65,536 cap) is recognized as cached.
+        base20k = list(range(100, 20050))  # 19,950 tokens
+        e._record_recent_seq(base20k, len(base20k))
+        turn2_20k = base20k + list(range(90000, 90100))  # 20,050 total, 100 unread
+        est20k = e._estimate_waiter_unread(turn2_20k)
+        self.assertEqual(est20k, 100)
+        self.assertLess(est20k, 200)
+        e.reused = 0
+        e.progress = (1024, 25000)
+        e.wait_lens = [[est20k, 0.0, True]]
+        self.assertTrue(e._shorter_waiting(25000))
+
+        # Truncated >64K entry keeps unclamped seq_prompt_len (70,000), so matching 65,530 tokens
+        # (within 16 of cap 65,536, but 4,470 tokens before 70,000) must NOT enter same-room tail branch.
+        e._clear_recent_seqs()
+        e.info = {"radix_prefix": 0}
+        base70k = list(range(100, 70100))
+        e._record_recent_seq(base70k, 70000)
+        diverged = base70k[:65530] + list(range(800000, 800100))  # 65,630 total, lcp = 65,530
+        # Non-radix checkpoint floor: (65530 // 2048) * 2048 == 63488, NOT 65530.
+        self.assertEqual(e._estimate_waiter_unread(diverged), len(diverged) - 63488)
+
+    def test_cross_room_short_question_does_not_bypass_checkpoint_floor(self):
+        e = self._engine()
+        e.info = {"radix_prefix": 0}
+        sys_prefix = list(range(100, 2000))  # 1,900-token shared system prompt (< 2048)
+        room_a = sys_prefix + list(range(50000, 50060))  # + 60-token Room A question (total 1,960)
+        e._record_recent_seq(room_a, len(room_a))
+        # Room B shares the 1,900-token system prompt + 2,000-token Room B question (total 3,900).
+        room_b = sys_prefix + list(range(60000, 62000))
+        # With WAIT_EST_TAIL_MARGIN=16, lcp=1900 < 1960-16=1944 -> checkpoint floor (0) -> est_unread == 3900.
+        est = e._estimate_waiter_unread(room_b)
+        self.assertEqual(est, len(room_b))
+        e.reused = 0
+        e.progress = (1024, 6669)
+        e.wait_lens = [[est, 0.0, True]]
+        self.assertFalse(e._shorter_waiting(6669))
 
 
 if __name__ == "__main__":

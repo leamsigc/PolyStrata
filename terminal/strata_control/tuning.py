@@ -50,7 +50,7 @@ import json
 import os
 import platform
 from strata_control import sysinfo
-from strata_control.childenv import quiet_crash_env
+from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
 import statistics
 import subprocess
 import time
@@ -237,7 +237,7 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     """
     try:
         proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, text=True, errors="replace", timeout=20,
-                              env=engine_env(engine))
+                              env=engine_env(engine), **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
     import re
@@ -264,7 +264,7 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     """
     try:
         proc = subprocess.run([*engine_command(engine), flag], capture_output=True, text=True,
-                              timeout=timeout, env=engine_env(engine))
+                              timeout=timeout, env=engine_env(engine), **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"

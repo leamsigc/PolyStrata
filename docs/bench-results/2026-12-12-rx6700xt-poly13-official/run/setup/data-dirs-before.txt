@@ -1,0 +1,75 @@
+<poly12-data>/models:
+total 24
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 4 root root 4096 Dec  7 23:19 ..
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 groot-Q4_K_M
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 inkling-UD-Q4_K_XL
+drwxr-xr-x 2 root root 4096 Dec  7 20:50 qwen36-UD-Q4_K_M
+drwxr-xr-x 2 root root 4096 Dec  7 20:50 qwen4-UD-Q4_K_XL
+
+<poly12-data>/models/groot-Q4_K_M:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root   93 Dec 12 07:24 GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf -> <path>
+-rw-r--r-- 1 root root   71 Dec  3 06:59 GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf.done
+
+<poly12-data>/models/inkling-UD-Q4_K_XL:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root  105 Dec 12 07:24 Inkling-2-Mini-UD-Q4_K_XL.gguf -> <path>
+-rw-r--r-- 1 root root   71 Dec  4 23:36 Inkling-2-Mini-UD-Q4_K_XL.gguf.done
+
+<poly12-data>/models/qwen36-UD-Q4_K_M:
+total 16
+drwxr-xr-x 2 root root 4096 Dec  7 20:50 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root   81 Dec  7 20:50 Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -> <path>
+-rw-r--r-- 1 root root   71 Dec  6 06:26 Qwen3.6-35B-A3B-UD-Q4_K_M.gguf.done
+
+<poly12-data>/models/qwen4-UD-Q4_K_XL:
+total 24
+drwxr-xr-x 2 root root 4096 Dec  7 20:50 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root  107 Dec  7 20:50 Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -> <older-qwen4-files>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+-rw-r--r-- 1 root root   71 Dec  6 06:26 Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf.done
+lrwxrwxrwx 1 root root  107 Dec  7 20:50 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf -> <older-qwen4-files>/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+-rw-r--r-- 1 root root   71 Dec  6 06:26 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf.done
+
+<poly13-data>/models:
+total 24
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 4 root root 4096 Dec 12 07:21 ..
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 groot-Q4_K_M
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 inkling-UD-Q4_K_XL
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 qwen36-UD-Q4_K_M
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 qwen4-UD-Q4_K_XL
+
+<poly13-data>/models/groot-Q4_K_M:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root   93 Dec 12 07:24 GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf -> <path>
+-rw-r--r-- 1 root root   71 Dec  3 06:59 GrootTeam_Groot-19B-A3B-261023-Q4_K_M.gguf.done
+
+<poly13-data>/models/inkling-UD-Q4_K_XL:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root  105 Dec 12 07:24 Inkling-2-Mini-UD-Q4_K_XL.gguf -> <path>
+-rw-r--r-- 1 root root   71 Dec  4 23:36 Inkling-2-Mini-UD-Q4_K_XL.gguf.done
+
+<poly13-data>/models/qwen36-UD-Q4_K_M:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root   81 Dec 12 07:24 Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -> <path>
+-rw-r--r-- 1 root root   71 Oct 19 16:47 Qwen3.6-35B-A3B-UD-Q4_K_M.gguf.done
+
+<poly13-data>/models/qwen4-UD-Q4_K_XL:
+total 16
+drwxr-xr-x 2 root root 4096 Dec 12 07:24 .
+drwxr-xr-x 6 root root 4096 Dec 12 07:24 ..
+lrwxrwxrwx 1 root root  107 Dec 12 07:24 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf -> <older-qwen4-files>/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+-rw-r--r-- 1 root root   71 Dec  6 06:26 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf.done

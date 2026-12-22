@@ -175,6 +175,25 @@ class PolyPrebuilt(unittest.TestCase):
         self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", made["strata-poly"])
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61", made["strata-poly"])
 
+    def test_upgrade_replaces_existing_profiles_directory(self):
+        # Upgrading an install that already contains profiles/qwen4exp-40x256.prof must not crash on Path.replace().
+        self.eng.mkdir(parents=True, exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        (self.eng / "profiles").mkdir()
+        (self.eng / "profiles" / "qwen4exp-40x256.prof").write_text("old profile")
+        with zipfile.ZipFile(self.rel / setup.POLY_ASSET.format(src=SRC), "w") as f:
+            f.writestr(setup.POLY_EXE, "new engine")
+            f.writestr(setup.VEXE, "new encoder")
+            f.writestr("profiles/qwen4exp-40x256.prof", "new profile")
+            f.writestr("BUILD.json", json.dumps({"source": "release", "archs": [75, 80, 86, 89, 120],
+                                                 "cuda": "13.0", "src": SRC, "vision_src": SRC}))
+        self.assertTrue(setup.get_poly_prebuilt(GPU))
+        self.assertEqual((self.eng / setup.POLY_EXE).read_text(), "new engine")
+        self.assertEqual((self.eng / "profiles" / "qwen4exp-40x256.prof").read_text(), "new profile")
+        self.assertEqual((self.eng / setup.PREVIOUS_ENGINE / "profiles" / "qwen4exp-40x256.prof").read_text(),
+                         "old profile")
+
 
 class OnLinux(unittest.TestCase):
     """#181: on x86-64 Linux the release's tarball of this source is installed the same way, when its programs start
@@ -222,6 +241,29 @@ class OnLinux(unittest.TestCase):
     def test_none_on_arm64(self):
         with mock.patch.object(setup, "is_arm64", lambda: True):
             self.assertFalse(setup.get_poly_prebuilt(GPU))
+
+    def test_upgrade_replaces_existing_profiles_directory_on_linux(self):
+        self.eng.mkdir(parents=True, exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        (self.eng / "profiles").mkdir()
+        (self.eng / "profiles" / "qwen4exp-40x256.prof").write_text("old profile")
+        asset = "strata-poly-linux-x64-cuda13-{src}.tar.gz"
+        with tarfile.open(self.rel / asset.format(src=SRC), "w:gz") as t:
+            for name, data in (
+                (setup.POLY_EXE, b"new engine"),
+                (setup.VEXE, b"new encoder"),
+                ("profiles/qwen4exp-40x256.prof", b"new profile"),
+                ("BUILD.json", json.dumps({"source": "release", "archs": [75, 80, 86, 89, 120], "cuda": "13.0",
+                                           "src": SRC, "vision_src": SRC, "platform": "linux-x64"}).encode()),
+            ):
+                info = tarfile.TarInfo("./" + name)
+                info.size, info.mode = len(data), 0o755 if name in (setup.POLY_EXE, setup.VEXE) else 0o644
+                t.addfile(info, io.BytesIO(data))
+        self.assertTrue(setup.get_poly_prebuilt(GPU))
+        self.assertEqual((self.eng / "profiles" / "qwen4exp-40x256.prof").read_text(), "new profile")
+        self.assertEqual((self.eng / setup.PREVIOUS_ENGINE / "profiles" / "qwen4exp-40x256.prof").read_text(),
+                         "old profile")
 
 
 @unittest.skipUnless(os.name == "posix", "the Linux loader check runs the programs")
@@ -312,6 +354,114 @@ class FromARelease(unittest.TestCase):
         with self.api(None), contextlib.redirect_stdout(out):
             self.assertTrue(setup.get_poly_prebuilt(GPU))
         self.assertIn("NOT verified", out.getvalue())
+
+    def test_404_prints_latest_release_checkout_hint_and_never_installs_mismatched(self):
+        """#516: HTTP 404 on a checkout ahead of the latest GitHub release prints the 1-command git checkout fix
+        and never silently installs a binary from another source."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            self.asked.append(req.full_url)
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.12"}).encode()
+            return r
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                mock.patch.object(setup, "_urlopen", api_latest), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt(GPU))
+        text = out.getvalue()
+        self.assertIn("404", text)
+        self.assertIn("git checkout v0.2.20-poly.12", text)
+        self.assertIn("START-HERE.bat", text)
+        self.assertFalse((self.eng / setup.POLY_EXE).exists())
+        self.assertEqual(self.asked, ["https://api.github.com/repos/simplexai-labs/PolyStrata/releases/latest"])
+
+    def test_404_when_github_api_unreachable_prints_releases_fallback_hint(self):
+        """#516: when the latest-release API lookup fails/is rate-limited on 404, still give an actionable hint."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                self.api(None), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt(GPU))
+        text = out.getvalue()
+        self.assertIn("newer than the latest release", text)
+        self.assertIn("releases/latest", text)
+        self.assertFalse((self.eng / setup.POLY_EXE).exists())
+
+    def test_404_hip_prints_latest_release_checkout_hint(self):
+        """#516: HIP prebuilt lookup on 404 also prints the exact git checkout command."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.12"}).encode()
+            return r
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch.object(setup, "WIN", False), \
+                mock.patch("sys.platform", "linux"), \
+                mock.patch.object(setup, "is_arm64", lambda: False), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                mock.patch.object(setup, "_urlopen", api_latest), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt_hip({"arch": "gfx1100"}))
+        text = out.getvalue()
+        self.assertIn("git checkout v0.2.20-poly.12", text)
+        self.assertIn("./setup.sh", text)
+
+    def test_404_during_update_recommends_update_command_not_plain_start(self):
+        """#797: during update_poly_engine() (`--update`), recommend `START-HERE.bat --update` / `./setup.sh --update`
+        rather than plain `START-HERE.bat`, because starting an installed model runs under acquisition.forbidden()."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.15"}).encode()
+            return r
+
+        self.eng.mkdir(exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old-engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        cfg = {"exe": str(self.eng / setup.POLY_EXE), "gpu": 0, "args": []}
+
+        for windows, want_cmd in ((True, "START-HERE.bat --update"), (False, "./setup.sh --update")):
+            out = io.StringIO()
+            with mock.patch.object(setup, "WIN", windows), \
+                    mock.patch("sys.platform", "win32" if windows else "linux"), \
+                    mock.patch.object(setup, "is_arm64", lambda: False), \
+                    mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                    mock.patch.object(setup, "gpu_info", lambda i=None: GPU), \
+                    mock.patch("urllib.request.urlopen", head_404), \
+                    mock.patch.object(setup, "_urlopen", api_latest), \
+                    contextlib.redirect_stdout(out):
+                setup.update_poly_engine(dict(cfg))
+            text = out.getvalue()
+            self.assertIn("git checkout v0.2.20-poly.15", text)
+            self.assertIn(want_cmd, text)
+            self.assertFalse(setup._IN_POLY_UPDATE)
 
 
 def hip_release_zip(folder: Path, family="rdna3", src=SRC, archs=None, backend="hip", extra_members=()) -> Path:

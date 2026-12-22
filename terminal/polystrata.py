@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))            # chat.py
 import chat as terminal  # noqa: E402
 from serve import models as registry  # noqa: E402
+from serve import winjob  # noqa: E402
+from strata_control.childenv import windows_no_window_kwargs, windows_stdio_kwargs  # noqa: E402
 
 SHORT = "Explain in three sentences why the sky is blue."
 DOC = ("docs/GLM.md", "README.md")   # the long prompt is a question about this repository's own text
@@ -45,16 +47,27 @@ class Server:
         if code:
             raise SystemExit(f"polystrata: port {port} answers, but not as PolyStrata; use --port")
         print(f"starting {entry['id']} on port {port} (a first start takes a minute or two) ...", flush=True)
-        out = subprocess.DEVNULL if quiet else None
-        self.child = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata",
-                                       "--config", entry["config"], "--port", str(port)], stdout=out, cwd=str(ROOT))
-        while True:
-            if self.child.poll() is not None:
-                raise SystemExit(f"polystrata: the server ended before it was ready (exit code {self.child.returncode})")
-            code, health = terminal.api(self.base, "/health", None, key, timeout=5)
-            if code == 200 and health.get("loaded"):
-                return
-            time.sleep(1)
+        stdio = {k: v for k, v in windows_stdio_kwargs().items() if k in ("stdout", "stderr")}
+        if quiet:
+            stdio["stdout"] = subprocess.DEVNULL
+        self.child = winjob.start_contained(
+            [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata",
+             "--config", entry["config"], "--port", str(port)],
+            require_job=True,
+            stdin=subprocess.DEVNULL, cwd=str(ROOT),
+            **stdio, **windows_no_window_kwargs(),
+        )
+        try:
+            while True:
+                if self.child.poll() is not None:
+                    raise SystemExit(f"polystrata: the server ended before it was ready (exit code {self.child.returncode})")
+                code, health = terminal.api(self.base, "/health", None, key, timeout=5)
+                if code == 200 and health.get("loaded"):
+                    return
+                time.sleep(1)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         if self.child is not None and self.child.poll() is None:

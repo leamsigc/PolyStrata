@@ -1,0 +1,8 @@
+
+groot-19b-a3b-261023-q4_k_m (qwen35moe, Q4_K_M, context 32768)
+       prompt      tokens in            out         TTFT s  prefill tok/s   decode tok/s     cache hits      MTP right       VRAM GiB        RAM GiB          GPU %          CPU %
+        short             21            256          0.189          114.1          101.4          0.999          0.762          11.56           1.05           59.4           30.0
+   long-24000          31757            256         33.604          966.9           82.2          0.986          0.814          11.81           1.62           95.8           14.2
+
+VRAM and RAM are the machine's use at its highest while the request ran, not the engine's alone.
+written: <job-dir>/results/groot-q4_k_m/A/A-24000-run2.json

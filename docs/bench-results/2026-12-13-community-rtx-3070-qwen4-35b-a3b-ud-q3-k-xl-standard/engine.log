@@ -1,0 +1,41 @@
+[strata] 2026-12-13 18:43:07 engine started: <strata>\engine-poly\strata-poly.exe --serve --model C:\Users\<user>\Desktop\Projects\PolyStrata-data\models\qwen4-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf --expert-profile C:\Users\<user>\Desktop\Projects\PolyStrata-data\packs\qwen4-ud-q3_k_xl\expert-profile.txt --max-context 131072 --basinkv --basinkv-kv-quant wht_int4 --tail-skip 4 --defer-rank 4 --ram-experts-mib -1 --vram-pool --vram-reserve-mib 640
+strata-poly: Qwen4 PLE gather pool: 32 threads (STRATA_PLE_THREADS)
+strata-poly: STRATA_POLY_TRIM_STACK: cuobjdump absent at build time; keeping GPU stack limit 1024 B/thread
+strata-poly: STRATA_POLY_WIDE_MMA=1: wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)
+strata-poly: qwen4: repacked 250 Q8_0 dense tensors -> q8_planes in-place (1427.7 MiB weights, 0 MiB extra VRAM)
+strata-poly: Qwen4 BasinKV: 11 attn layers, resident 2048 tok (4 sink + 112 sparse + 12 local, B=16), cap=8, index=quest (alpha=0.25, beta=0.10), host=wht_int4, UVA=on | GPU 134.4 MiB (hot 44.0 + idx 89.4 + meta 1.0), pinned RAM 726.0 MiB
+strata-poly: qwen4: GDN read-only verify active (30 layers, max_rows=15, 28.7 MiB stash; up to 379 MiB snapshots eliminated)
+strata-poly: Qwen4 STRATA_GDN_MMA: prefill through chunked GDN MMA (sigmoid gate)
+strata-poly: post-cache VRAM audit: +80 MiB (graphs=48 MiB, draft=32 MiB) -> effective reserve 720 MiB
+strata-poly: VRAM pool: 3520 MiB claimed for the run (the card had 4240 MiB free; margin left outside it 640 MiB, under the OS's budget for this process; the most the model can use: 16961 MiB)
+strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe 6.6 GB/s -> expert swaps 8 (base 64)
+strata-poly: the 8886 experts outside VRAM in 13.2 GiB of pinned memory in 16.5 s (direct I/O cache-less, direct=0.0 MiB, bounce=13398.3 MiB)
+strata-poly: a token's experts the card lacks: 236.2 MiB by the profile, 75.68 ms at 3.3 GB/s; routed on the host, 40 round trips of 27 us, 1.06 ms: routed on the host
+strata-poly: loaded in 26.0 s; 2353 of 10496 routed experts in VRAM (3.4 GiB), 17 CPU threads
+strata-poly: tail skip 4: an expert outside VRAM that every token of a window ranks at place 5 or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off
+strata-poly: expert deferral rank 4: CPU-missed experts ranked >= 4 in decode/verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)
+strata-poly: MTP window 8 (cumulative confidence threshold 0.52)
+strata-poly: ready for requests (context 131072); an engine that waits for one uses no CPU
+strata serve: prompt 87 tokens = 0 reused + 87 read in 1547 ms (56.2 tok/s), 128 generated in 1555 ms (82.3 tok/s), drafts accepted 67 of 96
+strata serve: prompt 89 tokens = 0 reused + 89 read in 796 ms (111.7 tok/s), 512 generated in 5390 ms (95.0 tok/s), drafts accepted 236 of 337
+strata serve: prompt 4105 tokens = 0 reused + 4105 read in 2663 ms (1541.5 tok/s), 512 generated in 4837 ms (105.9 tok/s), drafts accepted 314 of 386
+strata serve: prompt 16399 tokens = 0 reused + 16399 read in 7934 ms (2066.9 tok/s), 512 generated in 5301 ms (96.6 tok/s), drafts accepted 275 of 353
+strata serve: prompt 89 tokens = 0 reused + 89 read in 585 ms (152.1 tok/s), 512 generated in 5650 ms (90.6 tok/s), drafts accepted 240 of 319
+strata serve: prompt 4105 tokens = 0 reused + 4105 read in 2238 ms (1834.4 tok/s), 512 generated in 4917 ms (104.1 tok/s), drafts accepted 291 of 370
+strata serve: prompt 16399 tokens = 0 reused + 16399 read in 7849 ms (2089.4 tok/s), 512 generated in 5544 ms (92.4 tok/s), drafts accepted 258 of 338
+strata serve: prompt 89 tokens = 0 reused + 89 read in 592 ms (150.4 tok/s), 512 generated in 4878 ms (105.0 tok/s), drafts accepted 319 of 383
+strata-poly: VRAM pressure guard: dxgi=6716/6992 MiB cuda_free=276 MiB -> arena=3456 MiB vpool=20 MiB released=44 MiB
+strata serve: prompt 4105 tokens = 0 reused + 4105 read in 2271 ms (1807.5 tok/s), 512 generated in 5613 ms (91.2 tok/s), drafts accepted 268 of 327
+strata serve: prompt 16399 tokens = 0 reused + 16399 read in 7893 ms (2077.7 tok/s), 512 generated in 5400 ms (94.8 tok/s), drafts accepted 265 of 341
+strata serve: prompt 94 tokens = 0 reused + 94 read in 571 ms (164.8 tok/s), 146 generated in 1516 ms (96.3 tok/s), drafts accepted 76 of 98
+strata serve: prompt 102 tokens = 0 reused + 102 read in 559 ms (182.3 tok/s), 56 generated in 493 ms (113.6 tok/s), drafts accepted 38 of 47
+strata serve: prompt 97 tokens = 0 reused + 97 read in 576 ms (168.4 tok/s), 197 generated in 1807 ms (109.0 tok/s), drafts accepted 117 of 141
+strata serve: prompt 83 tokens = 0 reused + 83 read in 511 ms (162.3 tok/s), 126 generated in 1271 ms (99.1 tok/s), drafts accepted 65 of 85
+strata serve: prompt 4101 tokens = 0 reused + 4101 read in 2223 ms (1845.1 tok/s), 60 generated in 517 ms (116.1 tok/s), drafts accepted 37 of 41
+strata serve: prompt 4101 tokens = 0 reused + 4101 read in 2222 ms (1845.4 tok/s), 76 generated in 703 ms (108.1 tok/s), drafts accepted 45 of 54
+strata serve: prompt 16394 tokens = 0 reused + 16394 read in 7732 ms (2120.4 tok/s), 22 generated in 192 ms (114.3 tok/s), drafts accepted 13 of 14
+strata serve: prompt 16402 tokens = 0 reused + 16402 read in 7751 ms (2116.0 tok/s), 1019 generated in 10176 ms (100.1 tok/s), drafts accepted 563 of 700
+strata serve: prompt 236 tokens = 0 reused + 236 read in 694 ms (340.0 tok/s), 44 generated in 376 ms (117.0 tok/s), drafts accepted 31 of 34
+strata serve: prompt 246 tokens = 0 reused + 246 read in 641 ms (383.9 tok/s), 61 generated in 706 ms (86.4 tok/s), drafts accepted 41 of 44
+strata serve: prompt 263 tokens = 0 reused + 263 read in 659 ms (399.3 tok/s), 62 generated in 467 ms (132.8 tok/s), drafts accepted 46 of 49
+strata serve: prompt 250 tokens = 0 reused + 250 read in 646 ms (387.0 tok/s), 64 generated in 462 ms (138.4 tok/s), drafts accepted 47 of 48

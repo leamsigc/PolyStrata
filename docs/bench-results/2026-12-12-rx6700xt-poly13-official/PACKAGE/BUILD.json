@@ -1,0 +1,21 @@
+{
+ "source": "release-hip",
+ "backend": "hip",
+ "platform": "linux-x64",
+ "family": "rdna2",
+ "version": "0.1.66",
+ "archs": [
+  "gfx1030",
+  "gfx1031",
+  "gfx1032"
+ ],
+ "rocm": "10.2.0a20260930",
+ "vision": "none",
+ "lib_dirs": [
+  "rocm/lib"
+ ],
+ "src": "71eddb27e6111acd",
+ "portable": true,
+ "commit": "7c055a76967ea96006c82a996472f66daf0cad96",
+ "hipblaslt_version": 100500
+}

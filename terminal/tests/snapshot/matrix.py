@@ -7,6 +7,7 @@ a model set is the names setup.py and the catalog give it.  Add a class or a set
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partialmethod
 
 GIB = 1 << 30
 
@@ -87,3 +88,10 @@ def machine(key: str) -> Machine:
 
 def model_set(key: str) -> ModelSet:
     return next(s for s in MODEL_SETS if s.key == key)
+
+
+def add_machine_tests(case, *scenarios):
+    """Schedule each machine separately while keeping its launch sequence in one unittest."""
+    for scenario in scenarios:
+        for m in MACHINES:
+            setattr(case, f"test_{scenario.__name__}__{m.key}", partialmethod(scenario, m))

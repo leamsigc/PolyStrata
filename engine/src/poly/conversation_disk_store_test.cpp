@@ -489,7 +489,10 @@ void test_async_backpressure_and_zero_stall() {
     check(!st.put(build_snapshot(conv_extra, {4096, 32768}, kRow, kState), qcap),
           "queue backpressure refuses enqueue when queued_bytes + new > queue_cap");
 
-    // (b) a queued entry is IMMEDIATELY findable & restorable from RAM without waiting for disk!
+    // (b) a queued entry is IMMEDIATELY findable & restorable from RAM without waiting for disk,
+    //     while holds_durable() stays false until the background writer atomically publishes it!
+    check(st.holds(conv32k), "holds() returns true for queued async conversation");
+    check(!st.holds_durable(conv32k), "holds_durable() returns false while async write is still in flight");
     const auto q32 = concat(conv32k, make_tokens(73, 16));
     const DiskMatch mq = st.best(q32.data(), q32.size());
     check(mq.tokens == 32768, "queued conversation matches immediately before disk flush");
@@ -534,6 +537,7 @@ void test_async_backpressure_and_zero_stall() {
     st.flush();
     check(st.queued_bytes() == 0 && st.stats().written == 1 && st.stats().block_files == 8,
           "flush drains queue and persists all 8 blocks");
+    check(st.holds_durable(conv32k), "holds_durable() returns true once async write is published on disk");
 
     st.close();
 

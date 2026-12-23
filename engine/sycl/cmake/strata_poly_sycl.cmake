@@ -81,8 +81,8 @@ target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 # the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
 add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
-            ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp ${_poly_src}/poly/nanbeige.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/spark25.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
@@ -121,6 +121,11 @@ if(BUILD_TESTING)
   target_link_libraries(think_budget_test PRIVATE Threads::Threads)
   add_test(NAME think_budget_test COMMAND think_budget_test)
   set_tests_properties(think_budget_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(sampler_guard_test ${_poly_src}/poly/sampler_guard_test.cpp)
+  target_include_directories(sampler_guard_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_guard_test COMMAND sampler_guard_test)
+  set_tests_properties(sampler_guard_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
@@ -204,17 +209,10 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_draft_head_screen COMMAND poly_sycl_draft_head_screen_test)
   set_tests_properties(poly_sycl_draft_head_screen PROPERTIES LABELS "sycl;gpu;poly;qwen4" RESOURCE_LOCK sycl_gpu
                        SKIP_RETURN_CODE 77 TIMEOUT 600)
-  add_executable(poly_spark25_test ${_poly_src}/poly/spark25_test.cpp)
-  target_include_directories(poly_spark25_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly)
-  target_link_libraries(poly_spark25_test PRIVATE strata_poly_sycl_engine)
-  add_test(NAME poly_spark25_test COMMAND poly_spark25_test)
-  set_tests_properties(poly_spark25_test PROPERTIES LABELS "sycl;gpu;poly;synthetic" RESOURCE_LOCK sycl_gpu
-                       SKIP_RETURN_CODE 77 TIMEOUT 300)
-  add_executable(poly_nanbeige_dflash2_test ${_poly_src}/poly/nanbeige_dflash2_test.cpp)
-  target_include_directories(poly_nanbeige_dflash2_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly)
-  target_compile_options(poly_nanbeige_dflash2_test PRIVATE -Wno-unused-parameter -fp-model=precise)
-  target_link_libraries(poly_nanbeige_dflash2_test PRIVATE strata_poly_sycl_engine)
-  add_test(NAME poly_nanbeige_dflash2_test COMMAND poly_nanbeige_dflash2_test)
-  set_tests_properties(poly_nanbeige_dflash2_test PROPERTIES LABELS "sycl;gpu;poly;synthetic" RESOURCE_LOCK sycl_gpu
-                       SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(poly_likeliest_guard_test ${_poly_src}/poly/likeliest_guard_test.cpp)
+  target_include_directories(poly_likeliest_guard_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly)
+  target_link_libraries(poly_likeliest_guard_test PRIVATE strata_poly_sycl_engine)
+  add_test(NAME poly_likeliest_guard_test COMMAND poly_likeliest_guard_test)
+  set_tests_properties(poly_likeliest_guard_test PROPERTIES LABELS "sycl;gpu;poly;synthetic" RESOURCE_LOCK sycl_gpu
+                       SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()

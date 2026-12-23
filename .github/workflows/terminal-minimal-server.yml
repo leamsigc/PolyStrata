@@ -15,6 +15,7 @@ on:
       - terminal/tools/run_unittest_parallel.py
       - terminal/tools/strata_tokenizer.py
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/terminal-minimal-server.yml
       - terminal/requirements.txt
@@ -32,11 +33,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: terminal-minimal-server-${{ github.ref }}
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: terminal-minimal-server-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fake-engine:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
     name: Linux / runtime requirements only
     runs-on: ubuntu-latest
     timeout-minutes: 20

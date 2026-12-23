@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/gpu/metal.hpp"
+#include "pipeline_cache.hpp"
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -46,7 +47,7 @@ void dispatch(const char* library, const std::string& source, const char* name, 
               void* stream, gpu::metal::Grid groups, uint32_t threads, gpu::metal::Resources resources = {},
               size_t threadgroup_bytes = 0, bool fast_math = false) {
     std::string error;
-    auto* p = gpu::metal::pipeline(library, source.c_str(), name, error, fast_math);
+    auto* p = strata::poly::metal_detail::pipeline(library, source.c_str(), name, error, fast_math);
     if (!p) throw std::runtime_error(error);
     auto has_indirect_table2 = [](const auto& r) -> bool {
         if constexpr (requires { r.indirect_table2; }) return r.indirect_table2 != nullptr;

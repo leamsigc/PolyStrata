@@ -1458,12 +1458,14 @@ DiskMatch DiskConversationStore::best(const int32_t* prompt, size_t n) const {
 }
 
 bool DiskConversationStore::holds(const std::vector<int32_t>& ids,
-                                  const std::vector<int64_t>* required_checks) const {
+                                  const std::vector<int64_t>* required_checks,
+                                  bool durable_only) const {
     if (!open_.load(std::memory_order_acquire) || ids.empty()) return false;
     const uint64_t key = disk_prefix_key(ids.data(), ids.size(), opts_.identity);
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_) {
         if (!e->mine || e->key != key || e->tokens != ids) continue;
+        if (durable_only && e->job != nullptr) continue;
         if (!required_checks || required_checks->empty()) return true;
         bool all_found = true;
         for (int64_t cp : *required_checks) {

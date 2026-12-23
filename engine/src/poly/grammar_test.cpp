@@ -916,18 +916,34 @@ void test_sampler_parity() {
             std::mt19937_64 r(11);
             CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 34);
 
-            // +INFINITY exact tie among allowed tokens -> lowest id wins
+            // +INFINITY among allowed tokens is excluded as non-finite corruption -> finite tie winner (34) wins
+            set_nonfinite_logit_warnings(false);
             if (n_vocab > 60) {
                 logits[36] = INFINITY;
                 logits[50] = INFINITY;
-                CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 36);
+                CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 34);
             }
 
-            // All allowed tokens are NaN or -INFINITY (disallowed tokens finite) -> first_allowed (0) wins
+            // All allowed tokens are NaN (disallowed tokens finite) -> fail fast with NonFiniteLogitsError
             std::fill(logits.begin(), logits.end(), qnan);
             logits[1] = 100.0f;  // disallowed
             if (n_vocab > 16) logits[16] = 200.0f;  // disallowed
+            {
+                bool threw = false;
+                try {
+                    (void) sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data());
+                } catch (const NonFiniteLogitsError&) {
+                    threw = true;
+                }
+                CHECK(threw);
+            }
+
+            // All allowed tokens are legally -INFINITY (disallowed tokens finite) -> first_allowed (0) wins
+            std::fill(logits.begin(), logits.end(), -INFINITY);
+            logits[1] = 100.0f;  // disallowed
+            if (n_vocab > 16) logits[16] = 200.0f;  // disallowed
             CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 0);
+            set_nonfinite_logit_warnings(true);
 
             // All-disallowed bitmask -> safe fallback to 0 for both greedy and stochastic
             std::fill(mask.begin(), mask.end(), 0);

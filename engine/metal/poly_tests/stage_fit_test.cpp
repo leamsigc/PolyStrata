@@ -256,6 +256,82 @@ void test_parse_metal_bool_env() {
         }
         CHECK(threw);
     }
+
+    // STRATA_METAL_END_READ_STAGE_FREE: null/empty -> -1 (auto: <= 18 GiB on, > 18 GiB off), 0/off/false -> 0, 1/on/true -> 1, invalid -> throws.
+    CHECK(Engine::parse_metal_end_read_stage_free_env(nullptr) == -1);
+    CHECK(Engine::parse_metal_end_read_stage_free_env("") == -1);
+    for (const char* f : {"0", "false", "off", "OFF"}) CHECK(Engine::parse_metal_end_read_stage_free_env(f) == 0);
+    for (const char* t : {"1", "true", "on", "ON"}) CHECK(Engine::parse_metal_end_read_stage_free_env(t) == 1);
+    for (const char* bad : {"maybe", "2", "-1"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_end_read_stage_free_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_END_READ_STAGE_FREE") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+
+    // STRATA_METAL_END_READ_UNCLAMP: null/empty -> -1 (auto: <= 18 GiB on, > 18 GiB off), 0/off -> 0, 1/on -> 1, invalid -> throws.
+    CHECK(Engine::parse_metal_end_read_unclamp_env(nullptr) == -1);
+    CHECK(Engine::parse_metal_end_read_unclamp_env("") == -1);
+    for (const char* f : {"0", "false", "off"}) CHECK(Engine::parse_metal_end_read_unclamp_env(f) == 0);
+    for (const char* t : {"1", "true", "on"}) CHECK(Engine::parse_metal_end_read_unclamp_env(t) == 1);
+    for (const char* bad : {"maybe", "2", "-1"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_end_read_unclamp_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_END_READ_UNCLAMP") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+
+    // STRATA_METAL_END_READ_RESEED: null/empty -> -1 (default off, opt-in via 1/on/true), 0/off -> 0, 1/on -> 1, invalid -> throws.
+    CHECK(Engine::parse_metal_end_read_reseed_env(nullptr) == -1);
+    CHECK(Engine::parse_metal_end_read_reseed_env("") == -1);
+    for (const char* f : {"0", "false", "off"}) CHECK(Engine::parse_metal_end_read_reseed_env(f) == 0);
+    for (const char* t : {"1", "true", "on"}) CHECK(Engine::parse_metal_end_read_reseed_env(t) == 1);
+    for (const char* bad : {"maybe", "2", "-1"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_end_read_reseed_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_END_READ_RESEED") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+
+    // STRATA_METAL_END_READ_RESEED_MAX: null/empty -> 512, valid 0..16384, invalid -> throws.
+    CHECK(Engine::parse_metal_end_read_reseed_max_env(nullptr) == 512);
+    CHECK(Engine::parse_metal_end_read_reseed_max_env("") == 512);
+    CHECK(Engine::parse_metal_end_read_reseed_max_env("0") == 0);
+    CHECK(Engine::parse_metal_end_read_reseed_max_env("128") == 128);
+    CHECK(Engine::parse_metal_end_read_reseed_max_env("16384") == 16384);
+    for (const char* bad : {"-1", "16385", "99999999999999999999", "abc", " 64", "64x", "+64"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_end_read_reseed_max_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_END_READ_RESEED_MAX") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+
+    // STRATA_METAL_POOL_RESEED_INPLACE: null/empty -> -1 (auto: <= 18 GiB on, > 18 GiB off), 0/off -> 0, 1/on -> 1, invalid -> throws.
+    CHECK(Engine::parse_metal_pool_reseed_inplace_env(nullptr) == -1);
+    CHECK(Engine::parse_metal_pool_reseed_inplace_env("") == -1);
+    for (const char* f : {"0", "false", "off"}) CHECK(Engine::parse_metal_pool_reseed_inplace_env(f) == 0);
+    for (const char* t : {"1", "true", "on"}) CHECK(Engine::parse_metal_pool_reseed_inplace_env(t) == 1);
+    for (const char* bad : {"maybe", "2", "-1"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_pool_reseed_inplace_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_POOL_RESEED_INPLACE") != std::string::npos;
+        }
+        CHECK(threw);
+    }
 }
 
 void test_parse_metal_moe_agg_window_env() {

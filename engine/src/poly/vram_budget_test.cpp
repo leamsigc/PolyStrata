@@ -1091,6 +1091,66 @@ void test_wait_with_periodic_kick() {
     }
 }
 
+void test_wddm_shared_guard_and_linux_uma_cap() {
+    // 1. Intentional shared_exp_slabs_ must be subtracted so STRATA_HIP_UMA_SHARED_EXPERTS=1
+    //    never triggers a self-destruct feedback loop evicting Dedicated VRAM experts (B6.1).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 11 * GiB;
+        in.intentional_shared_bytes = 10 * GiB;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 2 * GiB;
+        CHECK(compute_wddm_shared_guard_tax(in) == 0);  // 11 - 10 = 1 GiB <= 2 GiB baseline
+    }
+
+    // 2. Desktop OS RAM pressure without GPU Shared spill must not penalize Dedicated VRAM (M1.2).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 1536 * MiB;
+        in.intentional_shared_bytes = 0;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 1 * GiB;
+        CHECK(compute_wddm_shared_guard_tax(in) == 0);
+    }
+
+    // 3. Active WDDM Shared spill combines spill excess and OS floor shortfall via std::max, NOT += (M1.2).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 6 * GiB;  // 4 GiB over 2 GiB baseline
+        in.intentional_shared_bytes = 0;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 1536 * MiB;  // 1.5 GiB below 3 GiB floor
+        CHECK(compute_wddm_shared_guard_tax(in) == 4 * GiB);
+
+        // When OS shortfall exceeds spill excess during active spill, OS shortfall governs.
+        in.shared_used_bytes = 2560 * MiB;    // 512 MiB over baseline
+        in.os_avail_phys_bytes = 1 * GiB;     // 2 GiB below 3 GiB floor
+        CHECK(compute_wddm_shared_guard_tax(in) == 2 * GiB);
+    }
+
+    // 4. Linux AMD iGPU UMA cap preserves large BIOS dedicated VRAM carveouts (M9) while still
+    //    clamping GTT oversubscription on small-carveout APUs.
+    {
+        // 128 GiB APU with 96 GiB BIOS VRAM carveout (80 GiB free) + 32 GiB OS RAM (28 GiB avail):
+        // hip_free=90 GiB must NOT be clamped down to 25 GiB.
+        CHECK(compute_linux_hip_uma_free_cap(90 * GiB, 28 * GiB, 80 * GiB) == 90 * GiB);
+
+        // 64 GiB APU with 48 GiB BIOS VRAM carveout (40 GiB free) + 16 GiB OS RAM (12 GiB avail):
+        CHECK(compute_linux_hip_uma_free_cap(45 * GiB, 12 * GiB, 40 * GiB) == 45 * GiB);
+
+        // 32 GiB APU with 512 MiB carveout (256 MiB free), 20 GiB MemAvailable, 26 GiB GTT reported:
+        // os_headroom = min(3 GiB, 20/8=2.5 GiB) = 2.5 GiB -> safe_uma = 17.5 GiB + 256 MiB.
+        const uint64_t cap = compute_linux_hip_uma_free_cap(26 * GiB, 20 * GiB, 256 * MiB);
+        CHECK(cap == (20 * GiB - (20 * GiB) / 8 + 256 * MiB));
+
+        // MemAvailable == 0 leaves hip_free untouched.
+        CHECK(compute_linux_hip_uma_free_cap(40 * GiB, 0, 0) == 40 * GiB);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1121,6 +1181,7 @@ int main() {
     test_parse_max_vram_mib_strict_758();
     test_wddm_8gb_secondary_request_floor_guard();
     test_wait_with_periodic_kick();
+    test_wddm_shared_guard_and_linux_uma_cap();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

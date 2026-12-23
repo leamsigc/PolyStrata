@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -831,7 +831,61 @@ class TestQualityGraders(unittest.TestCase):
         self.assertEqual(args.quality_longctx_tokens, 8000)
 
 
+class TestConcurrentTiming(unittest.TestCase):
+    def run_timed_turns(self, first_delay):
+        # Each concurrent reader advances its own clock as it receives two SSE chunks.
+        class Clock(threading.local):
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+        clock = Clock()
+        delays = (first_delay, 0.250, 0.375, 0.500)
+
+        def chunks(delay):
+            clock.now += delay
+            yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n'
+            clock.now += 0.250
+            yield b'data: {"choices":[{"delta":{"content":"last"}}]}\n'
+            yield b'data: [DONE]\n'
+
+        @contextmanager
+        def response(request, timeout):
+            prompt = json.loads(request.data)["messages"][-1]["content"]
+            turn = re.search(r"stream=stream_[a-z] \| turn=(\d+)", prompt)
+            yield chunks(delays[int(turn[1]) - 1] if turn else 0.0)  # Prefix priming has no turn number.
+
+        with mock.patch.object(bench, "time", clock), mock.patch.object(bench.urllib.request, "urlopen", response), \
+                mock.patch.object(bench, "get_swap_used_mib", return_value=None):
+            return bench.run_suite_concurrent(
+                "http://localhost", "mock", None, bench.EngineLogCursor(None), timeout_s=30,
+                shared_prefix_tokens=300, concurrency=2, concurrent_turns=4, concurrent_turn_tokens=100,
+            )
+
+    def test_concurrent_ttft_drift_and_decode_window(self):
+        res = self.run_timed_turns(0.125)
+        self.assertEqual([t["ttft_ms"] for t in res["turns"]], [125, 250, 375, 500])
+        self.assertEqual(res["ttft_drift_ratio"], 4.0)
+        self.assertEqual(res["turns"][3]["agg_decode_window_s"], 0.25)
+        self.assertEqual(res["turns"][3]["agg_decode_tps"], 12.0)
+        self.assertEqual(res["turns"][3]["agg_tps"], 5.33)
+        self.assertGreater(res["agg_decode_tps"], res["mean_agg_tps"])
+
+    def test_zero_initial_ttft_has_no_drift_ratio(self):
+        res = self.run_timed_turns(0.0)
+        self.assertEqual(res["turns"][0]["ttft_ms"], 0.0)
+        self.assertEqual(res["turns"][-1]["ttft_ms"], 500.0)
+        self.assertIsNone(res["ttft_drift_ratio"])
+
+
 class TestMockServerEndToEnd(unittest.TestCase):
+    def assert_reported_drift(self, suite):
+        first = suite["turns"][0]["ttft_ms"]
+        last = suite["turns"][-1]["ttft_ms"]
+        self.assertGreaterEqual(first, 0)
+        self.assertEqual(suite["ttft_drift_ratio"], round(last / first, 3) if first else None)
+
     def test_full_attach_mode_all_four_suites_save_and_compare(self):
         with tempfile.TemporaryDirectory() as td:
             eng_log = Path(td) / "engine.log"
@@ -876,7 +930,7 @@ class TestMockServerEndToEnd(unittest.TestCase):
             self.assertGreater(cc["mean_agg_tps"], 0)
             self.assertGreater(cc["final_turn_agg_tps"], 0)
             self.assertGreater(cc["agg_decode_tps"], 0)
-            self.assertIsNotNone(cc["ttft_drift_ratio"])
+            self.assert_reported_drift(cc)
             self.assertEqual([t["max_tokens"] for t in cc["turns"]], [128, 128, 128, 256])
             self.assertIn("[progress]", summary_text)
             self.assertIn("agg_decode=", summary_text)
@@ -965,12 +1019,10 @@ class TestMockServerEndToEnd(unittest.TestCase):
 
             self.assertTrue(res["cow_isolation_pass"])
             self.assertEqual(len(res["turns"]), 4)
-            # TTFT drift must reflect Turn 4 >> Turn 1 prefill growth
-            self.assertGreater(res["ttft_drift_ratio"], 2.0)
-            self.assertGreater(res["turns"][3]["ttft_ms"], res["turns"][0]["ttft_ms"])
-            # Pure decode aggregate (excluding prefill TTFT) must exceed wall aggregate on prefill-heavy Turn 4
-            self.assertGreater(res["turns"][3]["agg_decode_tps"], res["turns"][3]["agg_tps"])
-            self.assertGreater(res["agg_decode_tps"], res["mean_agg_tps"])
+            # Real HTTP timings include scheduling jitter. TestConcurrentTiming controls the exact delays.
+            self.assert_reported_drift(res)
+            self.assertGreater(res["turns"][3]["ttft_ms"], 0)
+            self.assertGreater(res["turns"][3]["agg_decode_tps"], 0)
             # Exact per-turn swap trajectory & Turn1->Turn4 swap_drift_mib
             self.assertEqual([t["swap_mib"] for t in res["turns"]], [1030.0, 1065.0, 1120.0, 1190.0])
             self.assertEqual(res["swap_before_turn_1_mib"], 1010.0)

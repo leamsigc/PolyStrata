@@ -1,0 +1,99 @@
+name: macOS Checks
+
+# Run py-tools for setup, packaging and Python changes on PRs. Native-only
+# changes still get Linux and Windows py-tools and the full macOS push check.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/check.yml
+      - .github/workflows/check-macos.yml
+      - tools/check
+      - tools/test_*.py
+      - terminal/requirements*.txt
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/bench/micro/**
+      - engine/third_party/**
+      - tests/**
+      - terminal/tests/**
+      - terminal/serve/**
+      - terminal/polystrata.py
+      - terminal/strata.py
+      - terminal/setup.py
+      - terminal/strata_cli/**
+      - terminal/strata_control/**
+      - terminal/tools/**
+      - tools/packaging/**
+      - tools/docker/**
+      - engine/metal/**
+      - engine/sycl/**
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths:
+      - .github/workflows/check.yml
+      - .github/workflows/check-macos.yml
+      - tools/check
+      - tools/test_*.py
+      - terminal/requirements*.txt
+      - engine/metal/setup_mac.py
+      - engine/sycl/setup_intel.py
+      - engine/**/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - terminal/tests/**
+      - terminal/serve/**
+      - terminal/polystrata.py
+      - terminal/strata.py
+      - terminal/setup.py
+      - terminal/strata_cli/**
+      - terminal/strata_control/**
+      - terminal/tools/**
+      - tools/packaging/**
+      - tools/docker/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: checks-macos-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
+    name: macOS / Python terminal/tools/
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: terminal/requirements*.txt
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
+      - name: tools/check
+        run: python tools/check --only py-tools --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+      - name: Logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-macos
+          path: |
+            ${{ runner.temp }}/check/*.log
+            ${{ runner.temp }}/check/result.json
+          retention-days: 7

@@ -7,10 +7,13 @@
 #include <vector>
 int main(int argc,char** argv){
     if(argc<2 || argc>3)return 2;
-    auto* ctx=ggml_init({32*1024*1024,nullptr,false});auto* file=gguf_init_empty();
     const std::string requested=argc==3?argv[2]:"lfm2moe";
     const bool fp16_only=requested=="qwen35moe-fp16";
-    const std::string arch=fp16_only?"qwen35moe":requested;
+    const bool qwen4tree=requested=="qwen4exp-tree"||requested=="qwen4exp-tree256";
+    const bool qwen4tree256=requested=="qwen4exp-tree256";
+    const bool qwen4_merged=requested=="qwen4exp-merged";
+    auto* ctx=ggml_init({size_t(qwen4tree?64:32)*1024*1024,nullptr,false});auto* file=gguf_init_empty();
+    const std::string arch=fp16_only?"qwen35moe":((qwen4tree||qwen4_merged)?"qwen4exp":requested);
     const int head_dim=fp16_only?48:64;
     const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",qwen4=arch=="qwen4exp",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4",
                ink=arch=="inkling2_loop";
@@ -26,6 +29,88 @@ int main(int argc,char** argv){
         else std::copy(values.begin(),values.end(),static_cast<float*>(t->data));
         gguf_add_tensor(file,t);
     };
+    if(qwen4tree){
+        // Synthetic 3-layer Qwen4 topology (n_embd=512) matching DFlash2 geometry for full-graph + batch DFlash2 E2E tests.
+        // Uses deterministic non-periodic weights (realistic logit margins) so greedy argmax does not flip on 1e-6 Q8_1 ties.
+        auto tree_tensor=[&](std::string name,std::vector<int64_t> shape,bool quant=false,bool norm=false,float amp=0.05f){
+            auto* t=ggml_new_tensor(ctx,quant?GGML_TYPE_Q8_0:GGML_TYPE_F32,shape.size(),shape.data());ggml_set_name(t,name.c_str());
+            std::vector<float> values(ggml_nelements(t));
+            uint64_t h=0x9e3779b97f4a7c15ULL;
+            for(unsigned char ch:name) h=(h^ch)*0xbf58476d1ce4e5b9ULL;
+            for(size_t i=0;i<values.size();++i){
+                if(norm){values[i]=1.f;continue;}
+                uint64_t z=(h+=0x9e3779b97f4a7c15ULL);
+                z=(z^(z>>30))*0xbf58476d1ce4e5b9ULL;
+                z=(z^(z>>27))*0x94d049bb133111ebULL;
+                z^=(z>>31);
+                const float u=float(z>>40)*(1.0f/16777216.0f)*2.0f-1.0f;
+                values[i]=amp*u;
+            }
+            if(quant)ggml_quantize_chunk(GGML_TYPE_Q8_0,values.data(),t->data,0,values.size()/shape[0],shape[0],nullptr);
+            else std::copy(values.begin(),values.end(),static_cast<float*>(t->data));
+            gguf_add_tensor(file,t);
+        };
+        constexpr int kEmbd=512,kHc=4,kHcDim=kEmbd*kHc,kHcLr=256,kVocab=256,kExp=4,kUsed=2,kFf=512;
+        integer("block_count",3);integer("embedding_length",kEmbd);integer("vocab_size",kVocab);
+        integer("expert_count",kExp);integer("expert_used_count",kUsed);
+        integer("expert_feed_forward_length",kFf);integer("expert_shared_feed_forward_length",kFf);
+        integer("expert_gating_func",2);real("attention.layer_norm_rms_epsilon",1e-5f);real("rope.freq_base",10000);
+        integer("hyper_connection.count",kHc);integer("hyper_connection.low_rank",kHcLr);
+        const int t_hd=qwen4tree256?256:64;
+        integer("attention.head_count",4);integer("attention.head_count_kv",1);
+        integer("attention.key_length",t_hd);integer("attention.value_length",t_hd);integer("rope.dimension_count",64);
+        integer("ssm.state_size",128);integer("ssm.group_count",2);integer("ssm.time_step_rank",4);
+        integer("ssm.inner_size",512);integer("ssm.conv_kernel",4);
+        uint32_t rec[]={1,0,0},ratios[]={0,4,4},ple_layers[]={1},mult[]={131,257,521},offs[]={0,16,32,48},vocs[]={16,16,16,16};
+        gguf_set_arr_data(file,"qwen4exp.attention.recurrent_layers",GGUF_TYPE_UINT32,rec,3);
+        gguf_set_arr_data(file,"qwen4exp.attention.compress_ratios",GGUF_TYPE_UINT32,ratios,3);
+        integer("attention.indexer.head_count",4);integer("attention.indexer.key_length",128);integer("attention.indexer.top_k",16);
+        gguf_set_arr_data(file,"qwen4exp.ple.layers",GGUF_TYPE_UINT32,ple_layers,1);
+        integer("ple.ngram_size",3);integer("ple.heads_per_ngram",2);integer("ple.conv_kernel",4);
+        integer("embedding_length_per_layer_input",128);integer("ple.eos_token_id",0);
+        gguf_set_arr_data(file,"qwen4exp.ple.layer_multipliers",GGUF_TYPE_UINT32,mult,3);
+        gguf_set_arr_data(file,"qwen4exp.ple.head_offsets",GGUF_TYPE_UINT32,offs,4);
+        gguf_set_arr_data(file,"qwen4exp.ple.head_vocab_sizes",GGUF_TYPE_UINT32,vocs,4);
+        tree_tensor("token_embd.weight",{kEmbd,kVocab},true,false,0.20f);
+        tree_tensor("output_hc_norm.weight",{kHcDim},false,true);
+        tree_tensor("output_hc_down.weight",{kHcDim,kHcLr},true);
+        tree_tensor("output_hc_up.weight",{kHcLr,kHcDim},true);
+        tree_tensor("per_layer_token_embd.weight",{128,64},true,false,0.10f);
+        tree_tensor("output.weight",{kEmbd,kVocab},true,false,0.35f);
+        for(int layer=0;layer<3;++layer){
+            std::string p="blk."+std::to_string(layer)+".";
+            for(auto part:{"attn","ffn"}){
+                std::string h=p+"hc_"+part+"_";
+                tree_tensor(h+"norm.weight",{kHcDim},false,true);
+                tree_tensor(h+"down.weight",{kHcDim,kHcLr},true);
+                tree_tensor(h+"inject.weight",{kHcDim,kHc},true);
+                tree_tensor(h+"up.weight",{kHcLr,kHcDim},true);
+            }
+            if(layer==1){
+                tree_tensor(p+"ple_key.weight",{kEmbd,kHcDim},true);tree_tensor(p+"ple_value.weight",{kEmbd,kEmbd},true);
+                for(auto nm:{"ple_norm_key.weight","ple_norm_query.weight","ple_norm_conv.weight"})tree_tensor(p+nm,{kHcDim},false,true);
+                tree_tensor(p+"ple_conv1d.weight",{4,kHcDim});
+            }
+            if(layer==0){
+                tree_tensor(p+"attn_qkv_gate.weight",{kEmbd,1536},true);
+                tree_tensor(p+"ssm_beta_alpha.weight",{kEmbd,8},true);
+                tree_tensor(p+"ssm_conv1d.weight",{4,1024});tree_tensor(p+"ssm_dt.bias",{4});tree_tensor(p+"ssm_a",{4});
+                tree_tensor(p+"ssm_norm.weight",{128},false,true);tree_tensor(p+"ssm_out.weight",{kEmbd,kEmbd},true);
+            }else{
+                tree_tensor(p+"indexer.q_proj.weight",{kEmbd,512},true);tree_tensor(p+"indexer.k_proj.weight",{kEmbd,128},true);
+                tree_tensor(p+"indexer.q_norm.weight",{128},false,true);tree_tensor(p+"indexer.k_norm.weight",{128},false,true);
+                const float attn_sc=qwen4tree256?0.015f:0.03f;
+                tree_tensor(p+"attn_q.weight",{kEmbd,8*t_hd},true,false,attn_sc);tree_tensor(p+"attn_k.weight",{kEmbd,t_hd},true,false,attn_sc);tree_tensor(p+"attn_v.weight",{kEmbd,t_hd},true,false,attn_sc);
+                tree_tensor(p+"attn_output.weight",{4*t_hd,kEmbd},true,false,attn_sc);tree_tensor(p+"attn_q_norm.weight",{t_hd},false,true);tree_tensor(p+"attn_k_norm.weight",{t_hd},false,true);
+            }
+            tree_tensor(p+"ffn_gate_shexp.weight",{kEmbd,kFf},true);tree_tensor(p+"ffn_up_shexp.weight",{kEmbd,kFf},true);
+            tree_tensor(p+"ffn_down_shexp.weight",{kFf,kEmbd},true);tree_tensor(p+"ffn_gate_inp_shexp.weight",{kEmbd});
+            tree_tensor(p+"ffn_gate_inp.weight",{kEmbd,kExp});
+            tree_tensor(p+"ffn_gate_up_exps.weight",{kEmbd,2*kFf,kExp},true);
+            tree_tensor(p+"ffn_down_exps.weight",{kFf,kEmbd,kExp},true);
+        }
+        bool ok=gguf_write_to_file(file,argv[1],false);gguf_free(file);ggml_free(ctx);return ok?0:1;
+    }
     if(ink){
         constexpr int kLayers=4,kEmbd=256,kVocab=64,kFfExp=256,kExp=4,kUsed=2,kHead=2,kKv=1,kDim=128,kRel=16,kTaps=4,kWin=16,kRank=32;
         const uint32_t swa[kLayers]={1u,1u,0u,1u};
@@ -146,9 +231,14 @@ int main(int argc,char** argv){
                 tensor(p+"indexer.q_norm.weight",{128},false,true);tensor(p+"indexer.k_norm.weight",{128},false,true);
             }
             if(layer==0){
-                tensor(p+"attn_qkv.weight",{256,512},true);tensor(p+"attn_gate.weight",{256,256},true);
+                if(qwen4_merged){
+                    tensor(p+"attn_qkv_gate.weight",{256,768},true);
+                    tensor(p+"ssm_beta_alpha.weight",{256,4},true);
+                }else{
+                    tensor(p+"attn_qkv.weight",{256,512},true);tensor(p+"attn_gate.weight",{256,256},true);
+                    tensor(p+"ssm_alpha.weight",{256,2},true);tensor(p+"ssm_beta.weight",{256,2},true);
+                }
                 tensor(p+"ssm_conv1d.weight",{4,512});tensor(p+"ssm_dt.bias",{2});tensor(p+"ssm_a",{2});
-                tensor(p+"ssm_alpha.weight",{256,2},true);tensor(p+"ssm_beta.weight",{256,2},true);
                 tensor(p+"ssm_norm.weight",{128},false,true);tensor(p+"ssm_out.weight",{256,256},true);
             }else{
                 tensor(p+"attn_q.weight",{256,512},true);tensor(p+"attn_k.weight",{256,64},true);tensor(p+"attn_v.weight",{256,64},true);

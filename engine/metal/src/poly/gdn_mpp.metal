@@ -500,11 +500,20 @@ kernel void poly_gdn_wy_prepare(constant GdnMppArgs& a [[buffer(0)]],
     op_wu.run(tMs, tK, tW_out);
 }
 
+#ifdef STRATA_GDN_BF16
+inline ushort gdn_mpp_f32_to_bf16_rtne(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+#endif
+
 // Stage 2: Minimal 2-matmul sequential state recurrence (W@S and K^T@Dh_suf only).
 // VT=64: Grid {heads * 2, 1, 1}, Threads 256, 24.25 KiB TG mem.
 // VT=32: Grid {heads * 4, 1, 1}, Threads 256, 12.25 KiB TG mem.
 // Saves S_chunk[c, h, 128, 128] (half) and overwrites uh_delta[c, h, 64, 128] with Delta (half).
-template<int VT>
+template<int VT, bool STATE_BF16>
 kernel void poly_gdn_wy_state_scan_impl(constant GdnMppArgs& a [[buffer(0)]],
                                         uint tg [[threadgroup_position_in_grid]],
                                         ushort tid [[thread_index_in_threadgroup]]) {
@@ -547,7 +556,17 @@ kernel void poly_gdn_wy_state_scan_impl(constant GdnMppArgs& a [[buffer(0)]],
     for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
         if (cS.is_valid_element(i)) {
             const auto ids = cS.get_multidimensional_index(i);
-            cS[i] = state[ulong(c0 + ids[0]) * 128ul + ulong(ids[1])];
+            const ulong off = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
+#ifdef STRATA_GDN_BF16
+            if constexpr (STATE_BF16) {
+                const ushort b = reinterpret_cast<device const ushort*>(state)[off];
+                cS[i] = as_type<float>(uint(b) << 16u);
+            } else {
+                cS[i] = state[off];
+            }
+#else
+            cS[i] = state[off];
+#endif
         }
     }
 
@@ -624,12 +643,26 @@ kernel void poly_gdn_wy_state_scan_impl(constant GdnMppArgs& a [[buffer(0)]],
     for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
         if (cS.is_valid_element(i)) {
             const auto ids = cS.get_multidimensional_index(i);
-            state[ulong(c0 + ids[0]) * 128ul + ulong(ids[1])] = cS[i];
+            const ulong off = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
+#ifdef STRATA_GDN_BF16
+            if constexpr (STATE_BF16) {
+                reinterpret_cast<device ushort*>(state)[off] = gdn_mpp_f32_to_bf16_rtne(cS[i]);
+            } else {
+                state[off] = cS[i];
+            }
+#else
+            state[off] = cS[i];
+#endif
         }
     }
 }
-template [[host_name("poly_gdn_wy_state_scan")]] kernel decltype(poly_gdn_wy_state_scan_impl<64>) poly_gdn_wy_state_scan_impl<64>;
-template [[host_name("poly_gdn_wy_state_scan_v32")]] kernel decltype(poly_gdn_wy_state_scan_impl<32>) poly_gdn_wy_state_scan_impl<32>;
+#ifdef STRATA_GDN_BF16
+template [[host_name("poly_gdn_wy_state_scan_bf16")]] kernel decltype(poly_gdn_wy_state_scan_impl<64, true>) poly_gdn_wy_state_scan_impl<64, true>;
+template [[host_name("poly_gdn_wy_state_scan_v32_bf16")]] kernel decltype(poly_gdn_wy_state_scan_impl<32, true>) poly_gdn_wy_state_scan_impl<32, true>;
+#else
+template [[host_name("poly_gdn_wy_state_scan")]] kernel decltype(poly_gdn_wy_state_scan_impl<64, false>) poly_gdn_wy_state_scan_impl<64, false>;
+template [[host_name("poly_gdn_wy_state_scan_v32")]] kernel decltype(poly_gdn_wy_state_scan_impl<32, false>) poly_gdn_wy_state_scan_impl<32, false>;
+#endif
 
 // Stage 3: 100% parallel output + fused RMSNorm + sigmoid/silu gate.
 // Grid: {num_chunks * 2, heads, 1}, Threads: 128 (4 SIMD groups), 16.1 KiB TG mem!

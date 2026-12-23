@@ -853,8 +853,8 @@ __global__ void save_spec_kv_f32_kernel(const float* __restrict__ kblk, const fl
 }
 
 // ============================================================================
-// Generalized GQA Attention (supports 8:1, 6:1, 4:1, etc. + is_causal + sliding window)
-// Each CTA handles 32 queries = 8 block rows x up to 4 Q-heads (q_tiles = (gqa + 3) / 4 per KV head).
+// Generalized GQA Attention (supports 8:1, 4:1, etc. + is_causal + sliding window)
+// Each CTA handles 32 queries = 8 block rows x 4 Q-heads (q_tiles = gqa / 4 per KV head).
 // ============================================================================
 
 constexpr int AS_F32 = 132;
@@ -880,7 +880,7 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
 
     const int s = *anchor_pos;
@@ -899,7 +899,7 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, g = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk && g < gqa) {
+        if (row < n_blk) {
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + g) * kHd + d4 * 4);
             v.x *= scale;
             v.y *= scale;
@@ -980,8 +980,8 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2, g = qt * 4 + (qi & 3);
-                    bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
+                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                    bool ok = (row < n_blk) && (k < nkeys);
                     if (ok) {
                         if (k < nprev) {
                             ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
@@ -1122,7 +1122,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
 
@@ -1142,7 +1142,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, g = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk && g < gqa)
+        if (row < n_blk)
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + g) * kHd + d4 * 4);
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale),
                           (_Float16) (v.w * scale)};
@@ -1210,8 +1210,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             const int t = k_tile + l16;
             const int k = k0 + t;
             const int row = qi >> 2;
-            const int g = qt * 4 + (qi & 3);
-            bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
+            bool ok = (row < n_blk) && (k < nkeys);
             if (ok) {
                 if (k < nprev) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                 else if (is_causal) ok = (k - nprev) <= row;
@@ -1326,7 +1325,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
 
     const int warp = tid >> 5, lane = tid & 31;
@@ -1351,7 +1350,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, gq = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk && gq < gqa)
+        if (row < n_blk)
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + gq) * kHd + d4 * 4);
         const uint32_t p0 = df2_f2bf16x2(v.x * scale, v.y * scale);
         const uint32_t p1 = df2_f2bf16x2(v.z * scale, v.w * scale);
@@ -1444,8 +1443,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             df2_mma_bf16_m16n8k16(sc1, a0, a1, a2, a3, b2, b3);
         }
         auto store_sc = [&](int qi, int t, float val) {
-            const int k = k0 + t, row = qi >> 2, gq = qt * 4 + (qi & 3);
-            bool ok = (row < n_blk) && (gq < gqa) && (k < nkeys);
+            const int k = k0 + t, row = qi >> 2;
+            bool ok = (row < n_blk) && (k < nkeys);
             if (ok) {
                 if (k < nprev) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                 else if (is_causal) ok = (k - nprev) <= row;
@@ -1556,10 +1555,10 @@ __global__ void attn_merge_kernel(const float* part, const int32_t* anchor_pos, 
     const int tile_idx = a >> 5, qi = a & 31, d = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
     const int row = qi >> 2, g = qt * 4 + (qi & 3);
-    if (row >= n_blk || g >= gqa) return;
+    if (row >= n_blk) return;
 
     const int s = *anchor_pos;
     const int lo = (window > 0 && s - (window - 1) > 0) ? s - (window - 1) : 0;
@@ -3671,7 +3670,7 @@ struct DFlash2Drafter::Impl {
         const size_t TAP_N = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
         const size_t block_w = std::max<size_t>({N, HQ, I});
         const size_t ctx_w = std::max<size_t>(TAP_N, N);
-        const int n_tiles = cfg.num_kv_heads * (((cfg.num_heads / cfg.num_kv_heads) + 3) / 4);
+        const int n_tiles = cfg.num_kv_heads * ((cfg.num_heads / cfg.num_kv_heads) / 4);
         const size_t part_n = (size_t) kMaxAttnChunks * (size_t) n_tiles * 32u * 130u;
 
         void *hm = nullptr, *dm = nullptr, *ho = nullptr, *dout = nullptr, *ha = nullptr, *da = nullptr;
@@ -4118,7 +4117,7 @@ struct DFlash2Drafter::Impl {
                               const float* v_in, const int32_t* pos_dev, const int32_t* epoch_dev, float* part_buf,
                               float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st, int n_spec = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
-        const int q_tiles = (gqa + 3) / 4;
+        const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
@@ -4810,10 +4809,6 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
     };
-    auto get_d = [&](const JsonVal& obj, const char* k, double def) -> double {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kNum) ? v->num : def;
-    };
     auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kBool) ? v->b : def;
@@ -4829,22 +4824,12 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     C.block_size = get_i(jcfg, "block_size", 8);
     C.sliding_window = get_i(jcfg, "sliding_window", 2048);
     C.use_sliding_window = get_b(jcfg, "use_sliding_window", true);
-    C.is_causal = get_b(jcfg, "is_causal", false);
+    C.is_causal = get_b(jcfg, "is_causal", true);
     C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
     C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
-    double rope_theta_d = get_d(jcfg, "rope_theta", 10000.0);
-    if (const JsonVal* rs = jcfg.get("rope_scaling")) rope_theta_d = get_d(*rs, "rope_theta", rope_theta_d);
-    if (const JsonVal* rp = jcfg.get("rope_parameters")) rope_theta_d = get_d(*rp, "rope_theta", rope_theta_d);
-    C.rope_theta = (float) rope_theta_d;
-
-    if (opts.ring_window_fallback && !C.use_sliding_window) {
-        C.use_sliding_window = true;
-        C.sliding_window = kRing - 16;
-        std::fprintf(stderr,
-                     "strata-poly: dflash2_poly: config has use_sliding_window=false; enabling bounded %d-token "
-                     "drafter ring fallback (target remains full-context lossless)\n",
-                     C.sliding_window);
-    }
+    C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
+    if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
+    if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
 
     const JsonVal* dc = jcfg.get("dflash_config");
     if (!dc || dc->type != JsonVal::kObj) {
@@ -4885,7 +4870,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         C.intermediate_size <= 0 || C.intermediate_size % 512 != 0 ||
         C.num_layers < 1 || C.num_layers > 8 || C.head_dim != kHd ||
         C.num_kv_heads < 1 || C.num_kv_heads > 16 || C.num_heads < C.num_kv_heads ||
-        C.num_heads % C.num_kv_heads != 0 || (C.num_heads % 4) != 0 ||
+        C.num_heads % C.num_kv_heads != 0 || ((C.num_heads / C.num_kv_heads) % 4) != 0 ||
         C.block_size < 2 || C.block_size > kMaxRows || C.conv_kernel_size != 2 ||
         C.conv_group_size <= 0 || C.hidden_size % C.conv_group_size != 0 ||
         ((2 * C.conv_kernel_size * (C.hidden_size / C.conv_group_size)) % 16) != 0 ||
@@ -5286,7 +5271,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     const size_t B = kMaxRows;
     const size_t CL = kLandingRows;
     const size_t max_k_act = std::max<size_t>({(size_t) TAP_N, (size_t) I, (size_t) HQ, (size_t) N});
-    const int n_tiles = C.num_kv_heads * (((C.num_heads / C.num_kv_heads) + 3) / 4);
+    const int n_tiles = C.num_kv_heads * ((C.num_heads / C.num_kv_heads) / 4);
 
     bool ok = dev_alloc(&impl_->d_meta, 32) &&
               dev_alloc(&impl_->d_meta_early, 32) &&
@@ -5412,7 +5397,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
             cudaMemsetAsync(impl_->vring[l], 0, (size_t) kRing * C.num_kv_heads * kHd * sizeof(float), impl_->cs);
         }
     }
-    rope_inv_kernel<<<1, 64, 0, impl_->cs>>>(rope_theta_d, impl_->rope_inv);
+    rope_inv_kernel<<<1, 64, 0, impl_->cs>>>((double) C.rope_theta, impl_->rope_inv);
     if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
         err = "dflash2_poly: init sync failed";
         impl_->release_all();
@@ -6770,7 +6755,8 @@ float* DFlash2Drafter::batch_taps(std::string& err) {
 
 bool DFlash2Drafter::can_draft_slots(const BatchSlotItem* items, int n_items) const {
     if (!loaded() || !bound() || items == nullptr || n_items < 1 || n_items > kMaxBatchSlots) return false;
-    if (impl_->tree_on) return false;
+    // draft_slots() uses batch_work and batch_work->graphs exclusively and never reads or mutates tree_on / h_tree /
+    // solo exec[0..8], so it coexists with solo tree_mode() without tearing down solo graphs.
     const int ns = num_slot_rings();
     for (int i = 0; i < n_items; ++i) {
         if (items[i].slot < 0 || items[i].slot >= ns || items[i].n_new < 0 || items[i].pos0 < 0 ||

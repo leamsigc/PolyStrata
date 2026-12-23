@@ -4,10 +4,10 @@
 1. **PolyStrata Phase-1 底层引擎优化（第 1–7 节）**：针对 **AMD 核显（iGPU，重点为 Strix Halo `gfx1151` 及 RDNA 3 / 3.5 / 4 `gfx11`/`gfx12`）** 运行 **Qwen4-35B-A3B（Q3 / Q4）** 的首批 HIP/WMMA 内核、图执行默认策略与统一内存（UMA）治理。
 2. **Linger 并发 Benchmark（Track L2 & Track L3/v2）实测与调度修复（第 8–9 节）**：基于 Phase-1 `strata-poly` + `strata-vision-hip` 跑通 Linger 并发基准全套场景，定位并修复 **BYOK 多槽位并发被 `ModelQueue` 锁死在 `limit=1`** 的系统瓶颈，给出改前 vs 改后的完整 A/B 对比数据与架构建议。
 3. **PolyStrata Phase-2 全栈极限优化与复测（第 10 节）**：覆盖 **Wave32 F16 WMMA Prefill、单流 AR Decode、并发 MoE/LM Head、多步批处理 MTP + 链式 GDN Ring 状态回滚、以及服务准入/尾延迟治理（根除 `Engine::trim()` 258–520 ms 停顿）**，附带 637 内核 ELF 溢出审计、Teacher-Forced KLD 精度校验、3 轮交错 CLI/HTTP A/B 及 Linger Phase-2 复测遥测。
-4. **PolyStrata Phase-3 多序列 Batched DFlash2 + `gfx1151` 1–16 行 Q8 GEMV 优化（第 11 节）**：在 `strata-poly` 中完整落地 **多序列并发 DFlash2 草稿推理**（独立每槽位 FP16 KV Ring、Wave32 INT8 WMMA 批处理 GEMM、`hip_q6k_head_mul`、精确因果 `B_eff` 截断、HIP Graph 批缓存、`block-input` tap 与多草稿 PLE 缺陷修复），同时消除目标验证 `R = 9..16` 性能悬崖（`hip_q8_mmvq<1..16>` + `nb == 8` 专核）并内置 `STRATA_POLY_DF2_BATCH_CUT=0.45` 动态置信度截断；在 Strix Halo 上将思考关闭单流拉升至 **`137.5–143.4 tok/s`**（超越 Gufo 0.41 的 `134.6`），**2 并发提升至 `156.6–163.0 tok/s`（单流 `83.6–85.4 tok/s`，较 Phase-2 MTP `+20.6% ~ +25.5%`）**，思考开启 2 并发亦达 **`112.2–112.4 tok/s`** 反超 Phase-2 MTP。
+4. **PolyStrata Phase-3 多序列 Batched DFlash2 + `gfx1151` 1–16 行 Q8 GEMV 优化（第 11 节）**：在 `strata-poly` 中完整落地 **多序列并发 DFlash2 草稿推理**（独立每槽位 FP16 KV Ring、Wave32 INT8 WMMA 批处理 GEMM、`hip_q6k_head_mul`、精确因果 `B_eff` 截断、HIP Graph 批缓存、`block-input` tap 与多草稿 PLE 缺陷修复），同时消除目标验证 `R = 9..16` 性能悬崖（`hip_q8_mmvq<1..16>` + `nb == 8` 专核）；历史 Phase-3 实验使用动态置信度截断，合入 `v0.2.20-poly.16` 后已统一收归上游 `STRATA_POLY_BATCH_DF2` + 固定图分桶（`STRATA_POLY_BATCH_FIXED_GRAPH`）。在 Strix Halo 上将思考关闭单流拉升至 **`137.5–143.4 tok/s`**（超越 Gufo 0.41 的 `134.6`），**2 并发提升至 `156.6–163.0 tok/s`（单流 `83.6–85.4 tok/s`，较 Phase-2 MTP `+20.6% ~ +25.5%`）**，思考开启 2 并发亦达 **`112.2–112.4 tok/s`** 反超 Phase-2 MTP。
 
 > **修改范围约束**：
-> - `PolyStrata` 仓库：所有改动严格限定在 `engine/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/serve/server.py` 与 `docs/`，对上游 PolyStrata 既有核心代码保持 **0 字节 diff**（22 个修改文件 + 7 个新增文件，全部仅在 HIP 路径生效或严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关）。
+> - `PolyStrata` 仓库：对上游 PolyStrata 既有核心代码（`engine/src/core/`、`engine/src/kernels/` 等）保持 **0 字节 diff**（含 PR-C 将 `engine/src/core/device.cu` 恢复为 0 字节 diff）；PolyStrata 自有改动限定在 `engine/src/poly/`、`engine/include/strata/poly/`、`engine/sycl/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/` 与 `docs/`，严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关。
 > - `linger-benchmark` 仓库：BYOK 多槽位自动发现与并发透传修复仅涉及 `apps/computer/local-daemon/internal/localmodels/{byok_probe,library,pi_profile}.go`、`benchmark/runner/local_stack.py` 及对应 Go/Python 单元测试。
 
 ---
@@ -422,7 +422,7 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
 #### 阶段 4：多步批处理 MTP + 链式 GDN Ring 状态回滚（`batch4_q8` `127.4 → 182.8 tok/s`, `+43.5%`）
 - **文件**：[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[qwen4.cu](../engine/src/poly/qwen4.cu)、[engine.cpp](../engine/src/poly/engine.cpp)、[engine.hpp](../engine/src/poly/engine.hpp)、[main.cpp](../engine/src/poly/main.cpp)
 - **核心设计**：
-  - **全序列链式 GDN Ring（`STRATA_POLY_HIP_GDN_CHAIN=1`）**：修复 `load_block_drafter()` 中提前 `return` 导致无外部 `--draft-model` 时不激活的问题，并移除 `alloc_caches()` 中 `&& !axes_` 限制，使全部 batch 序列 `0..batch` 均启用 32-slot 环形状态回滚（`22.6 MiB/seq`，单步校验快照仅 **`3.1 MiB` vs 传统全量 `63.1 MiB`**，回滚耗时降至 `0.2 ms`，0-ULP 位精确匹配）。
+  - **GDN 状态回滚演进**：Phase-2 原型曾采用独立 32-slot 链式 GDN Ring 回滚（单步快照 `3.1 MiB vs 63.1 MiB`）；在 rebase 至 `v0.2.20-poly.16` 后，该私有拆分方案已退役，统一改用上游 unsplit `state_` + `STRATA_POLY_GDN_RO_VERIFY`（`ro_verify` / `step_ro_verify`，0 次 GDN 快照拷贝，且与 `.bcs` / `POLYCNV1` / `POLYSES1` / `--pin-dir` 保持 100% 字节级兼容）。
   - **`STRATA_QWEN4_DRAFT_HEAD2=1` HIP 截断默认**：默认取 `Engine::draft_rows()`（131,072 行 = `80 MiB`，耗时仅 `0.57 ms`），仍可通过 `STRATA_QWEN4_DRAFT_HEAD2=full` 切回全词表。
   - **统一深度批处理草稿 `draft_many_multi()` 与自适应最优深度**：将混合深度导致的 `3^N` 图组合爆炸与 `step_h_` 压缩彻底消除，改为批次统一草稿深度，并按 256-Expert MoE 带宽拐点设定实证最优深度：
     - `n=1`：`max_d = 3`（单流多步预测收益最大）
@@ -432,8 +432,8 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
 #### 阶段 5：并发服务尾延迟与准入停顿治理（TTFT 提速 `3.0×–8.1×`，`max_gap` 降低 `3.0×–7.3×`）
 - **文件**：[engine.cpp](../engine/src/poly/engine.cpp)、[engine.hpp](../engine/src/poly/engine.hpp)、[terminal/serve/server.py](../terminal/serve/server.py)
 - **核心发现与修复**：
-  1. **根除 `Engine::trim()` 每次请求 `258–520 ms` 全服停顿**：通过新增零开销诊断开关 `STRATA_POLY_REC_TRACE=1` 定位发现，每次 `DONE`/`BGEN` 结束时 `Engine::trim()` 会对全部已缓存专家循环调用 **~15,744 次 `madvise(MADV_DONTNEED)`** 系统调用，即使 `all_cached() == true` 也每次冻结推理循环 `258–520 ms`。引入 `trimmed_all_cached_` 状态标记，在 `all_cached()` 模式下仅一次性释放 mmap 重复页，彻底消除每次并发准入/结束的半秒级毛刺。
-  2. **消除 HIP 图首次录制毛刺**：跳过 batch 槽位单 token `BGEN` 准入时的无收益图录制，并将多槽位 `step_passes_[wkey]` 图捕获延迟至命中第 3 次（`STRATA_POLY_HIP_STEP_GRAPH_MIN_HITS=3`），避免短命并发组合白白付出数十毫秒图编译开销。
+  1. **根除 `Engine::trim()` 每次请求 `258–520 ms` 全服停顿**：通过定位推理循环热点发现，每次 `DONE`/`BGEN` 结束时 `Engine::trim()` 会对全部已缓存专家循环调用 **~15,744 次 `madvise(MADV_DONTNEED)`** 系统调用，即使 `all_cached() == true` 也每次冻结推理循环 `258–520 ms`。引入 `trimmed_all_cached_` 状态标记，在 `all_cached()` 模式下仅一次性释放 mmap 重复页，彻底消除每次并发准入/结束的半秒级毛刺。
+  2. **消除 HIP 图首次录制毛刺**：跳过无收益的短命并发形状图录制；Phase-2 原型中的步图延迟捕获策略在 rebase 至 `v0.2.20-poly.16` 后已由上游固定图分桶（`STRATA_POLY_BATCH_FIXED_GRAPH`）统一承接（并发诊断使用上游 `STRATA_TRACE=1`）。
   3. **混合 Prefill/Decode 保护切片**：在 [server.py](../terminal/serve/server.py) 中提供 opt-in 开关（`STRATA_COALESCE_DECODE_CAP` / `STRATA_ADMIT_SHORT_FIRST`，默认 `0` 保持上游行为不变），开启后当存在活跃 decode 流时限制并发冷 prefill 合并预算并采用 SRTF+Aging 准入，使 5.5K 冷 prefill 插队时的前台 `dec_max_gap` 从 **`704.5 ms → 195.7 ms`（3.60× 降低）**、前台 `dec_tps` 反升 **`+22.3%`**，且插队 prefill 本身 TTFT 还快了 `0.28s`。
 
 ---
@@ -515,17 +515,19 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
 
 ---
 
-### 10.6 新增 Phase-2 环境变量与诊断开关速查表
+### 10.6 当前生效的 Phase-2 环境变量与服务端开关速查表
 
 | 环境变量 | 默认值（HIP） | 作用 |
 | --- | --- | --- |
-| `STRATA_POLY_HIP_F16_WMMA` | `1`（gfx11/12 自动开） | Wave32 F16 WMMA Prefill / `n>=12` 稠密、MoE 与 GR 内核开关（`0` 回退至 Phase-1 INT8 WMMA） |
-| `STRATA_POLY_HIP_GDN_CHAIN` | `1`（HIP 自动开） | 全 batch 序列 32-slot 链式 GDN Ring 回滚（单步快照 `3.1 MiB vs 63.1 MiB`，`0` 关闭） |
+| `STRATA_POLY_HIP_F16_WMMA` | `1`（`gfx11` 自动开） | Wave32 F16 WMMA Prefill / 稠密（Q8_0 `n>=17`）、MoE 与 GR 内核开关（`0` 回退至 Phase-1 INT8 WMMA） |
+| `STRATA_POLY_HIP_F16_MASK` | `7`（位掩码） | F16 WMMA 子路径掩码：bit 1 稠密 Q8_0、bit 2 GR、bit 4 MoE；bit 8（`F32`/`BF16` 降精 FP16）默认关闭，需显式 opt-in |
+| `STRATA_POLY_HIP_Q8_GEMV` | `1`（`gfx11` 自动开） | `R = 1..16` 单遍 Wave32 Q8_0 GEMV（`nb8` / `nb16` / `w32`，`0` 回退 `native_mmvq`） |
+| `STRATA_POLY_HIP_Q6K_HEAD` | `1`（`gfx11` 自动开） | Q6_K LM Head Wave32 GEMV（`n=1..2`）与 INT8 WMMA（`n=3..64`），`0` 关闭 |
 | `STRATA_QWEN4_DRAFT_HEAD2` | `0`（推荐 `1`） | 在 HIP 上设为 `1` 默认启用 131K 截断 2-bit 草稿头（`80 MiB`, `0.57 ms`）；设为 `full` 启用全 248K 词表 |
-| `STRATA_POLY_BATCH_MTP_DEPTH` | `0`（自适应统一深度） | `0` = `n=1→3, n=2→2, n≥3→1`；可手动锁定 `1`/`2`/`3` |
-| `STRATA_POLY_HIP_STEP_GRAPH_MIN_HITS` | `3` | 多槽位 `step_passes_[wkey]` 触发 HIP Graph 录制的最小命中次数，避免短命并发组合编译毛刺 |
-| `STRATA_POLY_HIP_BATCH_EVAL_GRAPH` | `0`（关闭） | 设为 `1` 可重新开启 batch 槽位单 token `BGEN` 准入时的图捕获（默认关闭以降低 TTFT） |
-| `STRATA_POLY_REC_TRACE` / `STRATA_POLY_STEP_TRACE` | 未设置（0 开销） | 运行时诊断日志：分别输出 `[rec]`/`[copy_seq]`/`[trim]` 毫秒耗时与 `[step]` 每步 `n, R, nd, kept, draft/verify/keep ms` |
+| `STRATA_POLY_GDN_RO_VERIFY` | `1`（上游默认开） | 只读 GDN 验证路径（替代早期私有链式 GDN Ring，保持 unsplit `state_` 线缆兼容） |
+| `STRATA_COALESCE_DECODE_CAP` / `STRATA_ADMIT_SHORT_FIRST` | `0`（服务端 opt-in） | 见 [BATCHING.md](BATCHING.md)：活跃 decode 存在时限制合并 prefill 预算并采用 SRTF+Aging 准入 |
+
+> 注：Phase-2 pre-rebase 原型阶段使用的独立链式 GDN、批处理 MTP 深度、步图最小命中阈值、单 token 准入图捕获及私有逐帧 trace 开关均已随 `v0.2.20-poly.16` rebase 移除，统一由上述上游机制与 `STRATA_TRACE` 承接。
 
 ---
 
@@ -550,7 +552,7 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
 
 > 注：
 > - 上述 `df2_default_c1c2` 开箱默认实测（`--parallel 2`，无任何额外环境变量）：Think OFF `C1 = 143.4 tok/s`、`C2 = 156.6 tok/s`（`agg_e2e = 156.1`, `per_stream = 83.6`）；Think ON `C1 = 78.5 tok/s`、`C2 = 112.2 tok/s`（`agg_e2e = 112.1`, `per_stream = 58.9`）；`--parallel 4` 配置下 Think OFF `C2` 实测达 `163.0 tok/s`（`per_stream = 85.4`）。
-> - 未引入 `STRATA_POLY_DF2_BATCH_CUT=0.45` 前，低接受率思考段在 `C2 / C4` 上会因验证过多尾部草稿拖累吞吐（Think ON `C2 = 76.3`, `C4 = 108.6`）；加入动态截断后分别回升 **`+47%`（`→ 112.4`）** 与 **`+43%`（`→ 155.5`）**，同时将 Think OFF `C2` 再推高 `~9 tok/s`。
+> - 在历史 Phase-3 原型实测中，引入动态置信度截断（`cut=0.45`）将低接受率思考段吞吐从 `C2 = 76.3 / C4 = 108.6` 拉升至 **`112.4 (+47%)`** 与 **`155.5 (+43%)`**；合入 `v0.2.20-poly.16` 后，批处理 DFlash2 调度统一收归上游 `STRATA_POLY_BATCH_DF2` + `STRATA_POLY_BATCH_FIXED_GRAPH` 固定图分桶。
 > - 另已验证采样模式（`T = 0.7`, `C4` 正常达 `140.2 tok/s`）与混合 5.5K 长 prefill + 3× 短 decode 并发（`prompt_toks = [60, 59, 5220, 56]`，零报错完成 `copy_seq` / `reset_seq` / 动态槽位进出）。
 
 #### B. 单流 CLI A/B 对比（`bench_prompts/{short,zh,ctx_8192}.ids`）
@@ -572,16 +574,16 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
 
 2. **多序列 Batched DFlash2 完整实现（CUDA/HIP 双兼容）**
    - **文件**：[dflash2_poly.hpp](../engine/src/poly/dflash2_poly.hpp)、[dflash2_poly.cu](../engine/src/poly/dflash2_poly.cu)、[strata_poly.cmake](../engine/cmake/strata_poly.cmake)
-   - **每槽位独立 FP16 KV Ring**：支持最多 `max_seqs = 17` 独立序列状态（`reset_seq`、`copy_seq`、`context_seq`、`commit_batch`、`draft_batch`）；HIP 默认启用 FP16 KV（`STRATA_POLY_DF2_KV_F16=1`，`5` 槽位仅占 `606.1 MiB` 显存）。
+   - **每槽位独立 FP16 KV Ring**：支持最多 `max_seqs = 17` 独立序列状态（`reset_seq`、`copy_seq`、`context_seq`、`commit_batch`、`draft_batch`）；HIP 上跟随上游 `STRATA_POLY_BATCH_KV_F16=1` 默认启用 FP16 KV（`5` 槽位仅占 `606.1 MiB` 显存）。
    - **AMD `gfx11` Wave32 INT8 WMMA 批处理 GEMM**：新增 `gemm_batch_wmma_gfx11_kernel<Q4>`，实测拐点 `hip_wmma_gemm_min_cols = 9`（`C1` `ncols=8` 走低延迟 `gemm8_rows_kernel` `3.23 ms/round`，`C2/C4` `ncols >= 10` 走单遍 INT8 WMMA 将 `C4` 草稿耗时从 `5.069 ms → 4.312 ms/round`）。
    - **精确因果 `B_eff` 截断 + `hip_q6k_head_mul` + 批处理 HIP Graph 缓存**：按 `B_eff = 1 + ndraft_per_seq` 压缩批内实际计算行数，Q6_K LM Head 接入 Phase-2 `hip_q6k_head_mul`（`C1` 再省 `0.29 ms/round`，1..64 行单遍完成），并缓存最多 64 组并发形状的 `batch_exec` HIP Graph。
-   - **原生引擎集成**（[engine.hpp](../engine/src/poly/engine.hpp)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)）：启用 `gdn_chain_on_` 时将 `step_snap_slots()` 提升至 `7` 支撑完整 7-token 链式回滚；打通 `draft_own_blocks_multi`、`on_keep_step`、`on_copy_seq`、`on_reset` 以及 `serve()`/`check_batch()` 多草稿全链路。
+   - **原生引擎集成**（[engine.hpp](../engine/src/poly/engine.hpp)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)）：历史 pre-rebase 原型阶段曾通过 `gdn_chain_on_` 将 `step_snap_slots()` 提升至 `7` 支撑 7-token 链式回滚（合入 `v0.2.20-poly.16` 后已改由上游 unsplit `state_` + `ro_verify` / `step_ro_verify` 承接）；打通 `draft_own_blocks_multi`、`on_keep_step`、`on_copy_seq`、`on_reset` 以及 `serve()`/`check_batch()` 多草稿全链路。
 
 3. **根除 `R = 9..16` 目标验证 `-24 tok/s` 悬崖（`hip_q8_mmvq<1..16>` + `nb == 8`）**
    - **文件**：[mmq_hip_f16_wmma.cu](../engine/src/poly/mmq_hip_f16_wmma.cu)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)
    - **根因**：Phase-2 `hip_q8_mmvq` 上限为 `8` 行且要求 `nb >= 16`，导致 `C2` (`d=4..7`, `R=10..16`) 与 `C4` (`d=2..3`, `R=12..16`) 跌出单遍 GEMV、触发 2 次权重重读，在 `R=9..16` 区间出现 `-24 tok/s` 断崖。
    - **修复**：将 `hip_q8_mmvq_many_ahead` 扩展至 **`rows = 1..16`**（`MAX_T ∈ {1, 2, 4, 8, 12, 16}`），并新增 8-lane/row **`hip_q8_mmvq_nb8_kernel<MAX_T>`** 覆盖 `nb == 8`（`n_in = 256`，每步 80 次 Qwen4 HC `gr_up` 投影）；在 `engine.cpp`/`qwen4.cpp` 将 `Q8_0` F16 WMMA 切入点同步上移至 `hip_f16_min_n = 17`。
-   - **并发最优草稿深度与动态置信度截断**：默认深度锁定在单遍 `R <= 16` 甜点区（`C1: 7, C2: 7, C3: 4, C4: 3, C5+: 2`），配合默认 `STRATA_POLY_DF2_BATCH_CUT=0.45` 按深度累积置信度均值统一剪枝，兼顾单 HIP Graph 复用与思考/非思考双场景最优吞吐。
+   - **并发最优草稿深度与固定图分桶**：在 `v0.2.20-poly.16` 上游批处理框架（`STRATA_POLY_BATCH_DF2` + `STRATA_POLY_BATCH_FIXED_GRAPH`）中将 HIP 分桶阶梯锁定在单遍 `R <= 16` 甜点区（`7, 7, 4, 3, 2, 1, 0, 0`），兼顾单 HIP Graph 复用与思考/非思考双场景吞吐。
 
 ---
 
@@ -594,14 +596,16 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
   - [dflash2_poly_test.cu](../engine/src/poly/dflash2_poly_test.cu) 新增 4 序列 Batched DFlash2 全矩阵单元测试（覆盖 `Q8_0` / `Q4_0` / `BF16`、WMMA `MIN_COLS=1` 与 dp4a `MIN_COLS=999`、`nd=3/5/7`、`copy_seq` + `reset_seq` + 交错 context、以及 bit-exact `graph == non-graph`）：**`ALL SYNTHETIC TESTS PASSED`**。
   - `poly_qwen4_hip_wmma_test`（含 `hip_q8_mmvq` 与全套 WMMA/GDN/Head 校验）：**`ALL poly_qwen4_hip_wmma_test checks PASSED`**。
 
-| 新增 Phase-3 环境变量 | 默认值（HIP） | 作用 |
+| 当前生效的 Phase-3 / DFlash2 环境变量 | 默认值（HIP） | 作用 |
 | --- | --- | --- |
 | `STRATA_POLY_DF2_TAP` | `input`（`block-input`） | 设为 `output` 可回退至旧版 `mean(r_)` tap |
-| `STRATA_POLY_DF2_KV_F16` | `1`（HIP 自动开） | 多序列 DFlash2 KV Ring 使用 FP16 存储（`0` 回退 FP32） |
+| `STRATA_POLY_BATCH_KV_F16` | `1`（HIP 自动开） | 批处理 KV（含多序列 DFlash2）使用 FP16 存储（`0` 回退 FP32） |
 | `STRATA_POLY_DF2_HIP_WMMA_MIN_COLS` | `9` | `gfx11` Wave32 INT8 WMMA 批处理 GEMM 启用的最小列数（`999` 强制回退 dp4a） |
-| `STRATA_POLY_DF2_BATCH_DRAFTS` | `0`（自动：`C1:7, C2:7, C3:4, C4:3, C5+:2`） | 手动锁定并发 Batched DFlash2 最大草稿深度（`1..7`） |
-| `STRATA_POLY_DF2_BATCH_CUT` | `0.45` | 批次统一置信度截断阈值（按平均累积概率剪枝尾部草稿；设为 `0` 关闭） |
+| `STRATA_POLY_BATCH_DF2` | `1`（HIP 自动开） | 启用上游多槽位 Batched DFlash2 草稿推理（`0` 关闭） |
+| `STRATA_POLY_BATCH_FIXED_GRAPH` | `1`（HIP 自动开） | 启用固定图分桶阶梯（HIP 上锁定 `7,7,4,3,2,1,0,0` 保持 `R <= 16`，`0` 关闭） |
 | `STRATA_POLY_DF2_QUANT` | `q8_0` | 草稿权重精度（`q8_0` / `q4_0` / `bf16`；实测 `q8_0` 在 `gfx1151` 综合吞吐优于 `q4_0`） |
+
+> 注：Phase-3 pre-rebase 原型阶段使用的独立 DF2 FP16 KV、手动批草稿深度与置信度截断开关已随 `v0.2.20-poly.16` rebase 移除，由上述上游批处理开关统一取代。
 
 ---
 
@@ -617,4 +621,4 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
   - Preserved: Wave32 F16 WMMA Dense/MoE/GR/HC (`mmq_hip_f16_wmma.cu`), `hip_q8_mmvq<1..16>` 1-pass Q8_0 GEMV, `hip_q6k_head_mul`, Wave32 DPP `moe_grouped<64|128|256|512>`, `qwen4_gdn_hip.cu` chunk-16 GDN prompt, `qwen4_qsa_hip.cu` packed QSA + dense attend, `qwen4_lm_head_sm120.cu` Wave32 Stage-1 + upstream 1.72× Stage-2, `DenseTc` BF16 WMMA, DFlash2 `gemm_batch_wmma_gfx11_kernel` + `hip_q6k_head_mul`, `q4_gr_up_q8_w32_fast`, Linux UMA page-cache drop & `MemAvailable` clamp.
   - Unlocked on HIP from upstream: `STRATA_POLY_BATCH_DF2` + `STRATA_POLY_BATCH_FIXED_GRAPH` (HIP bucket ladder `7,7,4,3,2,1,0,0` keeping all buckets `<= 16` rows), `STRATA_POLY_DEFER_GR`, `STRATA_POLY_GR_FAST`, `STRATA_POLY_BATCH_KV_F16`, `STRATA_POLY_MULTI_SEG_ATTN`, `gemv_rows_bf16_vec8_kernel`, zero-copy `q4_draft_head_indexed_gemv`, post-cache auto `STRATA_POLY_LM_HEAD_SM120`, and `STRATA_POLY_MEGA_GRAPH` device `token_embd` upload.
 - **Layer 2 Windows 11 AMD UMA Integrated (`d64adc5d2`)**:
-  - 512 MiB chunked `hipMalloc` expert slabs (`STRATA_SLAB_EXPERTS`) with O(delta) `slab_shrink_to()` / `slab_grow_to()`, Win32 `FILE_FLAG_NO_BUFFERING` direct NVMe pinned upload (`STRATA_PINNED_UPLOAD` + `STRATA_WIN_DIRECT_UPLOAD`), WDDM Shared spill guard (`STRATA_WDDM_SHARED_GUARD` in `device.cu`), full upstream `slots_table_dirty_` / `trim_dropped_slot_` / `invalidate_card_moe_graphs()` sync, and Windows 11 48G/16G carveout `cached_file_bytes()` fix (`used_direct_expert_upload()`) so `--conversation-cache-mib auto` sees real free OS RAM instead of double-subtracting ~21 GiB.
+  - 512 MiB chunked `hipMalloc` expert slabs (`STRATA_SLAB_EXPERTS`) with O(delta) `slab_shrink_to()` / `slab_grow_to()`, Win32 `FILE_FLAG_NO_BUFFERING` direct NVMe pinned upload (`STRATA_PINNED_UPLOAD` + `STRATA_WIN_DIRECT_UPLOAD` via `DirectIoReader`), WDDM Shared spill guard (`STRATA_WDDM_SHARED_GUARD` in `engine.cpp`), full upstream `slots_table_dirty_` / `trim_dropped_slot_` / `invalidate_card_moe_graphs()` sync, and Windows 11 48G/16G carveout `cached_file_bytes()` per-expert direct-upload tracking so `--conversation-cache-mib auto` sees real free OS RAM instead of double-subtracting ~21 GiB.

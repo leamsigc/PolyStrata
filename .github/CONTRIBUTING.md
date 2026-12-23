@@ -74,6 +74,12 @@ an AI-generated summary of the diff is not a substitute for this explanation.
 - Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
   changes need link, example, and consistency checks; they do not require GPU builds.
 
+## Running checks on a draft
+
+Draft pull requests get the quick checks first. A maintainer can add the `run-ci` label to start the regular
+test suites on a draft and on subsequent pushes. Marking a pull request ready for review also starts the suites
+for its changed paths. Backend builds have their own `run-backends` label and require a ready pull request.
+
 ## Show the validation you actually performed
 
 List exact commands, the revision and environment tested, and observed outcomes. Keep **passed**, **failed**,

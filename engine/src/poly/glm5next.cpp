@@ -524,6 +524,7 @@ void Glm5Next::dsa(Block& B, int64_t pos, int n) {
     if (rows_of_) {
         // step(): a row at a time, the whole layer, with the row's sequence's latents, pools and ring; its
         // kernels take their positions as arguments, so the layer is not recorded either way
+        hip_xn_f16_rows_ = 0;
         const Row* rows = std::exchange(rows_of_, nullptr);
         float *const xn = xn_, *const ao = ao_;
         void* const xq = xq_;
@@ -543,6 +544,7 @@ void Glm5Next::dsa(Block& B, int64_t pos, int n) {
         xq_ = xq;
         ao_ = ao;
         rows_of_ = rows;
+        hip_xn_f16_rows_ = 0;
         return;
     }
     lin(B.q_a, xn_, t1_, n, xq_);

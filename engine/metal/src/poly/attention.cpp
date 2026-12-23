@@ -2,8 +2,10 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -14,16 +16,17 @@ struct Args {
     int64_t pos=0;
     int dim=0,heads=0,kv=0,rows=0,window=0,ring=0,whole=0,stride=0,rot=0,sections=1,kind=0;
     float scale=0,eps=0;
+    int pfx_len=0;
 };
 static_assert(sizeof(Args)==152);
 void run(const char* name,const Args& a,void* stream,gpu::metal::Grid groups,gpu::metal::Resources res={},uint32_t threads=32,size_t shared=0) {
     static const auto source=metal_detail::read_source(STRATA_POLY_ATTENTION_SOURCE);
     metal_detail::dispatch("poly_attention",source,name,a,stream,groups,threads,res,shared);
 }
-void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long long* at,int rows,int ring,int kind,void* s) {
+void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long long* at,int rows,int ring,int kind,void* s,int32_t pfx_len=0) {
     if(n<=0 || rows<=0) return;
     if(kind && n%32) throw std::invalid_argument("Q8 KV rows must be a multiple of 32");
-    Args a; a.p[0]=x;a.p[1]=cache;a.p[2]=scales;a.p[3]=at;a.dim=n;a.pos=pos;a.rows=rows;a.ring=ring;a.kind=kind;
+    Args a; a.p[0]=x;a.p[1]=cache;a.p[2]=scales;a.p[3]=at;a.dim=n;a.pos=pos;a.rows=rows;a.ring=ring;a.kind=kind;a.pfx_len=pfx_len;
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t out_b=kind?(uint64_t(n/32)*34ULL*rows):(2ULL*uint64_t(n)*rows);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+out_b,0});
@@ -35,7 +38,7 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
 }
 void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                     int64_t pos,int rows,float eps,void* s,const float* freq,const int32_t* axes,int sections,const long long* at) {
-    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
+    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[3]=freq;a.p[4]=axes;a.p[5]=at;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=pos;a.rows=rows;a.eps=eps;a.sections=sections;
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
@@ -53,7 +56,7 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
 }
 void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                          int rows,float eps,void* s,int sections,const long long* turns) {
-    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
+    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
     if(rows<=0) return;
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[5]=turns;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=0;a.rows=rows;a.eps=eps;a.sections=sections;a.kind=1;
@@ -80,6 +83,14 @@ void store_q8(const float* x,int8_t* codes,uint16_t* scales,int n,int64_t pos,in
 void store_q8_at(const float* x,int8_t* codes,uint16_t* scales,int n,const long long* at,int rows,int ring,void* s,size_t rs) {
     if(rs && rs!=size_t(n)) throw std::invalid_argument("Metal q8 cache rows are n codes apart");
     store(x,codes,scales,n,0,at,rows,ring,1,s);
+}
+// Matches declaration in engine/src/poly/qwen4_kernels.hpp under STRATA_GPU_METAL.
+void store_q8_at_pfx(const float* x,int8_t* codes,uint16_t* scales,int n,const long long* at,int rows,int ring,
+                     int64_t pfx_len,void* s,size_t rs) {
+    if(rs && rs!=size_t(n)) throw std::invalid_argument("Metal q8 cache rows are n codes apart");
+    if(pfx_len<0 || pfx_len>INT_MAX) throw std::invalid_argument("store_q8_at_pfx: invalid pfx_len");
+    if(!at && pfx_len>0) throw std::logic_error("store_q8_at_pfx: null at with pfx_len > 0");
+    store(x,codes,scales,n,0,at,rows,ring,1,s,int32_t(pfx_len));
 }
 void store_q4(const float* x,block_q4_0* out,int n,int64_t pos,int rows,void* s) {
     if(n<=0 || rows<=0) return;
@@ -293,9 +304,9 @@ bool flash_mma_ready() {
     static const bool ready=[] {
         std::string error;
         const char* src=flash_mma_source().c_str();
-        return gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -304,7 +315,7 @@ bool flash_mpp_ready() {
         const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
         if(no_mpp && std::string(no_mpp)=="1") return false;
         std::string error;
-        return gpu::metal::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -313,12 +324,12 @@ bool flash256_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
     }();
     return ready;
 }
@@ -327,10 +338,10 @@ bool flash128_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
     }();
     return ready;
 }

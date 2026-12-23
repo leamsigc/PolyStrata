@@ -5,8 +5,11 @@
 #include <cstdlib>
 
 using strata::poly::burst_window_cap;
+using strata::poly::burst_window_slice_cap;
 using strata::poly::partial_window;
+using strata::poly::ro_burst_graph_cap;
 using strata::poly::WideCap;
+using strata::poly::widem_verify_logit_rows;
 
 namespace {
 
@@ -242,11 +245,57 @@ void test_burst_window_cap() {
     CHECK(burst_window_cap(2, 64, true, SIZE_MAX, true, kRec * 4, false, 0, kStage) == 2);
 }
 
+void test_widem_verify_policy() {
+    // 1. RO burst graph cap: default 15, opt-in 16; wn non-collision with halves slot [wn, 3*wn).
+    CHECK(ro_burst_graph_cap(false) == 15);
+    CHECK(ro_burst_graph_cap(true) == 16);
+    {
+        const int opt_window = 8;
+        const size_t wn_off = (size_t) std::max(opt_window, ro_burst_graph_cap(false));
+        const size_t wn_on = (size_t) std::max(opt_window, ro_burst_graph_cap(true));
+        CHECK(wn_off == 15u);
+        CHECK(wn_on == 16u);
+        // For n=16, rec = n - 1 = 15 must lie strictly below wn_on so it never collides with halves[0] = wn_on.
+        CHECK((size_t) (16 - 1) < wn_on);
+    }
+
+    // 2. wlogits_rows_ floor: strictly 0 when OFF (0 extra VRAM), min(rows, 16) when ON.
+    CHECK(widem_verify_logit_rows(false, 64) == 0);
+    CHECK(widem_verify_logit_rows(false, 16) == 0);
+    CHECK(widem_verify_logit_rows(false, 0) == 0);
+    CHECK(widem_verify_logit_rows(true, 64) == 16);
+    CHECK(widem_verify_logit_rows(true, 16) == 16);
+    CHECK(widem_verify_logit_rows(true, 12) == 12);
+    CHECK(widem_verify_logit_rows(true, 0) == 0);
+    CHECK(widem_verify_logit_rows(true, -4) == 0);
+
+    // 3. burst_window LM head slice_cap:
+    //    OFF -> min({wlogits_rows, opt_window, 8})
+    CHECK(burst_window_slice_cap(8, 8, false) == 8);
+    CHECK(burst_window_slice_cap(16, 8, false) == 8);
+    CHECK(burst_window_slice_cap(32, 8, false) == 8);
+    CHECK(burst_window_slice_cap(16, 2, false) == 2);
+    CHECK(burst_window_slice_cap(4, 8, false) == 4);
+    CHECK(burst_window_slice_cap(0, 8, false) == 1);
+    //    ON with wlogits_rows >= 16 -> 16 (single LM head pass for M=9..16)
+    CHECK(burst_window_slice_cap(16, 8, true) == 16);
+    CHECK(burst_window_slice_cap(32, 8, true) == 16);
+    CHECK(burst_window_slice_cap(16, 2, true) == 16);
+    CHECK(burst_window_slice_cap(16, 8, true, /*use_picks=*/true, /*d_picks_rows=*/64) == 16);
+    CHECK(burst_window_slice_cap(16, 8, true, /*use_picks=*/true, /*d_picks_rows=*/16) == 16);
+    CHECK(burst_window_slice_cap(16, 8, true, /*use_picks=*/true, /*d_picks_rows=*/12) == 12);
+    //    ON defensive fallback if wlogits_rows < 16
+    CHECK(burst_window_slice_cap(15, 8, true) == 8);
+    CHECK(burst_window_slice_cap(8, 8, true) == 8);
+    CHECK(burst_window_slice_cap(4, 8, true) == 4);
+}
+
 }  // namespace
 
 int main() {
     test_partial_window();
     test_burst_window_cap();
+    test_widem_verify_policy();
     test_inactive();
     test_rise_and_ceiling();
     test_streak_rules();

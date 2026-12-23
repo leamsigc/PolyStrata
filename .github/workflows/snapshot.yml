@@ -16,10 +16,11 @@ on:
       - terminal/strata_control/**
       - terminal/setup.py
       - terminal/strata.py
-      - requirements*.txt
+      - terminal/requirements*.txt
       - tools/packaging/**
       - tools/check
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/snapshot.yml
       - terminal/tests/snapshot/**
@@ -28,7 +29,7 @@ on:
       - terminal/strata_control/**
       - terminal/setup.py
       - terminal/strata.py
-      - requirements*.txt
+      - terminal/requirements*.txt
       - tools/packaging/**
       - tools/check
   workflow_dispatch:
@@ -37,11 +38,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: snapshot-${{ github.ref }}
-  cancel-in-progress: true
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: snapshot-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   snapshot:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -65,7 +72,7 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: terminal/requirements*.txt
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check snapshot

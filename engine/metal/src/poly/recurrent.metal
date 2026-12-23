@@ -8,6 +8,9 @@ inline ushort rec_snap_pack_bf16(float v) {
     u += 0x7FFFu + ((u >> 16u) & 1u);
     return ushort(u >> 16u);
 }
+inline float rec_bf16_to_f32(ushort b) {
+    return as_type<float>(uint(b) << 16u);
+}
 inline ushort rec_snap_pack_f16(float v, thread bool& ovf) {
     if (!(v >= -65504.0f && v <= 65504.0f)) {
         ovf = true;
@@ -39,12 +42,16 @@ kernel void poly_gdn_gates(constant Args& a [[buffer(0)]],uint idx [[thread_posi
     a.p[1][ab_off]=exp((g>20?g:log(1.0f+exp(g)))*a.p[4][h]);
     a.p[2][ab_off]=1.0f/(1.0f+exp(-a.p[2][ab_off]));
 }
-kernel void poly_gdn_state(constant Args& a [[buffer(0)]],uint col [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+template<bool STATE_BF16>
+kernel void poly_gdn_state_t(constant Args& a [[buffer(0)]],uint col [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     int h=col/a.dim,j=col%a.dim,hk=h%a.keys;
     ulong keys=ulong(a.keys)*a.dim,inner=ulong(a.heads)*a.dim,mine=ulong(col)*a.dim;
     const ulong ab_str=ulong(a.ab_stride>0?a.ab_stride:a.heads);
     float state[8];
-    for(int i=lane;i<a.dim;i+=32) state[i/32]=a.p[5][mine+i];
+    for(int i=lane;i<a.dim;i+=32) {
+        state[i/32] = STATE_BF16 ? rec_bf16_to_f32(reinterpret_cast<device const ushort*>(a.p[5])[mine+i])
+                                 : a.p[5][mine+i];
+    }
     for(int row=0;row<a.rows;++row) {
         device const float* x=a.p[0]+ulong(row)*(2*keys+inner);
         device const float* q=x+hk*a.dim; device const float* k=q+keys;
@@ -52,12 +59,16 @@ kernel void poly_gdn_state(constant Args& a [[buffer(0)]],uint col [[threadgroup
         for(int i=lane;i<a.dim;i+=32) sk+=state[i/32]*decay*k[i];
         float delta=(x[2*keys+h*a.dim+j]-warp_sum(sk))*a.p[2][ulong(row)*ab_str+ulong(h)],o=0;
         bool save=a.p[9] && row<32 && ((a.snaps>>row)&1u);
-        ulong snap_at=save?ulong(popcount(a.snaps&((1u<<row)-1)))*a.stride+mine:0;
+        ulong snap_slot=save?ulong(popcount(a.snaps&((1u<<row)-1))):0;
+        ulong snap_at=save?(snap_slot*((STATE_BF16 && a.snap_fmt==0)?(a.stride*2ul):a.stride)+mine):0;
         bool ovf = false;
         for(int i=lane;i<a.dim;i+=32) {
             float v=state[i/32]*decay+k[i]*delta; state[i/32]=v;o+=v*q[i];
             if(save) {
-                if (a.snap_fmt == 0) a.p[9][snap_at+i]=v;
+                if (a.snap_fmt == 0) {
+                    if constexpr (STATE_BF16) reinterpret_cast<device ushort*>(a.p[9])[snap_at+i] = rec_snap_pack_bf16(v);
+                    else a.p[9][snap_at+i]=v;
+                }
                 else if (a.snap_fmt == 1) reinterpret_cast<device ushort*>(a.p[9])[snap_at+i] = rec_snap_pack_f16(v, ovf);
                 else reinterpret_cast<device ushort*>(a.p[9])[snap_at+i] = rec_snap_pack_bf16(v);
             }
@@ -65,15 +76,23 @@ kernel void poly_gdn_state(constant Args& a [[buffer(0)]],uint col [[threadgroup
         if (ovf) rec_snap_mark_ovf(a.p[10]);
         o=warp_sum(o); if(!lane) a.p[8][ulong(row)*inner+h*a.dim+j]=o;
     }
-    for(int i=lane;i<a.dim;i+=32) a.p[5][mine+i]=state[i/32];
+    for(int i=lane;i<a.dim;i+=32) {
+        if constexpr (STATE_BF16) reinterpret_cast<device ushort*>(a.p[5])[mine+i] = rec_snap_pack_bf16(state[i/32]);
+        else a.p[5][mine+i]=state[i/32];
+    }
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("poly_gdn_state_bf16")]] kernel decltype(poly_gdn_state_t<true>) poly_gdn_state_t<true>;
+#else
+template [[host_name("poly_gdn_state")]] kernel decltype(poly_gdn_state_t<false>) poly_gdn_state_t<false>;
+#endif
 // poly_gdn_state for a prompt batch, heads of D values (after metal/kernels/gdn_prompt.metal's gdn_scan_r): a lane to
 // each column of a head's state and IB SIMD groups to its rows, D / IB of them in each lane's registers.  A row's
 // three dots (S k, S q of the old state, and k q) are summed over the groups through threadgroup memory, double
 // buffered so that a row takes one barrier; the output is decay (S q) + delta (k q), which is S_new q.  The rows' q, k
 // (the head's key head's), v, decay and beta are staged TB rows at a time instead of read again by every column.
 // grid: heads * D / 32 threadgroups of IB * 32 (a threadgroup's 32 columns lie in one head).
-template<int D,int IB,int TB>
+template<int D,int IB,int TB,bool STATE_BF16>
 kernel void poly_gdn_scan(constant Args& a [[buffer(0)]],uint tg [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
@@ -88,7 +107,10 @@ kernel void poly_gdn_scan(constant Args& a [[buffer(0)]],uint tg [[threadgroup_p
     const ulong ab_str=ulong(a.ab_stride>0?a.ab_stride:a.heads);
     float st[R];
 #pragma clang loop unroll(full)
-    for(int i=0;i<R;++i) st[i]=a.p[5][mine+i];
+    for(int i=0;i<R;++i) {
+        st[i] = STATE_BF16 ? rec_bf16_to_f32(reinterpret_cast<device const ushort*>(a.p[5])[mine+i])
+                           : a.p[5][mine+i];
+    }
     for(int r0=0;r0<a.rows;r0+=TB) {
         const int nb=min(TB,a.rows-r0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -127,11 +149,18 @@ kernel void poly_gdn_scan(constant Args& a [[buffer(0)]],uint tg [[threadgroup_p
                 st[4*w+2]=fma(decay,st[4*w+2],k4.z*delta);st[4*w+3]=fma(decay,st[4*w+3],k4.w*delta);
             }
             if(a.p[9] && row<32 && ((a.snaps>>row)&1u)) {
-                const ulong snap_at = ulong(popcount(a.snaps&((1u<<row)-1)))*a.stride+mine;
+                const ulong snap_slot = ulong(popcount(a.snaps&((1u<<row)-1)));
+                const ulong snap_at = snap_slot * ((STATE_BF16 && a.snap_fmt == 0) ? (a.stride * 2ul) : a.stride) + mine;
                 if (a.snap_fmt == 0) {
-                    device float* snap = a.p[9] + snap_at;
+                    if constexpr (STATE_BF16) {
+                        device ushort* snap = reinterpret_cast<device ushort*>(a.p[9]) + snap_at;
 #pragma clang loop unroll(full)
-                    for(int i=0;i<R;++i) snap[i]=st[i];
+                        for(int i=0;i<R;++i) snap[i] = rec_snap_pack_bf16(st[i]);
+                    } else {
+                        device float* snap = a.p[9] + snap_at;
+#pragma clang loop unroll(full)
+                        for(int i=0;i<R;++i) snap[i]=st[i];
+                    }
                 } else if (a.snap_fmt == 1) {
                     device ushort* snap = reinterpret_cast<device ushort*>(a.p[9]) + snap_at;
                     bool ovf = false;
@@ -147,12 +176,21 @@ kernel void poly_gdn_scan(constant Args& a [[buffer(0)]],uint tg [[threadgroup_p
         }
     }
 #pragma clang loop unroll(full)
-    for(int i=0;i<R;++i) a.p[5][mine+i]=st[i];
+    for(int i=0;i<R;++i) {
+        if constexpr (STATE_BF16) reinterpret_cast<device ushort*>(a.p[5])[mine+i] = rec_snap_pack_bf16(st[i]);
+        else a.p[5][mine+i]=st[i];
+    }
 }
-template [[host_name("poly_gdn_scan_128")]] kernel decltype(poly_gdn_scan<128,4,16>) poly_gdn_scan<128,4,16>;
-template [[host_name("poly_gdn_scan_128_tb8")]] kernel decltype(poly_gdn_scan<128,4,8>) poly_gdn_scan<128,4,8>;
-template [[host_name("poly_gdn_scan_128_tb4")]] kernel decltype(poly_gdn_scan<128,4,4>) poly_gdn_scan<128,4,4>;
-template [[host_name("poly_gdn_scan_64")]] kernel decltype(poly_gdn_scan<64,2,16>) poly_gdn_scan<64,2,16>;
+#ifdef STRATA_GDN_BF16
+template [[host_name("poly_gdn_scan_128_bf16")]] kernel decltype(poly_gdn_scan<128,4,16,true>) poly_gdn_scan<128,4,16,true>;
+template [[host_name("poly_gdn_scan_128_tb8_bf16")]] kernel decltype(poly_gdn_scan<128,4,8,true>) poly_gdn_scan<128,4,8,true>;
+template [[host_name("poly_gdn_scan_128_tb4_bf16")]] kernel decltype(poly_gdn_scan<128,4,4,true>) poly_gdn_scan<128,4,4,true>;
+#else
+template [[host_name("poly_gdn_scan_128")]] kernel decltype(poly_gdn_scan<128,4,16,false>) poly_gdn_scan<128,4,16,false>;
+template [[host_name("poly_gdn_scan_128_tb8")]] kernel decltype(poly_gdn_scan<128,4,8,false>) poly_gdn_scan<128,4,8,false>;
+template [[host_name("poly_gdn_scan_128_tb4")]] kernel decltype(poly_gdn_scan<128,4,4,false>) poly_gdn_scan<128,4,4,false>;
+template [[host_name("poly_gdn_scan_64")]] kernel decltype(poly_gdn_scan<64,2,16,false>) poly_gdn_scan<64,2,16,false>;
+#endif
 kernel void poly_gdn_out(constant Args& a [[buffer(0)]],uint head [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     const ulong base=ulong(head)*ulong(a.dim);
     const ulong row=ulong(head)/ulong(a.heads);

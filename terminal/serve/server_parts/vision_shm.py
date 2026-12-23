@@ -13,8 +13,10 @@ import itertools
 import mmap
 import os
 import secrets
+import struct
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 _SEQ_LOCK = threading.Lock()
@@ -245,6 +247,7 @@ class VisionShmEntry:
         self.nbytes = nbytes
         self.key16 = key16
         self.tokens = tokens
+        self.meta: tuple[int, int, int] | None = None
         self.refcount = 0
         self.evicted = False
         self._closed = False
@@ -308,6 +311,37 @@ class VisionShmEntry:
                 _LIVE_POSIX_SHM.discard(self.name)
             _posix_unlink(self.name)
 
+    def read_header(self) -> bytes:
+        want = min(20, int(self.nbytes))
+        if want <= 0:
+            return b""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"VisionShmEntry {self.name} already closed")
+            handle = self._handle
+        if os.name == "nt":
+            ptr = _MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, want)
+            if not ptr:
+                err = ctypes.get_last_error()
+                raise OSError(f"MapViewOfFile({self.name}) failed ({err})")
+            try:
+                return ctypes.string_at(ptr, want)
+            finally:
+                _UnmapViewOfFile(ptr)
+        else:
+            fd = _posix_lib.shm_open(self.name.encode("utf-8"), os.O_RDONLY)
+            if fd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), self.name)
+            try:
+                mm = mmap.mmap(fd, want, mmap.MAP_SHARED, mmap.PROT_READ)
+            finally:
+                os.close(fd)
+            try:
+                return mm[:want]
+            finally:
+                mm.close()
+
     def read_bytes(self) -> bytes:
         with self._lock:
             if self._closed:
@@ -343,15 +377,70 @@ class VisionShmEntry:
             pass
 
 
+_SVE1_MAGIC = 0x31455653
+
+
+def read_sve1_single_header(obj) -> tuple[int, int, int] | None:
+    """Read `(n, nx, ny)` from a single-record SVE1 VisionShmEntry or `.sve` file (20-byte header only).
+
+    Returns None for unreadable, malformed, or multi-record sliced embeddings.
+    """
+    try:
+        if isinstance(obj, VisionShmEntry):
+            if obj.meta is not None:
+                return obj.meta
+            total_bytes = int(obj.nbytes)
+            if total_bytes < 20:
+                return None
+            hdr = obj.read_header()
+        else:
+            p = Path(obj)
+            total_bytes = p.stat().st_size
+            if total_bytes < 20:
+                return None
+            with open(p, "rb") as f:
+                hdr = f.read(20)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(hdr) != 20:
+        return None
+    magic, n, nx, ny, n_embd = struct.unpack("<5i", hdr)
+    if (magic != _SVE1_MAGIC or n < 1 or nx < 1 or ny < 1 or nx * ny != n or n_embd < 1
+            or 20 + n * n_embd * 4 != total_bytes):
+        return None
+    return (int(n), int(nx), int(ny))
+
+
+class VisionMetaRef:
+    """Metadata-only reference to a KV-cached image (zero embeddings transfer or GPU encoding)."""
+
+    def __init__(self, key16: str, tokens: int, nx: int, ny: int = 0):
+        self.key16 = str(key16)
+        self.tokens = int(tokens)
+        self.nx = int(nx)
+        self.ny = int(ny) if ny > 0 else (self.tokens // self.nx if self.nx > 0 else 0)
+
+    def segment_spec(self) -> str:
+        return f"meta:{self.tokens}:{self.nx}"
+
+
 class VisionShmRef:
     """Per-request retained view of one or more VisionShmEntry objects passed to GENI/BGENI."""
 
     def __init__(self, entries: list[VisionShmEntry]):
-        self.entries = list(entries)
+        self.entries: list[VisionShmEntry] = []
         self._lock = threading.Lock()
         self._released = False
-        for e in self.entries:
-            e.retain()
+        try:
+            for e in entries:
+                e.retain()
+                self.entries.append(e)
+        except BaseException:
+            for e in self.entries:
+                e.release()
+            self.entries.clear()
+            self._released = True
+            raise
         self.spec = "shm:" + ",".join(f"{e.name}:{e.nbytes}" for e in self.entries)
 
     def __str__(self) -> str:
@@ -365,9 +454,75 @@ class VisionShmRef:
             if self._released:
                 return
             self._released = True
-            entries = self.entries
+            entries = list(self.entries)
+            self.entries.clear()
         for e in entries:
             e.release()
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class VisionMixedRef:
+    """Per-request embeddings spec combining meta:<n>:<nx>, SHM segments, and/or file:<encoded_path> segments."""
+
+    def __init__(self, items: list, temp_files: list[Path] | None = None):
+        self.items = list(items)
+        self.shm_entries: list[VisionShmEntry] = []
+        self.temp_files: list[Path] = list(temp_files or [])
+        self._lock = threading.Lock()
+        self._released = False
+        segs: list[str] = []
+        try:
+            for it in self.items:
+                if isinstance(it, VisionMetaRef):
+                    segs.append(it.segment_spec())
+                elif isinstance(it, VisionShmEntry):
+                    it.retain()
+                    self.shm_entries.append(it)
+                    segs.append(f"{it.name}:{it.nbytes}")
+                else:
+                    p = Path(it)
+                    segs.append("file:" + urllib.parse.quote(str(p), safe="/\\.-_~"))
+        except BaseException:
+            for e in self.shm_entries:
+                e.release()
+            self.shm_entries.clear()
+            for p in self.temp_files:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.temp_files.clear()
+            self._released = True
+            raise
+        self.spec = "mix:" + ",".join(segs)
+
+    def __str__(self) -> str:
+        return self.spec
+
+    def __repr__(self) -> str:
+        return f"VisionMixedRef({self.spec!r})"
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            entries = list(self.shm_entries)
+            temps = list(self.temp_files)
+            self.shm_entries.clear()
+            self.temp_files.clear()
+        for e in entries:
+            e.release()
+        for p in temps:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def __del__(self):
         try:

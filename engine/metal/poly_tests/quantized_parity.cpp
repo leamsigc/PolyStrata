@@ -2081,7 +2081,7 @@ int main(int argc, char** argv){
                 bad += compare(dy1.read(size_t(n1)), cpu_ref(n0, n1, 1), lbl, 1e-3f);
             }
         }
-        // (d) BW2 multi-row & odd-tail parity for Q6_K/Q5_K/Q4_K/Q8_0:
+        // (d) BW2 multi-row & odd-tail parity for Q6_K/Q5_K/Q4_K/Q8_0/IQ4_XS:
         // Covers rows in {1,2,3,4,5,8} and non-multiple-of-4/8/16/64 no in {1,3,17,255,257,1025,2051}
         // (exercising both fast_r2/r3/r4/r8 and mma256 with NaN-initialized output + OOB guard floats),
         // plus Q8_0 ni=288 (multiple of 32, non-multiple of 256) and native_mmvq_many_rows with total>=2048.
@@ -2101,7 +2101,7 @@ int main(int argc, char** argv){
             auto bwf = values(size_t(bno_max) * bni, 0.4f);
             std::vector<float> bimp(bni, 1.0f);
 
-            for (int t : {14, 13, 12, 8}) {
+            for (int t : {14, 13, 12, 8, 23}) {
                 auto gt = ggml_type(t);
                 ggml_quantize_init(gt);
                 const size_t wb = k::native_mmvq_weight_bytes(t, bni, bno_max);
@@ -2911,7 +2911,7 @@ int main(int argc, char** argv){
                 bad += compare(dy1.read(size_t(rows) * n1), ry1.read(size_t(rows) * n1), lbl, 1e-4f);
             }
 
-            // _mma256_32 (no=4096, ni=512, rows=2,4,5,8) for Q4_K, Q5_K, Q6_K, Q8_0
+            // _mma256_32 (no=4096, ni=512, rows=2,4,5,8) for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS
             const int mni = 512, mno = 4096;
             auto mx = values(size_t(8) * mni, 0.65f);
             Buffer dmx(mx), mq(k::native_q8_1_bytes(mni, 8));
@@ -2925,7 +2925,7 @@ int main(int argc, char** argv){
             }
             auto mwf = values(size_t(mno) * mni, 0.35f);
             std::vector<float> mimp(mni, 1.0f);
-            for (int t : {12, 13, 14, 8}) {
+            for (int t : {12, 13, 14, 8, 23}) {
                 auto gt = ggml_type(t);
                 ggml_quantize_init(gt);
                 const size_t wb = k::native_mmvq_weight_bytes(t, mni, mno);
@@ -3045,7 +3045,7 @@ int main(int argc, char** argv){
         // Large n_in=2048 sweep: exercises q8_0 _k4/_k4r4/_k4r8/_fast1/_fast2/_mma256_16 and q6_K _fast1
         run_indexed_suite(2048, 2200, {8, 14}, {103, 1024, 2048, 2051}, {1, 2, 4, 8}, false, "ni2048");
         // Large n_out=8195 sweep: exercises >=8192 thresholds (_fast4/_fast4_a10/_mma256/NR=4) & non-mulr2 Q2_0
-        run_indexed_suite(256, 8256, {14, 8, 12, 13, 42}, {8195}, {1, 2, 4, 8}, false, "no8195");
+        run_indexed_suite(256, 8256, {14, 8, 12, 13, 23, 42}, {8195}, {1, 2, 4, 8}, false, "no8195");
         // Non-256-multiple n_in=288 for Q8_0: bypasses _mma256 to exercise _fast_r2/r4/r8/r8_4 at n_out>=2048
         run_indexed_suite(288, 2100, {8}, {2051}, {1, 2, 4, 8}, false, "ni288");
 
@@ -3373,6 +3373,476 @@ int main(int argc, char** argv){
             p::dq_cache_end_read(stream);
             p::dq_cache_free(stream);
             p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+    }
+
+    // Comprehensive IQ4_XS multi-row fast_r*, mma256, mma256_32, 1r4, edge-block, graph-capture,
+    // and STRATA_METAL_IQ4XS_FAST=0 rollback parity verification.
+    {
+        struct ScopedIq4xsState {
+            ~ScopedIq4xsState() {
+                p::metal_detail::set_hw_topo_override_for_test(nullptr);
+                p::metal_detail::set_m5_decode_for_test(-1);
+                p::metal_detail::set_iq4xs_fast_for_test(-1);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
+                g::metal::set_optimize(true);
+            }
+        } iq4_guard;
+        p::metal_detail::set_iq4xs_fast_for_test(-1);
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(false);
+
+        const int ni = 512, max_no = 8195, kPad = 64;
+        const float kGuard = -98765.25f;
+        ggml_quantize_init(GGML_TYPE_IQ4_XS);
+        const size_t rb = k::native_mmvq_weight_bytes(GGML_TYPE_IQ4_XS, ni, 1);
+
+        // Build 16 rows of Q8_1 input (0..7 for primary x, 8..15 for distinct-x kind=9).
+        auto ix_f = values(size_t(16) * ni, 0.75f);
+        Buffer dix(ix_f), iqx(k::native_q8_1_bytes(ni, 16));
+        k::native_quantize_q8_1(dix.as(), iqx.ptr, ni, 16, stream);
+        ck(g::stream_synchronize(stream));
+        auto iqb = iqx.read<uint8_t>(k::native_q8_1_bytes(ni, 16));
+        std::vector<float> ixq(ix_f.size());
+        for (size_t i = 0; i < ix_f.size(); ++i) {
+            _Float16 d; std::memcpy(&d, iqb.data() + (i / 32) * 36, 2);
+            ixq[i] = float(d) * reinterpret_cast<int8_t*>(iqb.data())[(i / 32) * 36 + 4 + i % 32];
+        }
+
+        // Tile 256 quantized IQ4_XS rows to max_no and dequantize the actual packed rows so the reference matches
+        // make_tiled_quant_weights's row permutation across all rows up to 8195.
+        auto w_packed = make_tiled_quant_weights(GGML_TYPE_IQ4_XS, ni, max_no, 0.45f);
+        std::vector<float> w_f32(size_t(max_no) * ni);
+        ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(w_packed.data(), w_f32.data(), w_f32.size());
+        Buffer dw(w_packed.size());
+        dw.put(w_packed.data(), w_packed.size());
+
+        std::vector<float> ref_base(size_t(16) * max_no);
+        for (int r = 0; r < 16; ++r)
+            for (int o = 0; o < max_no; ++o) {
+                double acc = 0.0;
+                for (int i = 0; i < ni; ++i)
+                    acc += double(w_f32[size_t(o) * ni + i]) * ixq[size_t(r) * ni + i];
+                ref_base[size_t(r) * max_no + o] = float(acc);
+            }
+        auto ref_slice = [&](int o_start, int no, int rows, int x_row_off) {
+            std::vector<float> ref(size_t(rows) * no);
+            for (int r = 0; r < rows; ++r)
+                for (int o = 0; o < no; ++o)
+                    ref[size_t(r) * no + o] = ref_base[size_t(x_row_off + r) * max_no + size_t(o_start + o)];
+            return ref;
+        };
+
+        auto check_dense = [&](int no, int rows, const char* tag) {
+            const size_t out_n = size_t(rows) * no;
+            std::vector<float> init(out_n + kPad, NAN);
+            for (int p = 0; p < kPad; ++p) init[out_n + p] = kGuard;
+            Buffer dy(init.size() * 4);
+            dy.put(init.data(), init.size() * 4);
+            k::native_mmvq(GGML_TYPE_IQ4_XS, dw.ptr, iqx.ptr, dy.as(), ni, no, rows, stream);
+            ck(g::stream_synchronize(stream));
+            auto got_full = dy.read(init.size());
+            int oob = 0;
+            for (int p = 0; p < kPad; ++p) if (got_full[out_n + p] != kGuard) ++oob;
+            if (oob) { std::printf("FAIL: %s no=%d r=%d wrote %d OOB guard floats\n", tag, no, rows, oob); bad += oob; }
+            std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(out_n));
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "%s no=%d r=%d", tag, no, rows);
+            bad += compare(got, ref_slice(0, no, rows, 0), lbl, 1e-3f);
+        };
+
+        // (1) Apple10 20-core > 24 GiB (default ON: exercises _fast_r2/r3/r4, _fast_r8_4 at no=1025, _mma256_32 at no=2051, _mma256 at no=2563)
+        {
+            auto t20 = p::metal_detail::hw_topo();
+            t20.is_apple10 = true;
+            t20.gpu_cores = 20;
+            t20.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t20);
+            p::metal_detail::set_m5_decode_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default ON on Apple10 20c > 24 GiB\n");
+                ++bad;
+            }
+            for (int no : {1025, 2051, 2563})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a10_20c");
+        }
+        // (1b) Apple10 <= 24 GiB: default OFF when env unset (strict hardware-tier gate)
+        {
+            auto t16 = p::metal_detail::hw_topo();
+            t16.is_apple10 = true;
+            t16.gpu_cores = 10;
+            t16.host_ram_bytes = uint64_t(24) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t16);
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on Apple10 <= 24 GiB when env unset\n");
+                ++bad;
+            }
+        }
+        // (2) Apple10 64-core > 24 GiB (default ON: exercises _1r4 at no=513, _fast_r2/r3 + _mma256_32 at no=2051/4096, _mma256 at no=8195)
+        {
+            auto t64 = p::metal_detail::hw_topo();
+            t64.is_apple10 = true;
+            t64.gpu_cores = 64;
+            t64.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t64);
+            p::metal_detail::set_m5_decode_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default ON on Apple10 64c > 24 GiB\n");
+                ++bad;
+            }
+            for (int no : {513, 2051, 4096, 8195})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a10_64c");
+
+            // kind=9 odd-tail {4097, 4098} (total=8195) with both same-x (_mma256/_fast_r2) and distinct-x (_fast_r*)
+            for (bool same_x : {true, false}) {
+                for (int rows : {2, 3, 4, 5, 8}) {
+                    const int n0 = 4097, n1 = 4098;
+                    std::vector<float> i0(size_t(rows) * n0 + kPad, NAN), i1(size_t(rows) * n1 + kPad, NAN);
+                    for (int p = 0; p < kPad; ++p) { i0[size_t(rows) * n0 + p] = kGuard; i1[size_t(rows) * n1 + p] = kGuard; }
+                    Buffer dy0(i0.size() * 4), dy1(i1.size() * 4);
+                    dy0.put(i0.data(), i0.size() * 4); dy1.put(i1.data(), i1.size() * 4);
+                    k::NativeMmvqMany m{};
+                    m.count = 2;
+                    m.w[0] = dw.ptr;
+                    m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+                    m.x_q8_1[0] = iqx.ptr;
+                    m.x_q8_1[1] = same_x ? iqx.ptr : (static_cast<uint8_t*>(iqx.ptr) + k::native_q8_1_bytes(ni, 8));
+                    m.y[0] = dy0.as(); m.y[1] = dy1.as();
+                    m.n_out[0] = n0; m.n_out[1] = n1;
+                    k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto g0 = dy0.read(i0.size()), g1 = dy1.read(i1.size());
+                    for (int p = 0; p < kPad; ++p)
+                        if (g0[size_t(rows) * n0 + p] != kGuard || g1[size_t(rows) * n1 + p] != kGuard) ++bad;
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs kind=9 %s {4097,4098} r=%d m0", same_x ? "same_x" : "diff_x", rows);
+                    bad += compare(std::vector<float>(g0.begin(), g0.begin() + ptrdiff_t(size_t(rows) * n0)),
+                                   ref_slice(0, n0, rows, 0), lbl, 1e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs kind=9 %s {4097,4098} r=%d m1", same_x ? "same_x" : "diff_x", rows);
+                    bad += compare(std::vector<float>(g1.begin(), g1.begin() + ptrdiff_t(size_t(rows) * n1)),
+                                   ref_slice(n0, n1, rows, same_x ? 0 : 8), lbl, 1e-3f);
+                }
+            }
+        }
+        // (3) Pre-M4 Apple9 8-core topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
+        {
+            auto t8 = p::metal_detail::hw_topo();
+            t8.is_apple10 = false;
+            t8.gpu_gen = 15;
+            t8.gpu_cores = 8;
+            p::metal_detail::set_hw_topo_override_for_test(&t8);
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on Apple9 8c when env unset\n");
+                ++bad;
+            }
+            g::metal::set_optimize(false);
+            for (int rows : {2, 4, 8}) check_dense(129, rows, "iq4_xs unopt");
+            g::metal::set_optimize(true);
+            for (int rows : {2, 3, 4, 5, 8}) check_dense(2051, rows, "iq4_xs a9_8c default_off");
+
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected ON on Apple9 8c with STRATA_METAL_IQ4XS_FAST=1\n");
+                ++bad;
+            }
+            for (int no : {257, 2051})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a9_8c opt_in=1");
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (3b) Apple9 M4 verified tier (gpu_gen=16, 8..16 GPU cores, <= 24 GiB): default ON with autotune=1,
+        // OFF with autotune=0 or override=0; unmeasured Apple9 tiers remain default OFF.
+        {
+            auto tm4 = p::metal_detail::hw_topo();
+            tm4.is_apple10 = false;
+            tm4.gpu_gen = 16;
+            tm4.host_ram_bytes = uint64_t(16) << 30;
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+
+            for (int cores : {8, 10}) {
+                tm4.gpu_cores = cores;
+                p::metal_detail::set_hw_topo_override_for_test(&tm4);
+                if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default ON on Apple9 M4 (gen=16, %dc, 16 GiB, autotune=1)\n",
+                                cores);
+                    ++bad;
+                }
+                char tag[48];
+                std::snprintf(tag, sizeof(tag), "iq4_xs a9_m4_%dc default_on", cores);
+                for (int no : {257, 2051})
+                    for (int rows : {2, 3, 4, 5, 8})
+                        check_dense(no, rows, tag);
+            }
+
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 when autotune=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 with STRATA_METAL_IQ4XS_FAST=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+
+            for (int cores : {8, 10}) {
+                auto t_gen15 = tm4; t_gen15.gpu_gen = 15; t_gen15.gpu_cores = cores;
+                p::metal_detail::set_hw_topo_override_for_test(&t_gen15);
+                if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_gen=15 (%dc)\n", cores);
+                    ++bad;
+                }
+            }
+            auto t_7c = tm4; t_7c.gpu_cores = 7;
+            p::metal_detail::set_hw_topo_override_for_test(&t_7c);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_cores=7\n");
+                ++bad;
+            }
+            auto t_20c = tm4; t_20c.gpu_cores = 20;
+            p::metal_detail::set_hw_topo_override_for_test(&t_20c);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_cores=20\n");
+                ++bad;
+            }
+            auto t_32g = tm4; t_32g.host_ram_bytes = uint64_t(32) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t_32g);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 32 GiB\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected ON on unmeasured Apple9 32 GiB with explicit override=1\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+        // (4) Edge-case block_iq4_xs inputs: zero block, ls=0 (-32), ls=32 (0), ls=63 (+31), subnormal d, large d, extreme nibbles
+        {
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            const int eni = 512, eno_fast = 67, eno_mma = 2051;
+            const int nb = eni / 256;
+            std::vector<uint8_t> edge_w(size_t(eno_mma) * size_t(nb) * 136, 0);
+            auto put_blk = [&](int o, int ib, uint16_t d_bits, uint16_t sh, uint32_t sl, uint8_t qbyte) {
+                uint8_t* b = edge_w.data() + (size_t(o) * size_t(nb) + size_t(ib)) * 136;
+                std::memcpy(b + 0, &d_bits, 2);
+                std::memcpy(b + 2, &sh, 2);
+                std::memcpy(b + 4, &sl, 4);
+                std::memset(b + 8, qbyte, 128);
+            };
+            auto f16_bits = [](float v) {
+                _Float16 h = _Float16(v);
+                uint16_t u = 0;
+                std::memcpy(&u, &h, 2);
+                return u;
+            };
+            for (int o = 0; o < eno_mma; ++o) {
+                switch (o % 8) {
+                case 0: // all zero block
+                    put_blk(o, 0, 0x0000u, 0x0000u, 0x00000000u, 0x00u);
+                    put_blk(o, 1, 0x0000u, 0x0000u, 0x00000000u, 0x00u);
+                    break;
+                case 1: // ls = 0 (min negative scale -32), nibbles 0x00 (-127, -127)
+                    put_blk(o, 0, f16_bits(0.01f), 0x0000u, 0x00000000u, 0x00u);
+                    put_blk(o, 1, f16_bits(-0.02f), 0x0000u, 0x00000000u, 0xFFu);
+                    break;
+                case 2: // ls = 63 (max positive scale +31), nibbles 0xFF (+113, +113)
+                    put_blk(o, 0, f16_bits(0.015f), 0xFFFFu, 0xFFFFFFFFu, 0xFFu);
+                    put_blk(o, 1, f16_bits(0.005f), 0xFFFFu, 0xFFFFFFFFu, 0xF0u);
+                    break;
+                case 3: // ls = 32 (exact zero scale ls-32==0)
+                    put_blk(o, 0, f16_bits(4.0f), 0xAAAAu, 0x00000000u, 0x0Fu);
+                    put_blk(o, 1, f16_bits(4.0f), 0xAAAAu, 0x00000000u, 0xF0u);
+                    break;
+                case 4: // subnormal d (smallest positive fp16 subnormal = 2^-24)
+                    put_blk(o, 0, 0x0001u, 0xFFFFu, 0xFFFFFFFFu, 0x00u);
+                    put_blk(o, 1, 0x8001u, 0x0000u, 0x00000000u, 0xFFu);
+                    break;
+                case 5: // large d with mixed per-subblock scales (alternating ls=0 and ls=63)
+                    put_blk(o, 0, f16_bits(512.0f), 0xCCCCu, 0xF0F0F0F0u, 0xA5u);
+                    put_blk(o, 1, f16_bits(-256.0f), 0x3333u, 0x0F0F0F0Fu, 0x5Au);
+                    break;
+                case 6: // negative d with asymmetric low/high nibbles (0xF0: lo=-127, hi=+113)
+                    put_blk(o, 0, f16_bits(-0.05f), 0x5555u, 0x76543210u, 0xF0u);
+                    put_blk(o, 1, f16_bits(0.05f), 0xAAAAu, 0xFEDCBA98u, 0x0Fu);
+                    break;
+                default: // varied scales across all 8 sub-blocks
+                    put_blk(o, 0, f16_bits(0.03f), 0xE4B1u, 0x13579BDFu, 0x3Cu);
+                    put_blk(o, 1, f16_bits(-0.03f), 0x1B4Eu, 0x2468ACE0u, 0xC3u);
+                    break;
+                }
+            }
+            std::vector<float> edge_f32(size_t(8) * eni);
+            ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(edge_w.data(), edge_f32.data(), edge_f32.size());
+            std::vector<float> edge_ref8(size_t(8) * 8);
+            for (int r = 0; r < 8; ++r)
+                for (int o = 0; o < 8; ++o) {
+                    double acc = 0.0;
+                    for (int i = 0; i < eni; ++i)
+                        acc += double(edge_f32[size_t(o) * eni + i]) * ixq[size_t(r) * eni + i];
+                    edge_ref8[size_t(r) * 8 + o] = float(acc);
+                }
+            Buffer dew(edge_w.size());
+            dew.put(edge_w.data(), edge_w.size());
+            for (int eno : {eno_fast, eno_mma}) {
+                for (int rows : {2, 3, 4, 5, 8}) {
+                    const size_t out_n = size_t(rows) * eno;
+                    std::vector<float> init(out_n + kPad, NAN);
+                    for (int p = 0; p < kPad; ++p) init[out_n + p] = kGuard;
+                    Buffer dy(init.size() * 4);
+                    dy.put(init.data(), init.size() * 4);
+                    k::native_mmvq(GGML_TYPE_IQ4_XS, dew.ptr, iqx.ptr, dy.as(), eni, eno, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got_full = dy.read(init.size());
+                    int oob = 0;
+                    for (int p = 0; p < kPad; ++p) if (got_full[out_n + p] != kGuard) ++oob;
+                    if (oob) { std::printf("FAIL: iq4_xs edge no=%d r=%d wrote %d OOB guard floats\n", eno, rows, oob); bad += oob; }
+                    std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(out_n));
+                    std::vector<float> ref(out_n);
+                    for (int r = 0; r < rows; ++r)
+                        for (int o = 0; o < eno; ++o)
+                            ref[size_t(r) * eno + o] = edge_ref8[size_t(r) * 8 + (o % 8)];
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs edge no=%d r=%d", eno, rows);
+                    bad += compare(got, ref, lbl, 1e-3f);
+                }
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (5) Metal graph capture & replay for IQ4_XS (fast_r2 at r=2, mma256 at r=4, indexed + kind=9)
+        {
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+            p::metal_detail::set_m5_decode_for_test(-1);
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            const int gno = 2051;
+            for (int rows : {2, 4}) {
+                const size_t out_n = size_t(rows) * gno;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy(out_n * 4), out_chk(out_n * 4);
+                std::vector<float> zeros(out_n, 0.0f);
+                dy.put(zeros.data(), out_n * 4);
+                out_chk.put(zeros.data(), out_n * 4);
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                k::native_mmvq(GGML_TYPE_IQ4_XS, dw.ptr, gqx.ptr, dy.as(), ni, gno, rows, stream);
+                p::axpy(dy.as(), 1.0f, out_chk.as(), int64_t(out_n), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "iq4_xs graph dense no=%d r=%d", gno, rows);
+                bad += compare(out_chk.read(out_n), ref_slice(0, gno, rows, 0), lbl, 1e-3f);
+            }
+            // Graph capture for kind=0 indexed and kind=9 fused projections
+            {
+                const int rows = 4, gno_i = 2051;
+                std::vector<int32_t> rids(gno_i);
+                for (int o = 0; o < gno_i; ++o) rids[size_t(o)] = (gno_i - 1 - o);
+                Buffer drids(size_t(gno_i) * 4);
+                drids.put(rids.data(), size_t(gno_i) * 4);
+                const size_t out_n = size_t(rows) * gno_i;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy(out_n * 4), out_chk(out_n * 4);
+                std::vector<float> zeros(out_n, 0.0f);
+                dy.put(zeros.data(), out_n * 4);
+                out_chk.put(zeros.data(), out_n * 4);
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                p::mmvq_rows_indexed(GGML_TYPE_IQ4_XS, dw.ptr, drids.as<int32_t>(), gqx.ptr, dy.as(), ni, gno_i, rows, stream);
+                p::axpy(dy.as(), 1.0f, out_chk.as(), int64_t(out_n), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                std::vector<float> ref(out_n);
+                for (int r = 0; r < rows; ++r)
+                    for (int o = 0; o < gno_i; ++o)
+                        ref[size_t(r) * gno_i + o] = ref_base[size_t(r) * max_no + size_t(rids[size_t(o)])];
+                bad += compare(out_chk.read(out_n), ref, "iq4_xs graph indexed no=2051 r=4", 1e-3f);
+            }
+            {
+                const int rows = 4, n0 = 1025, n1 = 1026;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy0(size_t(rows) * n0 * 4), dy1(size_t(rows) * n1 * 4);
+                Buffer c0(size_t(rows) * n0 * 4), c1(size_t(rows) * n1 * 4);
+                std::vector<float> z0(size_t(rows) * n0, 0.0f), z1(size_t(rows) * n1, 0.0f);
+                dy0.put(z0.data(), z0.size() * 4); c0.put(z0.data(), z0.size() * 4);
+                dy1.put(z1.data(), z1.size() * 4); c1.put(z1.data(), z1.size() * 4);
+                k::NativeMmvqMany m{};
+                m.count = 2;
+                m.w[0] = dw.ptr; m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+                m.x_q8_1[0] = gqx.ptr; m.x_q8_1[1] = gqx.ptr;
+                m.y[0] = dy0.as(); m.y[1] = dy1.as();
+                m.n_out[0] = n0; m.n_out[1] = n1;
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+                p::axpy(dy0.as(), 1.0f, c0.as(), int64_t(z0.size()), false, stream);
+                p::axpy(dy1.as(), 1.0f, c1.as(), int64_t(z1.size()), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                bad += compare(c0.read(z0.size()), ref_slice(0, n0, rows, 0), "iq4_xs graph kind=9 {1025,1026} r=4 m0", 1e-3f);
+                bad += compare(c1.read(z1.size()), ref_slice(n0, n1, rows, 0), "iq4_xs graph kind=9 {1025,1026} r=4 m1", 1e-3f);
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (6) Rollback switch STRATA_METAL_IQ4XS_FAST=0 parity on Apple10 > 24 GiB (falls back cleanly to poly_mulr2_iq4_xs_1)
+        {
+            auto t20 = p::metal_detail::hw_topo();
+            t20.is_apple10 = true;
+            t20.gpu_cores = 20;
+            t20.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t20);
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple10 with STRATA_METAL_IQ4XS_FAST=0\n");
+                ++bad;
+            }
+            for (int no : {257, 2051})
+                for (int rows : {2, 3, 4, 8})
+                    check_dense(no, rows, "iq4_xs rollback=0");
+            const int n0 = 1025, n1 = 1026, rows = 4;
+            Buffer dy0(size_t(rows) * n0 * 4), dy1(size_t(rows) * n1 * 4);
+            k::NativeMmvqMany m{};
+            m.count = 2;
+            m.w[0] = dw.ptr; m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+            m.x_q8_1[0] = iqx.ptr; m.x_q8_1[1] = iqx.ptr;
+            m.y[0] = dy0.as(); m.y[1] = dy1.as();
+            m.n_out[0] = n0; m.n_out[1] = n1;
+            k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+            ck(g::stream_synchronize(stream));
+            bad += compare(dy0.read(size_t(rows) * n0), ref_slice(0, n0, rows, 0), "iq4_xs rollback=0 kind=9 m0", 1e-3f);
+            bad += compare(dy1.read(size_t(rows) * n1), ref_slice(n0, n1, rows, 0), "iq4_xs rollback=0 kind=9 m1", 1e-3f);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
         }
     }
 

@@ -4,6 +4,7 @@
 #include "../src/poly/quantized.hpp"
 #include "mmq.hpp"
 #include "qwen4_kernels.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -5408,6 +5409,326 @@ int test_qsa_idx_pool_f16_parity(g::Stream s) {
     return bad;
 }
 
+int test_kv_seqs_nvfp4_parity(g::Stream s) {
+    int bad = 0;
+    auto make_buf = [](const auto& vec) {
+        auto b = std::make_unique<Buffer>(vec.size() * sizeof(vec[0]));
+        b->put(vec.data(), vec.size() * sizeof(vec[0]));
+        return b;
+    };
+
+    // 0) Default env gate check (STRATA_METAL_BATCH_NVFP4 defaults ON when unset) + n_head <= 0 safety guard
+    if (std::getenv("STRATA_METAL_BATCH_NVFP4") == nullptr && !p::q4_metal_batch_nvfp4_enabled()) {
+        std::printf("FAIL: q4_metal_batch_nvfp4_enabled() expected true by default\n");
+        ++bad;
+    }
+    {
+        p::Q4MetalKvSeqs dummy{};
+        dummy.n_rows = 1;
+        dummy.is_nvfp4 = 1;
+        float f = 0.0f;
+        long long ll = 0;
+        int32_t i32 = 0;
+        if (p::q4_attend_seqs_256_metal(&f, dummy, &ll, 16, &f, nullptr, nullptr, 0, 2, 1.0f, s) ||
+            p::q4_attend_seqs_256_qsa_metal(&f, dummy, &i32, 16, &i32, 16, &f, nullptr, nullptr, 0, 2, 1.0f, s)) {
+            std::printf("FAIL: q4_attend_seqs_256*_metal must reject n_head <= 0\n");
+            ++bad;
+        }
+    }
+
+    // 1) q4_kv_store_seqs_metal (is_nvfp4=1): 0-byte exact vs q4_kv_store_nvfp4,
+    //    including non-adjacent shared-sequence rows and both dim=256 and dim=48 (dim%32==16).
+    for (int dim : {256, 48}) {
+        const int n_kv = 2;
+        const int kv_elems = n_kv * dim;
+        const int n_rows = 8;
+        const int n_seqs = 4;
+        const int max_pos = 128;
+        const size_t row_b = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+        const size_t pool_b = size_t(max_pos) * row_b;
+
+        const int seq_of[8] = {0, 1, 0, 2, 1, 3, 2, 0};
+        const long long pos_of[8] = {0, 17, 5, 102, 18, 0, 103, 12};
+
+        auto hk = values(size_t(n_rows) * kv_elems, 3.5f);
+        auto hv = values(size_t(n_rows) * kv_elems, 3.5f);
+        // Inject edge values (0, tiny subnormals, saturation > 448*6) into row 0
+        hk[0] = 0.0f; hk[1] = -0.0f; hk[2] = 1e-4f; hk[3] = 5000.0f; hk[4] = -5000.0f;
+        hv[0] = 0.0f; hv[1] = 0.002f; hv[2] = -0.002f; hv[3] = 100.0f;
+
+        std::vector<long long> h_at(size_t(n_rows) * 2, 0);
+        for (int r = 0; r < n_rows; ++r) {
+            h_at[2 * r] = pos_of[r];
+            h_at[2 * r + 1] = pos_of[r];
+        }
+
+        std::vector<uint8_t> sentinel(pool_b, 0xA5u);
+        std::vector<std::unique_ptr<Buffer>> kg, vg, kr, vr;
+        for (int si = 0; si < n_seqs; ++si) {
+            kg.push_back(make_buf(sentinel));
+            vg.push_back(make_buf(sentinel));
+            kr.push_back(make_buf(sentinel));
+            vr.push_back(make_buf(sentinel));
+        }
+
+        Buffer dk(hk), dv(hv);
+        auto dat = make_buf(h_at);
+
+        p::Q4MetalKvSeqs kv_seqs{};
+        kv_seqs.n_rows = n_rows;
+        kv_seqs.is_nvfp4 = 1;
+        for (int r = 0; r < n_rows; ++r) {
+            kv_seqs.k_data[r] = kg[seq_of[r]]->ptr;
+            kv_seqs.v_data[r] = vg[seq_of[r]]->ptr;
+        }
+        p::q4_kv_store_seqs_metal(dk.as(), dv.as(), kv_seqs, dat->as<long long>(), kv_elems, s, dim);
+
+        for (int r = 0; r < n_rows; ++r) {
+            p::q4_kv_store_nvfp4(dk.as() + size_t(r) * kv_elems, dv.as() + size_t(r) * kv_elems,
+                                 kr[seq_of[r]]->as<uint8_t>(), vr[seq_of[r]]->as<uint8_t>(),
+                                 n_kv, dim, pos_of[r], 1, s, 0);
+        }
+        ck(g::stream_synchronize(s));
+
+        int mm = 0;
+        for (int si = 0; si < n_seqs; ++si) {
+            auto gk = kg[si]->read<uint8_t>(pool_b);
+            auto rk = kr[si]->read<uint8_t>(pool_b);
+            auto gv = vg[si]->read<uint8_t>(pool_b);
+            auto rv = vr[si]->read<uint8_t>(pool_b);
+            for (size_t i = 0; i < pool_b; ++i) {
+                if (gk[i] != rk[i]) ++mm;
+                if (gv[i] != rv[i]) ++mm;
+            }
+        }
+        std::printf("q4_kv_store_seqs_metal nvfp4 dim=%d: %d byte mismatches out of %zu\n",
+                    dim, mm, size_t(n_seqs) * pool_b * 2);
+        bad += mm;
+    }
+
+    // 2) q4_attend_seqs_256_metal (dense NVFP4): n_rows in {1, 2, 4, 8}, splits==1 & splits>1,
+    //    pos==0 single-token, non-adjacent shared seqs, partial GQA tile (n_head=6), FP32 + gated FP32 + fused Q8_1.
+    struct DenseCase {
+        int n_rows;
+        int n_head;
+        int n_kv;
+        int max_room;
+        long long pos[8];
+        int seq[8];
+    };
+    const DenseCase dense_cases[] = {
+        {1, 16, 2,   16, {0},                          {0}},
+        {1, 16, 2,  512, {255},                        {0}},
+        {2, 16, 2,   32, {0, 15},                      {0, 1}},
+        {2,  6, 2,  640, {0, 310},                     {0, 1}},
+        {4, 16, 2,  600, {0, 37, 290, 64},             {0, 1, 2, 0}},
+        {8, 16, 2, 1024, {0, 19, 1, 511, 140, 32, 512, 65}, {0, 1, 0, 2, 1, 3, 2, 0}},
+    };
+    for (const DenseCase& dc : dense_cases) {
+        const int dim = 256;
+        const int n_rows = dc.n_rows;
+        const int n_head = dc.n_head;
+        const int n_kv = dc.n_kv;
+        const float scale = 1.0f / std::sqrt(float(dim));
+        int n_seqs = 0;
+        long long max_seq_len[8]{};
+        for (int r = 0; r < n_rows; ++r) {
+            n_seqs = std::max(n_seqs, dc.seq[r] + 1);
+            max_seq_len[dc.seq[r]] = std::max(max_seq_len[dc.seq[r]], dc.pos[r] + 1);
+        }
+
+        const size_t row_b = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+        std::vector<std::unique_ptr<Buffer>> knv4, vnv4;
+        for (int si = 0; si < n_seqs; ++si) {
+            const int len = int(max_seq_len[si]) + 2;
+            auto kf = values(size_t(len) * n_kv * dim, 0.7f + 0.1f * si);
+            auto vf = values(size_t(len) * n_kv * dim, 0.7f + 0.13f * si);
+            Buffer dkf(kf), dvf(vf);
+            auto dkn = std::make_unique<Buffer>(size_t(len) * row_b);
+            auto dvn = std::make_unique<Buffer>(size_t(len) * row_b);
+            p::q4_kv_store_nvfp4(dkf.as(), dvf.as(), dkn->as<uint8_t>(), dvn->as<uint8_t>(),
+                                 n_kv, dim, 0, len, s, 0);
+            knv4.push_back(std::move(dkn));
+            vnv4.push_back(std::move(dvn));
+        }
+
+        auto q = values(size_t(n_rows) * n_head * dim, 0.45f);
+        auto qg = values(size_t(n_rows) * n_head * (2 * dim), 0.6f);
+        std::vector<long long> h_at(size_t(n_rows) * 2);
+        p::Q4MetalKvSeqs kv_seqs{};
+        kv_seqs.n_rows = n_rows;
+        kv_seqs.is_nvfp4 = 1;
+        for (int r = 0; r < n_rows; ++r) {
+            h_at[2 * r] = dc.pos[r];
+            h_at[2 * r + 1] = dc.pos[r];
+            kv_seqs.k_data[r] = knv4[dc.seq[r]]->ptr;
+            kv_seqs.v_data[r] = vnv4[dc.seq[r]]->ptr;
+        }
+
+        Buffer dq(q), dqg(qg);
+        auto dat = make_buf(h_at);
+        const size_t out_n = size_t(n_rows) * n_head * dim;
+        const size_t q8_b = k::native_q8_1_bytes(n_head * dim, n_rows);
+        Buffer dout_got(out_n * 4), dout_gated(out_n * 4), dout_ref(out_n * 4);
+        Buffer dq8_got(q8_b), dq8_ref(q8_b);
+
+        bool ok0 = p::q4_attend_seqs_256_metal(dq.as(), kv_seqs, dat->as<long long>(), dc.max_room,
+                                               dout_got.as(), nullptr, nullptr, n_head, n_kv, scale, s);
+        bool ok1 = p::q4_attend_seqs_256_metal(dq.as(), kv_seqs, dat->as<long long>(), dc.max_room,
+                                               dout_gated.as(), dqg.as(), nullptr, n_head, n_kv, scale, s);
+        bool ok2 = p::q4_attend_seqs_256_metal(dq.as(), kv_seqs, dat->as<long long>(), dc.max_room,
+                                               nullptr, dqg.as(), dq8_got.ptr, n_head, n_kv, scale, s);
+        if (!ok0 || !ok1 || !ok2) {
+            std::printf("FAIL: q4_attend_seqs_256_metal(nvfp4) returned false (n_rows=%d n_head=%d)\n", n_rows, n_head);
+            ++bad;
+            continue;
+        }
+
+        const size_t part_floats = size_t(4) * n_head * 32 * (dim + 2);
+        Buffer dpart(part_floats * 4);
+        for (int r = 0; r < n_rows; ++r) {
+            p::q4_attend_nvfp4(dq.as() + size_t(r) * n_head * dim,
+                               knv4[dc.seq[r]]->as<uint8_t>(), vnv4[dc.seq[r]]->as<uint8_t>(),
+                               dc.pos[r], 1, dout_ref.as() + size_t(r) * n_head * dim,
+                               dpart.as(), part_floats, dim, n_head, n_kv, scale, s);
+        }
+        p::q4_mul_sigmoid_q8_1(dout_got.as(), dqg.as(), dq8_ref.ptr, dim, n_head, n_rows, s);
+        ck(g::stream_synchronize(s));
+
+        auto got_f32 = dout_got.read(out_n);
+        auto ref_f32 = dout_ref.read(out_n);
+        auto got_gate = dout_gated.read(out_n);
+        std::vector<float> ref_gate(out_n);
+        for (int r = 0; r < n_rows; ++r) {
+            for (int h = 0; h < n_head; ++h) {
+                for (int d = 0; d < dim; ++d) {
+                    const size_t oi = (size_t(r) * n_head + h) * dim + d;
+                    const size_t gi = (size_t(r) * n_head + h) * (2 * dim) + dim + d;
+                    ref_gate[oi] = ref_f32[oi] * sig(qg[gi]);
+                }
+            }
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "q4_attend_seqs_256_nvfp4 f32 r=%d h=%d rm=%d", n_rows, n_head, dc.max_room);
+        bad += compare(got_f32, ref_f32, lbl, 1e-4f);
+        std::snprintf(lbl, sizeof(lbl), "q4_attend_seqs_256_nvfp4 gate r=%d h=%d rm=%d", n_rows, n_head, dc.max_room);
+        bad += compare(got_gate, ref_gate, lbl, 1e-4f);
+        std::snprintf(lbl, sizeof(lbl), "q4_attend_seqs_256_nvfp4 q8 r=%d h=%d rm=%d", n_rows, n_head, dc.max_room);
+        bad += compare_q8_bytes(dq8_got, dq8_ref, q8_b, lbl);
+    }
+
+    // 3) q4_attend_seqs_256_qsa_metal (sparse QSA NVFP4): n_rows in {1, 2, 4, 8},
+    //    sel_count[r] == 0, partial sel_count[r] < max_sel, splits==1 & splits>1, FP32 + fused Q8_1.
+    struct QsaCase {
+        int n_rows;
+        int max_sel;
+        int sel_cnt[8];
+        int seq[8];
+    };
+    const QsaCase qsa_cases[] = {
+        {1,  32, {0},                              {0}},
+        {1, 260, {0},                              {0}},
+        {1, 260, {137},                            {0}},
+        {2,  32, {0, 19},                          {0, 1}},
+        {2, 260, {0, 259},                         {0, 1}},
+        {4, 260, {0, 1, 73, 256},                  {0, 1, 2, 0}},
+        {8, 260, {0, 17, 1, 260, 145, 32, 0, 99},  {0, 1, 0, 2, 1, 3, 2, 0}},
+    };
+    for (const QsaCase& qc : qsa_cases) {
+        const int dim = 256, n_head = 16, n_kv = 2;
+        const int n_rows = qc.n_rows;
+        const int sel_cap = 260;
+        const int kv_len = 600;
+        const float scale = 1.0f / std::sqrt(float(dim));
+        int n_seqs = 0;
+        for (int r = 0; r < n_rows; ++r) n_seqs = std::max(n_seqs, qc.seq[r] + 1);
+
+        const size_t row_b = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+        std::vector<std::unique_ptr<Buffer>> knv4, vnv4;
+        for (int si = 0; si < n_seqs; ++si) {
+            auto kf = values(size_t(kv_len) * n_kv * dim, 0.65f + 0.08f * si);
+            auto vf = values(size_t(kv_len) * n_kv * dim, 0.65f + 0.11f * si);
+            Buffer dkf(kf), dvf(vf);
+            auto dkn = std::make_unique<Buffer>(size_t(kv_len) * row_b);
+            auto dvn = std::make_unique<Buffer>(size_t(kv_len) * row_b);
+            p::q4_kv_store_nvfp4(dkf.as(), dvf.as(), dkn->as<uint8_t>(), dvn->as<uint8_t>(),
+                                 n_kv, dim, 0, kv_len, s, 0);
+            knv4.push_back(std::move(dkn));
+            vnv4.push_back(std::move(dvn));
+        }
+
+        auto q = values(size_t(n_rows) * n_head * dim, 0.4f);
+        auto qg = values(size_t(n_rows) * n_head * (2 * dim), 0.55f);
+        std::vector<int32_t> h_ids(size_t(n_rows) * sel_cap, 0);
+        std::vector<int32_t> h_cnt(size_t(n_rows), 0);
+        for (int r = 0; r < n_rows; ++r) {
+            h_cnt[r] = qc.sel_cnt[r];
+            for (int j = 0; j < qc.sel_cnt[r]; ++j) {
+                h_ids[size_t(r) * sel_cap + j] = int32_t((j * 2 + (r % 3)) % kv_len);
+            }
+        }
+
+        p::Q4MetalKvSeqs kv_seqs{};
+        kv_seqs.n_rows = n_rows;
+        kv_seqs.is_nvfp4 = 1;
+        for (int r = 0; r < n_rows; ++r) {
+            kv_seqs.k_data[r] = knv4[qc.seq[r]]->ptr;
+            kv_seqs.v_data[r] = vnv4[qc.seq[r]]->ptr;
+        }
+
+        Buffer dq(q), dqg(qg);
+        auto dids = make_buf(h_ids);
+        auto dcnt = make_buf(h_cnt);
+        const size_t out_n = size_t(n_rows) * n_head * dim;
+        const size_t q8_b = k::native_q8_1_bytes(n_head * dim, n_rows);
+        Buffer dout_got(out_n * 4), dout_ref(out_n * 4);
+        Buffer dq8_got(q8_b), dq8_ref(q8_b);
+
+        bool ok0 = p::q4_attend_seqs_256_qsa_metal(dq.as(), kv_seqs, dids->as<int32_t>(), sel_cap,
+                                                   dcnt->as<int32_t>(), qc.max_sel, dout_got.as(), nullptr, nullptr,
+                                                   n_head, n_kv, scale, s);
+        bool ok1 = p::q4_attend_seqs_256_qsa_metal(dq.as(), kv_seqs, dids->as<int32_t>(), sel_cap,
+                                                   dcnt->as<int32_t>(), qc.max_sel, nullptr, dqg.as(), dq8_got.ptr,
+                                                   n_head, n_kv, scale, s);
+        if (!ok0 || !ok1) {
+            std::printf("FAIL: q4_attend_seqs_256_qsa_metal(nvfp4) returned false (n_rows=%d max_sel=%d)\n",
+                        n_rows, qc.max_sel);
+            ++bad;
+            continue;
+        }
+
+        const size_t part_floats = size_t(4) * n_head * 64 * (dim + 2);
+        Buffer dpart(part_floats * 4);
+        std::vector<float> ref_f32(out_n, 0.0f);
+        for (int r = 0; r < n_rows; ++r) {
+            if (qc.sel_cnt[r] == 0) continue;
+            p::q4_qsa_attend_nvfp4(dq.as() + size_t(r) * n_head * dim,
+                                   knv4[qc.seq[r]]->as<uint8_t>(), vnv4[qc.seq[r]]->as<uint8_t>(),
+                                   dids->as<int32_t>() + size_t(r) * sel_cap, sel_cap,
+                                   dcnt->as<int32_t>() + r,
+                                   dout_ref.as() + size_t(r) * n_head * dim,
+                                   dpart.as(), part_floats, dim, n_head, n_kv, 1, scale, 0, s);
+        }
+        p::q4_mul_sigmoid_q8_1(dout_got.as(), dqg.as(), dq8_ref.ptr, dim, n_head, n_rows, s);
+        ck(g::stream_synchronize(s));
+
+        auto got_f32 = dout_got.read(out_n);
+        auto dev_ref = dout_ref.read(out_n);
+        for (int r = 0; r < n_rows; ++r) {
+            if (qc.sel_cnt[r] == 0) continue;
+            const size_t off = size_t(r) * n_head * dim;
+            std::copy_n(dev_ref.data() + off, size_t(n_head) * dim, ref_f32.data() + off);
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "q4_attend_seqs_256_qsa_nvfp4 f32 r=%d ms=%d", n_rows, qc.max_sel);
+        bad += compare(got_f32, ref_f32, lbl, 1e-4f);
+        std::snprintf(lbl, sizeof(lbl), "q4_attend_seqs_256_qsa_nvfp4 q8 r=%d ms=%d", n_rows, qc.max_sel);
+        bad += compare_q8_bytes(dq8_got, dq8_ref, q8_b, lbl);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -5430,6 +5751,7 @@ int main() {
     bad += test_gr_agg_defer_parity(s);
     bad += test_qsa_256k_decode_and_score_sizing(s);
     bad += test_qsa_idx_pool_f16_parity(s);
+    bad += test_kv_seqs_nvfp4_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

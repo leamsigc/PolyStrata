@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tests.snapshot.driver import drive_launch  # noqa: E402
-from tests.snapshot.matrix import MACHINES, MODEL_SETS, machine as get_machine, model_set as get_set  # noqa: E402
+from tests.snapshot.matrix import MODEL_SETS, add_machine_tests, machine as get_machine, model_set as get_set  # noqa: E402
 from tests.snapshot.normalize import normalize  # noqa: E402
 from tests.snapshot.test_drafting_round_trip import argv, drafter, launches  # noqa: E402
 from tests.snapshot.world import World, context_for  # noqa: E402
@@ -37,15 +37,14 @@ def setup_drafter(rec: dict) -> str | None:
 class ChosenHolds(unittest.TestCase):
     maxDiff = None
 
-    def test_a_chosen_mtp_or_dflash2_holds_over_restarts_with_no_word(self):
-        for m in MACHINES:
-            for s in FLASH:
-                for word in ("mtp", "dflash2"):
-                    with self.subTest(machine=m.key, set=s.key, word=word):
-                        recs = launches(m, s, [(word, False), (word, False), (None, False), (None, False)])
-                        for later in recs[2:]:
-                            self.assertEqual(later["config_file"].get("drafting"), word, "the saved choice stays as the person set it")
-                            self.assertEqual(argv(later), argv(recs[1]), "a restart with no word starts as one with the word")
+    def a_chosen_mtp_or_dflash2_holds_over_restarts_with_no_word(self, m):
+        for s in FLASH:
+            for word in ("mtp", "dflash2"):
+                with self.subTest(machine=m.key, set=s.key, word=word):
+                    recs = launches(m, s, [(word, False), (word, False), (None, False), (None, False)])
+                    for later in recs[2:]:
+                        self.assertEqual(later["config_file"].get("drafting"), word, "the saved choice stays as the person set it")
+                        self.assertEqual(argv(later), argv(recs[1]), "a restart with no word starts as one with the word")
 
     def test_only_a_new_explicit_choice_changes_it_auto_included(self):
         for mkey, skey in (("nv_resident", "iq3_s"), ("nv_12gb_streaming", "ud_q4_k_xl"), ("strix_halo_win", "ud_q4_k_xl"), ("mac_large", "ud_q4_k_xl")):
@@ -160,6 +159,9 @@ class TuiStep(unittest.TestCase):
                 self.assertEqual(self.step(world, "auto"), ("mtp", "auto"), "Auto picked is written, so it replaces the MTP")
         finally:
             world.close()
+
+
+add_machine_tests(ChosenHolds, ChosenHolds.a_chosen_mtp_or_dflash2_holds_over_restarts_with_no_word)
 
 
 if __name__ == "__main__":

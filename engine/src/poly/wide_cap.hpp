@@ -59,6 +59,30 @@ inline int burst_window_cap(int opt_window, int rows, bool all_cached, size_t re
     return opt_window;
 }
 
+/// Captured RO-burst verify graph row cap (16 when opt-in Apple10 wide-M verify is enabled, 15 default).
+inline int ro_burst_graph_cap(bool widem_verify) noexcept {
+    return widem_verify ? 16 : 15;
+}
+
+/// Minimum `wlogits_rows_` floor for opt-in Apple10 wide-M verify (0 when disabled -> 0 extra VRAM).
+inline int widem_verify_logit_rows(bool widem_verify, int rows) noexcept {
+    if (!widem_verify || rows <= 0) return 0;
+    return std::min(rows, 16);
+}
+
+/// LM head slice cap inside Engine::burst_window():
+///   default OFF: max(1, min({wlogits_rows, opt_window, 8}))
+///   opt-in ON (with wlogits_rows >= 16): max(1, min(wlogits_rows, 16)) so M=9..16 runs in one LM head pass.
+inline int burst_window_slice_cap(int wlogits_rows, int opt_window, bool widem_verify,
+                                  bool use_picks = false, int d_picks_rows = 0) noexcept {
+    if (widem_verify && wlogits_rows >= 16) {
+        int cap = std::min(wlogits_rows, 16);
+        if (use_picks && d_picks_rows > 0) cap = std::min(cap, d_picks_rows);
+        return std::max(1, cap);
+    }
+    return std::max(1, std::min({wlogits_rows, opt_window, 8}));
+}
+
 class WideCap {
 public:
     static constexpr int kLo = 2;              ///< the cap an answer starts at: the auto window's two tokens

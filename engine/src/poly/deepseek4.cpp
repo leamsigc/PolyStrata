@@ -330,6 +330,7 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
     if (rows_of_) {
         // step(): a row at a time, the whole attention, with the row's sequence's window ring, compressed rows,
         // indexer keys and compressors, at the row's buffers, position and recorded position
+        hip_xn_f16_rows_ = 0;
         const Row* rows = std::exchange(rows_of_, nullptr);
         float *const xn = xn_, *const ao = ao_;
         void* const xq = xq_;
@@ -360,6 +361,7 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
         at_ = at;
         pos_ = keep;
         rows_of_ = rows;
+        hip_xn_f16_rows_ = 0;
         return;
     }
     const int dim = head_dim_, off = dim - n_rot_;

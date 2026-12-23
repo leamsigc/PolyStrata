@@ -10,6 +10,9 @@
 #if defined(STRATA_USE_HIP)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+#include "mmq_hip_wmma.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -107,6 +110,72 @@ f32_to_bf16_scalar_kernel(const float* __restrict__ src, uint16_t* __restrict__ 
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     dst[i] = f32_to_bf16_rne(src[i]);
+}
+
+// Fused f32->bf16 conversion + 1-row BF16 dot product (sh_gate_inp [1, K]) while x is hot in MALL.
+// Grid: (rows), Block: 256. Each block converts 1 row of K floats (K4 = K/4 float4s) and reduces dot(x[row], w_bf16).
+__global__ void __launch_bounds__(256)
+f32_to_bf16_shgate_kernel(const float4* __restrict__ src,
+                          uint2*        __restrict__ dst_bf16,
+                          const uint2*  __restrict__ w_shgate_bf16,
+                          float*        __restrict__ sg_out,
+                          int rows, int K4) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K4);
+    float acc = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < K4; i += 256) {
+        const float4 v = src[base + i];
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&b0);
+        out.y = *reinterpret_cast<const uint32_t*>(&b1);
+        dst_bf16[base + i] = out;
+#else
+        const uint32_t b0 = static_cast<uint32_t>(f32_to_bf16_rne(v.x)) |
+                            (static_cast<uint32_t>(f32_to_bf16_rne(v.y)) << 16);
+        const uint32_t b1 = static_cast<uint32_t>(f32_to_bf16_rne(v.z)) |
+                            (static_cast<uint32_t>(f32_to_bf16_rne(v.w)) << 16);
+        dst_bf16[base + i] = make_uint2(b0, b1);
+#endif
+        const uint2 w = w_shgate_bf16[i];
+        const float w0 = __uint_as_float((w.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float((w.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
+        acc = fmaf(v.x, w0, acc);
+        acc = fmaf(v.y, w1, acc);
+        acc = fmaf(v.z, w2, acc);
+        acc = fmaf(v.w, w3, acc);
+    }
+    __shared__ float smem[8];
+    const int tid = static_cast<int>(threadIdx.x);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, warpSize);
+    }
+    const int lane = tid & (warpSize - 1);
+    const int wave = tid / warpSize;
+    const int nwaves = 256 / warpSize;
+#else
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    constexpr int nwaves = 8;
+#endif
+    if (lane == 0) smem[wave] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < nwaves; ++w) sum += smem[w];
+        sg_out[row] = sum;
+    }
 }
 
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t count, void* stream) {
@@ -317,6 +386,16 @@ bool thin_device_sm80() noexcept {
 bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, float* y_f32,
                    int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    static const bool use_bf16_wmma = [] {
+        const char* v = std::getenv("STRATA_POLY_HIP_BF16_WMMA");
+        return !(v && v[0] == '0');
+    }();
+    if (use_bf16_wmma &&
+        hip_bf16_wmma_dense(w_bf16, x_bf16, y_f32, m, n, k, ldc, alpha, stream)) {
+        return true;
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     static const bool use_wmma = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
@@ -571,7 +650,8 @@ bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
         q8_act_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -594,7 +674,8 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
         q8_wscale_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -754,6 +835,29 @@ bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
     if (!ensure_x(need_x, stream)) return false;
     launch_f32_to_bf16(x, x_bf16_, static_cast<size_t>(n) * static_cast<size_t>(n_in), stream);
     return mul_prepared(blas, ggml_type, w, 1.0f, n_in, n_out, y, n, stream);
+}
+
+bool DenseTc::mul_bf16_with_shgate(void* blas, const void* w_router, int n_in, int n_out,
+                                   const void* w_shgate_bf16, const float* x,
+                                   float* y_router, float* y_shgate, int n, void* stream) {
+    if (!supported(kTypeBF16_Id, n_in, n_out, n) || !blas || !w_router || !w_shgate_bf16 ||
+        !x || !y_router || !y_shgate || n <= 0 || n_in <= 0 || (n_in & 3) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_shgate_bf16) & 7u) != 0u)) {
+        return false;
+    }
+    const size_t need_x = static_cast<size_t>(n) * static_cast<size_t>(n_in) * sizeof(uint16_t);
+    if (!ensure_x(need_x, stream) || ((reinterpret_cast<uintptr_t>(x_bf16_) & 7u) != 0u)) {
+        return false;
+    }
+    f32_to_bf16_shgate_kernel<<<static_cast<unsigned>(n), 256, 0, cs(stream)>>>(
+        reinterpret_cast<const float4*>(x),
+        reinterpret_cast<uint2*>(x_bf16_),
+        reinterpret_cast<const uint2*>(w_shgate_bf16),
+        y_shgate, n, n_in >> 2);
+    return mul_prepared(blas, kTypeBF16_Id, w_router, 1.0f, n_in, n_out, y_router, n, stream);
 }
 
 bool DenseTc::mul_pair(void* blas,

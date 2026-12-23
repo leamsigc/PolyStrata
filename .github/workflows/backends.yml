@@ -52,8 +52,8 @@ permissions:
 
 concurrency:
   # a run whose jobs are all skipped (a draft, no label, another label added) gets a group of its own, so it never cancels a build
-  group: backends-${{ github.ref }}-${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && 'build' || github.run_id }}
-  cancel-in-progress: true
+  group: backends-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && 'build' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache

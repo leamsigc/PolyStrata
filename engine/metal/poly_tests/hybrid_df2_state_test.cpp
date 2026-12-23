@@ -1,6 +1,8 @@
 // metal/poly_tests/hybrid_df2_state_test.cpp - Deterministic state-machine unit test for
 // Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) ownership, transitions,
 // Guardrail #4 exact mid-burst stop & keep(k+1), KvFull rollback, and =0 rollback switch.
+#include "dflash2_poly.hpp"
+#include "hybrid_df2_policy.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -340,6 +342,113 @@ int main() {
         MockHybridEngine eng(2);
         eng.hybrid_enabled = false;
         bad += check(!eng.hybrid_df2_active(), "STRATA_POLY_HYBRID_DF2=0 disables hybrid handoff");
+    }
+
+    // 5) batch_df2_configured_for_load() load-time precondition invariants
+    //    Mirrors Qwen4::ro_step_verify_supported() / batch_window_rows_cap() at Engine::load_shape() time
+    //    so embedded blk.40 is kept whenever Batch DFlash2 cannot activate.
+    {
+        using strata::poly::detail::BatchDf2LoadConfig;
+        using strata::poly::detail::batch_df2_configured_for_load;
+        auto base_cfg = []() {
+            BatchDf2LoadConfig c;
+            c.batch_df2_en = true;
+            c.opt_batch = 4;
+            c.max_batch_slots = 16;
+            c.gpu_experts = true;
+            return c;
+        };
+        bad += check(batch_df2_configured_for_load(base_cfg()),
+                     "all-cached --batch 4 passes batch_df2_configured_for_load()");
+
+        // Default-OFF / batch==0 -> false
+        {
+            auto c = base_cfg();
+            c.batch_df2_en = false;
+            bad += check(!batch_df2_configured_for_load(c), "batch_df2_en=false -> false");
+            c.batch_df2_en = true;
+            c.opt_batch = 0;
+            bad += check(!batch_df2_configured_for_load(c), "opt_batch=0 -> false");
+        }
+
+        // --batch 16 -> (16 + 1) = 17 > max_batch_slots(16) -> false; --batch 15 fits!
+        {
+            auto c = base_cfg();
+            c.opt_batch = 16;
+            bad += check(!batch_df2_configured_for_load(c),
+                         "--batch 16 exceeds max_batch_slots=16 (17 > 16) -> false");
+            c.opt_batch = 15;  // 15 + 1 == 16 <= max_batch_slots
+            bad += check(batch_df2_configured_for_load(c),
+                         "--batch 15 fits max_batch_slots=16 (16 <= 16)");
+        }
+        // 65-slot capacity (slot 0 + lazy 1..64): --batch 64 fits, --batch 65 exceeds!
+        {
+            auto c = base_cfg();
+            c.max_batch_slots = 65;
+            c.opt_batch = 64;  // 64 + 1 == 65 <= 65
+            bad += check(batch_df2_configured_for_load(c),
+                         "--batch 64 fits max_batch_slots=65 (65 <= 65)");
+            c.opt_batch = 65;  // 65 + 1 == 66 > 65
+            bad += check(!batch_df2_configured_for_load(c),
+                         "--batch 65 exceeds max_batch_slots=65 (66 > 65) -> false");
+        }
+        // Dynamic boundary against compiled DFlash2Drafter::kMaxBatchSlots: (kMaxBatchSlots - 1) fits, kMaxBatchSlots exceeds!
+        {
+            const int prod_slots = strata::poly::DFlash2Drafter::kMaxBatchSlots;
+            auto c = base_cfg();
+            c.max_batch_slots = prod_slots;
+            c.opt_batch = prod_slots - 1;
+            bad += check(batch_df2_configured_for_load(c),
+                         "opt_batch == DFlash2Drafter::kMaxBatchSlots - 1 fits");
+            c.opt_batch = prod_slots;
+            bad += check(!batch_df2_configured_for_load(c),
+                         "opt_batch == DFlash2Drafter::kMaxBatchSlots exceeds slot count");
+        }
+        // --basinkv -> must keep blk.40!
+        {
+            auto c = base_cfg();
+            c.basinkv = true;
+            bad += check(!batch_df2_configured_for_load(c), "--basinkv -> batch_df2_configured=false");
+        }
+        // kv_ring > 0 -> must keep blk.40!
+        {
+            auto c = base_cfg();
+            c.kv_ring = 2048;
+            bad += check(!batch_df2_configured_for_load(c), "kv_ring>0 -> batch_df2_configured=false");
+        }
+        // --loop-adapter -> must keep blk.40!
+        {
+            auto c = base_cfg();
+            c.loop_on = true;
+            bad += check(!batch_df2_configured_for_load(c), "loop_on -> batch_df2_configured=false");
+        }
+        // --no-gpu-experts or partial-cache -> must keep blk.40!
+        {
+            auto c = base_cfg();
+            c.gpu_experts = false;
+            bad += check(!batch_df2_configured_for_load(c), "--no-gpu-experts -> batch_df2_configured=false");
+            c.gpu_experts = true;
+            c.partial_cache_pred = true;
+            bad += check(!batch_df2_configured_for_load(c), "partial-cache -> batch_df2_configured=false");
+        }
+        // --dmtp / STRATA_POLY_DMTP_DIR -> must keep blk.40 so load_dmtp_drafter() never throws!
+        {
+            auto c = base_cfg();
+            c.dmtp_configured = true;
+            bad += check(!batch_df2_configured_for_load(c), "--dmtp -> batch_df2_configured=false");
+        }
+        // --layer-split / pipeline next/pass -> must keep blk.40!
+        {
+            auto c = base_cfg();
+            c.split = true;
+            bad += check(!batch_df2_configured_for_load(c), "split -> batch_df2_configured=false");
+            c.split = false;
+            c.has_next = true;
+            bad += check(!batch_df2_configured_for_load(c), "has_next -> batch_df2_configured=false");
+            c.has_next = false;
+            c.has_pass = true;
+            bad += check(!batch_df2_configured_for_load(c), "has_pass -> batch_df2_configured=false");
+        }
     }
 
     if (bad) {

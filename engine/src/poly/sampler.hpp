@@ -10,11 +10,15 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,6 +28,132 @@ namespace strata::poly {
 #ifdef STRATA_POLY_SAMPLER_STANDALONE
 int most_likely(const float* logits, int n);
 #endif
+
+/// Thrown when all candidate logits are non-finite (NaN / +Inf) or GPU greedy pick reports prob <= 0 / NaN,
+/// preventing silent token-0 or uniform-garbage collapse on numerical corruption.
+struct NonFiniteLogitsError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NonFiniteLogitStats {
+    /// Rows where >=1 NaN/+Inf logit was actively excluded on a scanned candidate path and finite decoding continued.
+    /// Hot-path 8-wide fast-skip loops (most_likely_guarded and top_k < n_vocab) ignore below-threshold partial NaNs
+    /// with zero extra instructions and do not increment sanitized_rows / sanitized_values.
+    uint64_t sanitized_rows = 0;
+    uint64_t sanitized_values = 0;  ///< total NaN/+Inf candidate logits excluded on sanitized rows
+    uint64_t collapse_aborts = 0;   ///< rows aborted because zero finite candidates remained (or GPU prob <= 0)
+};
+
+namespace detail {
+struct NonFiniteCounters {
+    std::atomic<uint64_t> sanitized_rows{0};
+    std::atomic<uint64_t> sanitized_values{0};
+    std::atomic<uint64_t> collapse_aborts{0};
+    std::atomic<bool> warnings_enabled{true};
+};
+
+inline NonFiniteCounters& nonfinite_counters() noexcept {
+    static NonFiniteCounters c;
+    return c;
+}
+}  // namespace detail
+
+inline NonFiniteLogitStats nonfinite_logit_stats() noexcept {
+    const auto& c = detail::nonfinite_counters();
+    return NonFiniteLogitStats{
+        c.sanitized_rows.load(std::memory_order_relaxed),
+        c.sanitized_values.load(std::memory_order_relaxed),
+        c.collapse_aborts.load(std::memory_order_relaxed),
+    };
+}
+
+inline void reset_nonfinite_logit_stats() noexcept {
+    auto& c = detail::nonfinite_counters();
+    c.sanitized_rows.store(0, std::memory_order_relaxed);
+    c.sanitized_values.store(0, std::memory_order_relaxed);
+    c.collapse_aborts.store(0, std::memory_order_relaxed);
+}
+
+inline void set_nonfinite_logit_warnings(bool enabled) noexcept {
+    detail::nonfinite_counters().warnings_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+inline void record_nonfinite_sanitized(const char* where, uint64_t bad_values,
+                                       NonFiniteLogitStats* local = nullptr) noexcept {
+    auto& c = detail::nonfinite_counters();
+    const uint64_t rows = c.sanitized_rows.fetch_add(1, std::memory_order_relaxed) + 1;
+    c.sanitized_values.fetch_add(bad_values, std::memory_order_relaxed);
+    if (local) {
+        ++local->sanitized_rows;
+        local->sanitized_values += bad_values;
+    }
+    if (c.warnings_enabled.load(std::memory_order_relaxed) && (rows <= 8 || (rows & (rows - 1)) == 0)) {
+        std::fprintf(stderr,
+                     "strata-poly: warning: non-finite logits sanitized in %s "
+                     "(excluded=%llu, total_sanitized_rows=%llu)\n",
+                     where ? where : "unknown", (unsigned long long) bad_values, (unsigned long long) rows);
+    }
+}
+
+inline void record_nonfinite_collapse(const char* where, uint64_t bad_values,
+                                      NonFiniteLogitStats* local = nullptr) noexcept {
+    auto& c = detail::nonfinite_counters();
+    const uint64_t aborts = c.collapse_aborts.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (local) ++local->collapse_aborts;
+    if (c.warnings_enabled.load(std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "strata-poly: error: non-finite logits collapse in %s "
+                     "(nonfinite=%llu, total_collapse_aborts=%llu)\n",
+                     where ? where : "unknown", (unsigned long long) bad_values, (unsigned long long) aborts);
+    }
+}
+
+/// Zero-overhead guarded CPU greedy argmax: 8-lane SIMD fast path on finite logits (bit-identical tie-breaking
+/// to lowest token ID), with a cold fallback that excludes +Inf/NaN when finite candidates exist and throws
+/// NonFiniteLogitsError when all candidates are NaN/+Inf (preserving legacy fallback for legal all-(-INFINITY)).
+inline int most_likely_guarded(const float* logits, int n, NonFiniteLogitStats* local = nullptr) {
+    if (n <= 0 || !logits) return 0;
+    constexpr int kLanes = 8;
+    float mx[kLanes];
+    std::fill(mx, mx + kLanes, -INFINITY);
+    int i = 0;
+    for (; i + kLanes <= n; i += kLanes)
+        for (int j = 0; j < kLanes; ++j) mx[j] = std::max(mx[j], logits[i + j]);
+    float best = -INFINITY;
+    for (int j = 0; j < kLanes; ++j) best = std::max(best, mx[j]);
+    for (; i < n; ++i) best = std::max(best, logits[i]);
+
+    if (std::isfinite(best)) {
+        const float* at = std::find(logits, logits + n, best);
+        return at == logits + n ? 0 : (int) (at - logits);
+    }
+
+    // Cold path: +Inf present OR every element is NaN / -INFINITY.
+    uint64_t bad_nonfinite = 0;
+    float best_v = -INFINITY;
+    int best_id = -1;
+    for (int j = 0; j < n; ++j) {
+        const float v = logits[j];
+        if (std::isfinite(v)) {
+            if (best_id < 0 || v > best_v) {
+                best_v = v;
+                best_id = j;
+            }
+        } else if (v != -INFINITY) {
+            ++bad_nonfinite;
+        }
+    }
+    if (best_id >= 0) {
+        if (bad_nonfinite > 0) record_nonfinite_sanitized("most_likely", bad_nonfinite, local);
+        return best_id;
+    }
+    if (bad_nonfinite > 0) {
+        record_nonfinite_collapse("most_likely", bad_nonfinite, local);
+        throw NonFiniteLogitsError("non-finite logits collapse in greedy decode (" + std::to_string(bad_nonfinite) +
+                                   "/" + std::to_string(n) + " NaN/+Inf, no finite candidates)");
+    }
+    return 0;
+}
 
 struct Sampling {
     float temperature = 0.f;   // 0: the most likely token
@@ -74,6 +204,9 @@ class Sampler {
 public:
     /// pick() is most_likely() of the logits as they are: no temperature, no penalty, and no logit_bias.
     static bool greedy(const Sampling& s) { return s.temperature <= 0.f && !penalizes(s) && s.logit_bias.empty(); }
+
+    NonFiniteLogitStats nonfinite_stats() const noexcept { return nonfinite_stats_; }
+    void reset_nonfinite_stats() noexcept { nonfinite_stats_ = {}; }
 
     int pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
              std::mt19937_64& rng, const int32_t* grammar_mask = nullptr) {
@@ -287,10 +420,21 @@ private:
 #endif
     }
 
+    static inline float sanitize_cand_logit(float v, uint64_t& bad_count) noexcept {
+        if (std::isfinite(v)) return v;
+        if (v == -INFINITY) return -INFINITY;
+        ++bad_count;
+        return -INFINITY;
+    }
+
     /// Builds filtered target distribution in `cand_` / `p_`.
     /// Returns false when `s.temperature <= 0.f` (writing greedy argmax into `greedy_tok`).
     bool build_target_dist(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
                            int32_t& greedy_tok, const int32_t* grammar_mask = nullptr) {
+        if (n_vocab <= 0 || !logits) {
+            greedy_tok = 0;
+            return false;
+        }
         const bool biased = !s.logit_bias.empty();
         const bool pen = penalizes(s);
         if (biased || pen) {
@@ -299,10 +443,11 @@ private:
             if (pen) penalize(s, history);
             logits = pen_.data();
         }
+        uint64_t bad_count = 0;
         auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
         if (grammar_mask == nullptr) {
             if (s.temperature <= 0.f) {
-                greedy_tok = (int32_t) most_likely(logits, n_vocab);
+                greedy_tok = (int32_t) most_likely_guarded(logits, n_vocab, &nonfinite_stats_);
                 return false;
             }
 
@@ -311,10 +456,10 @@ private:
             const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
             cand_.resize(k);
             if (k == (size_t) n_vocab) {
-                for (int i = 0; i < n_vocab; ++i) cand_[(size_t) i] = {logits[i], i};
+                for (int i = 0; i < n_vocab; ++i) cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
                 std::sort(cand_.begin(), cand_.end(), by_logit);
             } else {
-                for (int i = 0; i < (int) k; ++i) cand_[(size_t) i] = {logits[i], i};
+                for (int i = 0; i < (int) k; ++i) cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
                 std::make_heap(cand_.begin(), cand_.end(), by_logit);
                 float worst = cand_.front().logit;
                 int i = (int) k;
@@ -328,6 +473,10 @@ private:
                     for (int j = 0; j < 8; ++j) {
                         const float v = p[j];
                         if (v > worst) {
+                            if (!std::isfinite(v)) {
+                                ++bad_count;
+                                continue;
+                            }
                             std::pop_heap(cand_.begin(), cand_.end(), by_logit);
                             cand_.back() = {v, i + j};
                             std::push_heap(cand_.begin(), cand_.end(), by_logit);
@@ -338,6 +487,10 @@ private:
                 for (; i < n_vocab; ++i) {
                     const float v = logits[i];
                     if (v > worst) {
+                        if (!std::isfinite(v)) {
+                            ++bad_count;
+                            continue;
+                        }
                         std::pop_heap(cand_.begin(), cand_.end(), by_logit);
                         cand_.back() = {v, i};
                         std::push_heap(cand_.begin(), cand_.end(), by_logit);
@@ -373,6 +526,10 @@ private:
                                 for (int b = 0; b < 8; ++b) {
                                     const float v = q[b];
                                     if (v > best_v) {
+                                        if (!std::isfinite(v)) {
+                                            ++bad_count;
+                                            continue;
+                                        }
                                         best_v = v;
                                         best_id = base + g + b;
                                     }
@@ -384,6 +541,10 @@ private:
                                     sub &= sub - 1u;
                                     const float v = q[b];
                                     if (v > best_v) {
+                                        if (!std::isfinite(v)) {
+                                            ++bad_count;
+                                            continue;
+                                        }
                                         best_v = v;
                                         best_id = base + g + b;
                                     }
@@ -396,13 +557,41 @@ private:
                             w &= w - 1u;
                             const float v = logits[base + b];
                             if (v > best_v) {
+                                if (!std::isfinite(v)) {
+                                    ++bad_count;
+                                    continue;
+                                }
                                 best_v = v;
                                 best_id = base + b;
                             }
                         }
                     }
                 }
-                greedy_tok = (best_id >= 0) ? best_id : (first_allowed >= 0 ? first_allowed : 0);
+                if (best_id < 0) {
+                    uint64_t bad_allowed = 0;
+                    for (int wi = 0; wi < n_words; ++wi) {
+                        uint32_t w = static_cast<uint32_t>(grammar_mask[wi]);
+                        if (wi == n_words - 1) w &= tail_mask;
+                        if (w == 0u) continue;
+                        const int base = wi << 5;
+                        while (w != 0u) {
+                            const int b = ctz32(w);
+                            w &= w - 1u;
+                            const float v = logits[base + b];
+                            if (!std::isfinite(v) && v != -INFINITY) ++bad_allowed;
+                        }
+                    }
+                    if (bad_allowed > 0) {
+                        record_nonfinite_collapse("sampler_grammar_greedy", bad_allowed, &nonfinite_stats_);
+                        throw NonFiniteLogitsError(
+                            "non-finite logits collapse in grammar-constrained greedy decode (" +
+                            std::to_string(bad_allowed) + " NaN/+Inf, no finite allowed candidates)");
+                    }
+                    greedy_tok = (first_allowed >= 0) ? first_allowed : 0;
+                    return false;
+                }
+                if (bad_count > 0) record_nonfinite_sanitized("sampler_grammar_greedy", bad_count, &nonfinite_stats_);
+                greedy_tok = best_id;
                 return false;
             }
 
@@ -416,12 +605,13 @@ private:
                     const int base = wi << 5;
                     if (w == 0xFFFFFFFFu) {
                         const float* p = logits + base;
-                        for (int b = 0; b < 32; ++b) cand_.push_back({p[b], base + b});
+                        for (int b = 0; b < 32; ++b)
+                            cand_.push_back({sanitize_cand_logit(p[b], bad_count), base + b});
                     } else {
                         while (w != 0u) {
                             const int b = ctz32(w);
                             w &= w - 1u;
-                            cand_.push_back({logits[base + b], base + b});
+                            cand_.push_back({sanitize_cand_logit(logits[base + b], bad_count), base + b});
                         }
                     }
                 }
@@ -436,13 +626,17 @@ private:
                 float worst = -INFINITY;
                 auto consider = [&](float v, int id) {
                     if (!heap_ready) {
-                        cand_.push_back({v, id});
+                        cand_.push_back({sanitize_cand_logit(v, bad_count), id});
                         if (cand_.size() == k) {
                             std::make_heap(cand_.begin(), cand_.end(), by_logit);
                             worst = cand_.front().logit;
                             heap_ready = true;
                         }
                     } else if (v > worst) {
+                        if (!std::isfinite(v)) {
+                            ++bad_count;
+                            return;
+                        }
                         std::pop_heap(cand_.begin(), cand_.end(), by_logit);
                         cand_.back() = {v, id};
                         std::push_heap(cand_.begin(), cand_.end(), by_logit);
@@ -466,6 +660,10 @@ private:
                                 for (int b = 0; b < 8; ++b) {
                                     const float v = q[b];
                                     if (v > worst) {
+                                        if (!std::isfinite(v)) {
+                                            ++bad_count;
+                                            continue;
+                                        }
                                         std::pop_heap(cand_.begin(), cand_.end(), by_logit);
                                         cand_.back() = {v, base + g + b};
                                         std::push_heap(cand_.begin(), cand_.end(), by_logit);
@@ -479,6 +677,10 @@ private:
                                     sub &= sub - 1u;
                                     const float v = q[b];
                                     if (v > worst) {
+                                        if (!std::isfinite(v)) {
+                                            ++bad_count;
+                                            continue;
+                                        }
                                         std::pop_heap(cand_.begin(), cand_.end(), by_logit);
                                         cand_.back() = {v, base + g + b};
                                         std::push_heap(cand_.begin(), cand_.end(), by_logit);
@@ -505,6 +707,44 @@ private:
                 if (heap_ready) std::sort_heap(cand_.begin(), cand_.end(), by_logit);
                 else std::sort(cand_.begin(), cand_.end(), by_logit);
             }
+        }
+
+        if (cand_.empty()) {
+            greedy_tok = 0;
+            return false;
+        }
+        if (!std::isfinite(cand_[0].logit)) {
+            uint64_t bad_total = 0;
+            if (grammar_mask == nullptr) {
+                for (int i = 0; i < n_vocab; ++i) {
+                    const float v = logits[i];
+                    if (!std::isfinite(v) && v != -INFINITY) ++bad_total;
+                }
+            } else {
+                const int n_words = (n_vocab + 31) >> 5;
+                const int rem = n_vocab & 31;
+                const uint32_t tail_mask = rem == 0 ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+                for (int wi = 0; wi < n_words; ++wi) {
+                    uint32_t w = static_cast<uint32_t>(grammar_mask[wi]);
+                    if (wi == n_words - 1) w &= tail_mask;
+                    if (w == 0u) continue;
+                    const int base = wi << 5;
+                    while (w != 0u) {
+                        const int b = ctz32(w);
+                        w &= w - 1u;
+                        const float v = logits[base + b];
+                        if (!std::isfinite(v) && v != -INFINITY) ++bad_total;
+                    }
+                }
+            }
+            if (bad_total > 0) {
+                record_nonfinite_collapse("sampler", bad_total, &nonfinite_stats_);
+                throw NonFiniteLogitsError("non-finite logits collapse in sampler (" + std::to_string(bad_total) +
+                                           " NaN/+Inf, no finite candidates)");
+            }
+        } else {
+            while (cand_.size() > 1 && !std::isfinite(cand_.back().logit)) cand_.pop_back();
+            if (bad_count > 0) record_nonfinite_sanitized("sampler", bad_count, &nonfinite_stats_);
         }
 
         if (s.top_p < 1.f) {
@@ -554,7 +794,10 @@ private:
         }
         for (const auto& [id, count] : seen_) {
             float& l = pen_[(size_t) id];
-            l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+            if (!std::isfinite(l)) continue;
+            if (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f) {
+                l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+            }
             l -= (float) count * s.penalty_freq + s.penalty_present;
         }
     }
@@ -581,6 +824,7 @@ private:
     std::vector<double> res_;
     std::unordered_map<int32_t, int> seen_;
     std::unordered_map<int32_t, double> q_map_;
+    NonFiniteLogitStats nonfinite_stats_;
 };
 
 }  // namespace strata::poly

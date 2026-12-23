@@ -8,9 +8,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <random>
 
 using strata::poly::Guesses;
+using strata::poly::df2_conf_cap;
+using strata::poly::parse_df2_conf_cut_env;
+using strata::poly::resolve_df2_conf_cut_auto;
 using strata::spec::DraftPolicy;
 
 namespace {
@@ -221,6 +225,157 @@ int main() {
         check(std::fabs(g.estimate_window_ms(5) - est_before) < 1e-6,
               "cold-swap warmup burst leaves verify/ask latency estimates untouched",
               g.estimate_window_ms(5) - est_before);
+    }
+
+    // DFlash2 cumulative confidence cutoff helpers (df2_conf_cap, resolve_df2_conf_cut_auto, parse_df2_conf_cut_env).
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float p4[4] = {0.95f, 0.85f, 0.70f, 0.55f};
+        check(df2_conf_cap(p4, 4, 0.0f) == 4, "df2_conf_cap: 0.0f returns n", df2_conf_cap(p4, 4, 0.0f));
+        check(df2_conf_cap(p4, 4, -0.5f) == 4, "df2_conf_cap: negative cutoff returns n", df2_conf_cap(p4, 4, -0.5f));
+        check(df2_conf_cap(p4, 4, qnan) == 4, "df2_conf_cap: NaN cutoff returns n", df2_conf_cap(p4, 4, qnan));
+        check(df2_conf_cap(p4, 4, inf) == 4, "df2_conf_cap: +Inf cutoff returns n", df2_conf_cap(p4, 4, inf));
+        // Cumulative products: 0.95, 0.8075, 0.56525, 0.3108875
+        check(df2_conf_cap(p4, 4, 0.50f) == 3, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.50 -> 3",
+              df2_conf_cap(p4, 4, 0.50f));
+        check(df2_conf_cap(p4, 4, 0.80f) == 2, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.80 -> 2",
+              df2_conf_cap(p4, 4, 0.80f));
+        check(df2_conf_cap(p4, 4, 0.96f) == 0, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.96 -> 0",
+              df2_conf_cap(p4, 4, 0.96f));
+        const float p_exact[3] = {1.0f, 1.0f, 0.99f};
+        check(df2_conf_cap(p_exact, 3, 1.0f) == 2, "df2_conf_cap: exact 1.0 cutoff keeps 1.0 prefix",
+              df2_conf_cap(p_exact, 3, 1.0f));
+
+        // Hostile inputs: nullptr, n<=0, NaN, -Inf, +Inf, negative, zero, >1.0 clamping
+        check(df2_conf_cap(nullptr, 4, 0.50f) == 0, "df2_conf_cap: nullptr returns 0",
+              df2_conf_cap(nullptr, 4, 0.50f));
+        check(df2_conf_cap(p4, 0, 0.50f) == 0, "df2_conf_cap: n=0 returns 0", df2_conf_cap(p4, 0, 0.50f));
+        check(df2_conf_cap(p4, -3, 0.50f) == 0, "df2_conf_cap: n<0 returns 0", df2_conf_cap(p4, -3, 0.50f));
+        const float p_nan[3] = {0.95f, qnan, 0.95f};
+        const float p_ninf[3] = {0.95f, -inf, 0.95f};
+        const float p_pinf[3] = {0.95f, inf, 0.95f};
+        const float p_neg[3] = {0.95f, -0.5f, 0.95f};
+        const float p_zero[3] = {0.95f, 0.0f, 0.95f};
+        const float p_over[3] = {1.5f, 0.60f, 0.60f};   // clamped: 1.0, 0.60, 0.36
+        check(df2_conf_cap(p_nan, 3, 0.50f) == 1, "df2_conf_cap: breaks on NaN probability",
+              df2_conf_cap(p_nan, 3, 0.50f));
+        check(df2_conf_cap(p_ninf, 3, 0.50f) == 1, "df2_conf_cap: breaks on -Inf probability",
+              df2_conf_cap(p_ninf, 3, 0.50f));
+        check(df2_conf_cap(p_pinf, 3, 0.50f) == 1, "df2_conf_cap: breaks on +Inf probability",
+              df2_conf_cap(p_pinf, 3, 0.50f));
+        check(df2_conf_cap(p_neg, 3, 0.50f) == 1, "df2_conf_cap: breaks on negative probability",
+              df2_conf_cap(p_neg, 3, 0.50f));
+        check(df2_conf_cap(p_zero, 3, 0.50f) == 1, "df2_conf_cap: breaks on zero probability",
+              df2_conf_cap(p_zero, 3, 0.50f));
+        check(df2_conf_cap(p_over, 3, 0.50f) == 2, "df2_conf_cap: clamps p>1.0 to 1.0",
+              df2_conf_cap(p_over, 3, 0.50f));
+
+        // Hardware-tier auto thresholds
+        check(std::fabs(resolve_df2_conf_cut_auto(10, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (10 cores) -> 0.55",
+              resolve_df2_conf_cut_auto(10, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(64, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (64 cores) -> 0.55",
+              resolve_df2_conf_cut_auto(64, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(0, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (non-Metal) -> 0.55",
+              resolve_df2_conf_cut_auto(0, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(10, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 10 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(10, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 20 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(20, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(24, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 24 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(24, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 32 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(32, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(40, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 40 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(40, true));
+        check(resolve_df2_conf_cut_auto(64, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: 64 cores all_cached -> 0.0",
+              resolve_df2_conf_cut_auto(64, true));
+        check(resolve_df2_conf_cut_auto(0, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: 0 cores all_cached -> 0.0",
+              resolve_df2_conf_cut_auto(0, true));
+
+        // Env parsing helper
+        bool ok = false;
+        check(parse_df2_conf_cut_env(nullptr, &ok) == 0.0f && ok, "parse_df2_conf_cut_env: nullptr -> off", ok);
+        check(parse_df2_conf_cut_env("", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: empty -> off", ok);
+        check(parse_df2_conf_cut_env("  \t ", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: whitespace -> off", ok);
+        check(parse_df2_conf_cut_env("0", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: 0 -> off", ok);
+        check(parse_df2_conf_cut_env("0.0", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: 0.0 -> off", ok);
+        check(parse_df2_conf_cut_env("OFF", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: OFF -> off", ok);
+        check(parse_df2_conf_cut_env("false", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: false -> off", ok);
+        check(parse_df2_conf_cut_env("No", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: No -> off", ok);
+        check(parse_df2_conf_cut_env("auto", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: auto -> -1", ok);
+        check(parse_df2_conf_cut_env("AUTO", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: AUTO -> -1", ok);
+        check(parse_df2_conf_cut_env("On", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: On -> -1", ok);
+        check(parse_df2_conf_cut_env("TRUE", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: TRUE -> -1", ok);
+        check(parse_df2_conf_cut_env("yes", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: yes -> -1", ok);
+        check(std::fabs(parse_df2_conf_cut_env(" 0.55 ", &ok) - 0.55f) < 1e-6f && ok,
+              "parse_df2_conf_cut_env: 0.55 -> 0.55", ok);
+        check(std::fabs(parse_df2_conf_cut_env("1.0", &ok) - 1.0f) < 1e-6f && ok,
+              "parse_df2_conf_cut_env: 1.0 -> 1.0", ok);
+        check(parse_df2_conf_cut_env("-0.5", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: negative fails closed", ok);
+        check(parse_df2_conf_cut_env("-0", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: -0 fails closed", ok);
+        check(parse_df2_conf_cut_env("1.5", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: >1 fails closed", ok);
+        check(parse_df2_conf_cut_env("nan", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: nan fails closed", ok);
+        check(parse_df2_conf_cut_env("inf", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: inf fails closed", ok);
+        check(parse_df2_conf_cut_env("0.5abc", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: trailing garbage fails", ok);
+        check(parse_df2_conf_cut_env("bogus", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: bogus fails closed", ok);
+    }
+
+    // Guesses::choose_block with conf_cut: identical to 3-arg call when 0.f, trims over-proposed tails when > 0.f,
+    // and preserves dcut_force_max override.
+    {
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        const float probs[7] = {0.95f, 0.85f, 0.70f, 0.55f, 0.50f, 0.45f, 0.40f};
+        Guesses g_ref, g_zero, g_cut;
+        DraftPolicy pol_ref{8}, pol_zero{8}, pol_cut{8};
+        // Warm up with flat verify curve (step = 0.05) so unconstrained choose_block picks k > 3.
+        for (int r = 0; r < 20; ++r) {
+            (void) g_ref.begin(true, pol_ref, true);
+            (void) g_zero.begin(true, pol_zero, true);
+            (void) g_cut.begin(true, pol_cut, true);
+            const int k_ref = g_ref.choose_block(probs, 7, 1.5);
+            const int k_zero = g_zero.choose_block(probs, 7, 1.5, 0.0f);
+            const int k_cut = g_cut.choose_block(probs, 7, 1.5, 0.50f);
+            check(k_zero == k_ref, "choose_block(conf_cut=0.0f) matches 3-arg call", k_zero - k_ref);
+            check(k_cut <= 3, "choose_block(conf_cut=0.50f) caps depth at df2_conf_cap=3", k_cut);
+            if (r >= 5) {
+                check(k_ref > 3, "unconstrained choose_block keeps >3 on flat verify curve", k_ref);
+                check(k_cut < k_ref, "conf_cut=0.50f trims over-proposed tail vs unconstrained", k_ref - k_cut);
+            }
+            const double ms_ref = 10.0 * (1.0 + 0.05 * double(k_ref)) + 1.5;
+            const double ms_cut = 10.0 * (1.0 + 0.05 * double(k_cut)) + 1.5;
+            g_ref.observe_block(k_ref, std::min(k_ref, 2));
+            g_zero.observe_block(k_zero, std::min(k_zero, 2));
+            g_cut.observe_block(k_cut, std::min(k_cut, 2));
+            g_ref.end(1 + k_ref, 1 + std::min(k_ref, 2), ms_ref, false);
+            g_zero.end(1 + k_zero, 1 + std::min(k_zero, 2), ms_ref, false);
+            g_cut.end(1 + k_cut, 1 + std::min(k_cut, 2), ms_cut, false);
+        }
+
+        // Cutoff > p[0] returns 0 cleanly.
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_none = g_cut.choose_block(probs, 7, 1.5, 0.99f);
+        check(k_none == 0, "choose_block(conf_cut=0.99f > p[0]) returns 0", k_none);
+
+        // dcut_force_max overrides conf_cut.
+        Guesses::set_dcut_force_max_for_test(1);
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_forced = g_cut.choose_block(probs, 7, 1.5, 0.99f);
+        check(k_forced == 7, "dcut_force_max overrides conf_cut and returns n", k_forced);
     }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;

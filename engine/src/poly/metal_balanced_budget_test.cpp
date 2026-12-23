@@ -763,6 +763,206 @@ void test_kv_growth_reclaim_plan() {
     }
 }
 
+void test_end_read_reclaim_policy() {
+    // 1. Exact 16 GiB 256K scenario: mid-prefill hard-deficit wiped 2,157 MiB (held = 0),
+    //    while freed_prompt = 1,226 MiB and safe target = 2,157 MiB.
+    //    MUST grow to full safe target (2,157 MiB), NEVER artificially truncated to held + freed_prompt (1,226 MiB)!
+    {
+        MetalEndReadReclaimInput in{};
+        in.allow_refill = true;
+        in.held_cache_bytes = 0;
+        in.target_cache_bytes = size_t(2157) * MiB;
+        in.freed_prompt_bytes = size_t(1226) * MiB;
+        in.peak_cache_bytes = size_t(2157) * MiB;
+        in.eff_pressure = kMetalVmPressureWarn;
+        in.swap_growing = false;
+        in.all_cached = false;
+        const MetalEndReadReclaimResult r = metal_evaluate_end_read_reclaim_calc(in);
+        CHECK(r.should_grow);
+        CHECK(r.target_bytes == size_t(2157) * MiB);
+        CHECK(std::strcmp(r.reason, "end-read-reclaim") == 0);
+
+        // unclamp = false (STRATA_METAL_END_READ_UNCLAMP=0 rollback or > 18 GiB) preserves strict held + freed_prompt clamp.
+        MetalEndReadReclaimInput clamped_in = in;
+        clamped_in.unclamp = false;
+        const MetalEndReadReclaimResult rcl = metal_evaluate_end_read_reclaim_calc(clamped_in);
+        CHECK(rcl.should_grow && rcl.target_bytes == size_t(1226) * MiB);
+
+        // allow_refill = false (cancel / BYIELD) must skip SSD reload completely.
+        MetalEndReadReclaimInput cancel_in = in;
+        cancel_in.allow_refill = false;
+        const MetalEndReadReclaimResult rc = metal_evaluate_end_read_reclaim_calc(cancel_in);
+        CHECK(!rc.should_grow && rc.target_bytes == 0 && std::strcmp(rc.reason, "refill-disabled") == 0);
+
+        // CRITICAL pressure must skip.
+        MetalEndReadReclaimInput crit_in = in;
+        crit_in.eff_pressure = kMetalVmPressureCritical;
+        const MetalEndReadReclaimResult rcrit = metal_evaluate_end_read_reclaim_calc(crit_in);
+        CHECK(!rcrit.should_grow && std::strcmp(rcrit.reason, "critical") == 0);
+
+        // swap_growing must skip.
+        MetalEndReadReclaimInput sg_in = in;
+        sg_in.swap_growing = true;
+        const MetalEndReadReclaimResult rsg = metal_evaluate_end_read_reclaim_calc(sg_in);
+        CHECK(!rsg.should_grow && std::strcmp(rsg.reason, "swap-growing") == 0);
+
+        // all_cached must skip.
+        MetalEndReadReclaimInput ac_in = in;
+        ac_in.all_cached = true;
+        const MetalEndReadReclaimResult rac = metal_evaluate_end_read_reclaim_calc(ac_in);
+        CHECK(!rac.should_grow && std::strcmp(rac.reason, "all-cached") == 0);
+    }
+
+    // 2. Grow-only guard: target < held or target - held < 32 MiB must NEVER shrink or thrash.
+    {
+        MetalEndReadReclaimInput shrink_in{};
+        shrink_in.allow_refill = true;
+        shrink_in.held_cache_bytes = size_t(2000) * MiB;
+        shrink_in.target_cache_bytes = size_t(1500) * MiB;
+        shrink_in.freed_prompt_bytes = size_t(300) * MiB;
+        shrink_in.peak_cache_bytes = size_t(2000) * MiB;
+        shrink_in.eff_pressure = kMetalVmPressureNormal;
+        const MetalEndReadReclaimResult rs = metal_evaluate_end_read_reclaim_calc(shrink_in);
+        CHECK(!rs.should_grow && rs.target_bytes == shrink_in.held_cache_bytes &&
+              std::strcmp(rs.reason, "no-headroom") == 0);
+
+        MetalEndReadReclaimInput tiny_in = shrink_in;
+        tiny_in.target_cache_bytes = size_t(2031) * MiB;  // +31 MiB < 32 MiB min grow
+        CHECK(!metal_evaluate_end_read_reclaim_calc(tiny_in).should_grow);
+
+        tiny_in.target_cache_bytes = size_t(2032) * MiB;  // exact +32 MiB triggers
+        const MetalEndReadReclaimResult rok = metal_evaluate_end_read_reclaim_calc(tiny_in);
+        CHECK(rok.should_grow && rok.target_bytes == size_t(2032) * MiB);
+    }
+
+    // 3. Trigger guards: freed_prompt >= 64 MiB (e.g. temp stage_ release) OR shrunk >= 64 MiB.
+    {
+        MetalEndReadReclaimInput in{};
+        in.allow_refill = true;
+        in.held_cache_bytes = size_t(1000) * MiB;
+        in.target_cache_bytes = size_t(1500) * MiB;
+        in.freed_prompt_bytes = size_t(63) * MiB;
+        in.peak_cache_bytes = size_t(1063) * MiB;
+        in.eff_pressure = kMetalVmPressureNormal;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(in).should_grow);
+
+        // Freed temp stage_ (300 MiB) with 0 shrink triggers cleanly.
+        MetalEndReadReclaimInput stage_only = in;
+        stage_only.freed_prompt_bytes = size_t(300) * MiB;
+        stage_only.peak_cache_bytes = size_t(1000) * MiB;
+        const MetalEndReadReclaimResult rstage = metal_evaluate_end_read_reclaim_calc(stage_only);
+        CHECK(rstage.should_grow && rstage.target_bytes == size_t(1500) * MiB);
+
+        // Mid-prefill shrink (512 MiB) with 0 freed_prompt triggers cleanly when unclamp=true,
+        // and does NOT trigger when unclamp=false (matches #939 baseline).
+        MetalEndReadReclaimInput shrunk_only = in;
+        shrunk_only.freed_prompt_bytes = 0;
+        shrunk_only.peak_cache_bytes = size_t(1512) * MiB;
+        const MetalEndReadReclaimResult rsh = metal_evaluate_end_read_reclaim_calc(shrunk_only);
+        CHECK(rsh.should_grow && rsh.target_bytes == size_t(1500) * MiB);
+        shrunk_only.unclamp = false;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(shrunk_only).should_grow);
+    }
+}
+
+void test_end_read_reseed_planner() {
+    // 0. STRATA_METAL_END_READ_RESEED default policy: strictly opt-in (off on all tiers unless env > 0).
+    CHECK(!metal_end_read_reseed_enabled_calc(/*metal_balanced=*/true, /*all_cached=*/false, /*env=*/-1));
+    CHECK(!metal_end_read_reseed_enabled_calc(/*metal_balanced=*/true, /*all_cached=*/false, /*env=*/0));
+    CHECK(metal_end_read_reseed_enabled_calc(/*metal_balanced=*/true, /*all_cached=*/false, /*env=*/1));
+    CHECK(!metal_end_read_reseed_enabled_calc(/*metal_balanced=*/false, /*all_cached=*/false, /*env=*/1));
+    CHECK(!metal_end_read_reseed_enabled_calc(/*metal_balanced=*/true, /*all_cached=*/true, /*env=*/1));
+
+    // 1. Strict trade-class isolation, 2.0x hysteresis margin, and global gain ordering across trade classes.
+    {
+        std::vector<std::vector<MetalEndReadReseedCand>> non_res(2);
+        std::vector<std::vector<MetalEndReadReseedCand>> res(2);
+
+        // Trade class 0 (trunk): 3 hot non-res vs 3 resident (1 cold, 1 exact 2.0x boundary, 1 already hot).
+        non_res[0] = {
+            {0, 10, 0, 100.f, 5},
+            {1, 11, 0, 40.f, 5},   // exact 2.0x of cold=20 -> MUST NOT swap
+            {2, 12, 0, 0.f, 999},  // 0 prompt uses -> MUST NOT swap
+        };
+        res[0] = {
+            {0, 0, 0, 0.f, 10},    // coldest victim (replaced by {0, 10})
+            {1, 1, 0, 20.f, 10},   // 20 * 2.0 == 40 -> protected by strict > 2.0x hysteresis!
+            {2, 2, 0, 50.f, 10},
+        };
+
+        // Trade class 1 (draft / larger slot): 2 hot non-res vs 1 cold res -> only 1 swap possible in class 1!
+        non_res[1] = {
+            {40, 5, 1, 250.f, 1},  // boosted draft expert (gain 240 > class 0's 100 -> picked 1st!)
+            {40, 6, 1, 180.f, 1},  // no second victim in class 1 -> cannot cross into class 0!
+        };
+        res[1] = {
+            {40, 0, 1, 10.f, 2},   // 250 > 10 * 2.0 -> replaced by {40, 5}
+        };
+
+        const auto pairs = metal_plan_end_read_reseed_calc(non_res, res, 512, kMetalEndReadReseedMinRatio);
+        CHECK(pairs.size() == 2);
+        CHECK(pairs[0].trade == 1 && pairs[0].in_il == 40 && pairs[0].in_e == 5 &&
+              pairs[0].out_il == 40 && pairs[0].out_e == 0);
+        CHECK(pairs[1].trade == 0 && pairs[1].in_il == 0 && pairs[1].in_e == 10 &&
+              pairs[1].out_il == 0 && pairs[1].out_e == 0);
+    }
+
+    // 2. max_swaps cap (0 and 1) and already-hot resident cache (0 swaps).
+    {
+        std::vector<std::vector<MetalEndReadReseedCand>> non_res(1);
+        std::vector<std::vector<MetalEndReadReseedCand>> res(1);
+        non_res[0] = {{0, 3, 0, 90.f, 0}, {0, 4, 0, 80.f, 0}, {0, 5, 0, 70.f, 0}};
+        res[0] = {{0, 0, 0, 1.f, 0}, {0, 1, 0, 2.f, 0}, {0, 2, 0, 3.f, 0}};
+
+        auto nr0 = non_res;
+        auto r0 = res;
+        CHECK(metal_plan_end_read_reseed_calc(nr0, r0, 0).empty());
+
+        auto nr1 = non_res;
+        auto r1 = res;
+        const auto p1 = metal_plan_end_read_reseed_calc(nr1, r1, 1);
+        CHECK(p1.size() == 1 && p1[0].in_e == 3 && p1[0].out_e == 0);
+
+        // Strict > 2.0x boundary: 20.01 > 10.0 * 2.0 swaps; 20.0 <= 10.0 * 2.0 does not.
+        std::vector<std::vector<MetalEndReadReseedCand>> nr_b = {{{0, 2, 0, 20.01f, 0}}};
+        std::vector<std::vector<MetalEndReadReseedCand>> r_b = {{{0, 0, 0, 10.0f, 0}}};
+        CHECK(metal_plan_end_read_reseed_calc(nr_b, r_b, 8).size() == 1);
+
+        std::vector<std::vector<MetalEndReadReseedCand>> nr_eq = {{{0, 2, 0, 20.0f, 0}}};
+        std::vector<std::vector<MetalEndReadReseedCand>> r_eq = {{{0, 0, 0, 10.0f, 0}}};
+        CHECK(metal_plan_end_read_reseed_calc(nr_eq, r_eq, 8).empty());
+    }
+}
+
+void test_dq_store_release_tier_gate() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr uint64_t total_18g = 18 * GiB;
+    constexpr uint64_t total_18g_plus = 18 * GiB + 1;
+    constexpr uint64_t total_24g = 24 * GiB;
+
+    // Unset (-1): strictly <= 18 GiB defaults ON regardless of #955 flags.
+    CHECK(metal_dq_store_release_enabled_calc(total_16g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_16g, -1, true));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g, -1, true));
+
+    // Unset (-1): > 18 GiB or unknown RAM (0) preserves exact #955 condition.
+    CHECK(!metal_dq_store_release_enabled_calc(total_18g_plus, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g_plus, -1, true));
+    CHECK(!metal_dq_store_release_enabled_calc(total_24g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_24g, -1, true));
+    CHECK(!metal_dq_store_release_enabled_calc(0, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(0, -1, true));
+
+    // Explicit rollback (=0) disables everywhere; explicit opt-in (=1) enables everywhere.
+    for (uint64_t ram : {uint64_t(0), total_16g, total_18g, total_18g_plus, total_24g}) {
+        CHECK(!metal_dq_store_release_enabled_calc(ram, 0, false));
+        CHECK(!metal_dq_store_release_enabled_calc(ram, 0, true));
+        CHECK(metal_dq_store_release_enabled_calc(ram, 1, false));
+        CHECK(metal_dq_store_release_enabled_calc(ram, 1, true));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -777,6 +977,9 @@ int main() {
     test_max_cache_bytes_clamps_grow_and_shrink();
     test_pending_free_snapshot_composition_and_host_reclaim();
     test_kv_growth_reclaim_plan();
+    test_end_read_reclaim_policy();
+    test_end_read_reseed_planner();
+    test_dq_store_release_tier_gate();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

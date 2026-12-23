@@ -258,8 +258,17 @@ public:
     DiskMatch best(const int32_t* prompt, size_t n) const;
 
     /// Whether a conversation with these exact tokens is stored (and, when `required_checks` is non-empty,
-    /// carries every required checkpoint position).
-    bool holds(const std::vector<int32_t>& ids, const std::vector<int64_t>* required_checks = nullptr) const;
+    /// carries every required checkpoint position). When `durable_only` is true, ignores in-flight async
+    /// writes that have not yet been atomically published on disk.
+    bool holds(const std::vector<int32_t>& ids, const std::vector<int64_t>* required_checks = nullptr,
+               bool durable_only = false) const;
+
+    /// Whether a conversation with these exact tokens is durably persisted on disk (never returns true for
+    /// pending async queue entries whose background write could still fail or be dropped).
+    bool holds_durable(const std::vector<int32_t>& ids,
+                       const std::vector<int64_t>* required_checks = nullptr) const {
+        return holds(ids, required_checks, /*durable_only=*/true);
+    }
 
     /// Whether a content-addressed 4096-cell block file with `content_key` currently exists in the store index.
     bool has_block(uint64_t content_key) const;

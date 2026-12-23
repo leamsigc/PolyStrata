@@ -49,22 +49,60 @@ public:
     bool bell_defer_ok = true;
     unsigned resizes = 0;
     size_t resized_to = 0;
-    void *key = nullptr, *value = nullptr, *ring = nullptr;
+    void *key = nullptr, *value = nullptr, *draft_key = nullptr, *draft_idx = nullptr, *ring = nullptr;
+    size_t key_row_bytes_ = 8;
+    size_t val_row_bytes_ = 4;
+    bool with_draft_ = false;
+    bool with_kv_cow_ = false;
     std::vector<uint8_t> dummy_exp_backing;
     std::vector<float> warmup_tok_table_;
 
-    explicit MemoryEngine(bool balanced = true, bool whole = false) {
+    explicit MemoryEngine(bool balanced = true, bool whole = false,
+                          size_t key_row_bytes = 8, size_t val_row_bytes = 4,
+                          bool with_draft = false, bool with_kv_cow = false)
+        : key_row_bytes_(key_row_bytes), val_row_bytes_(val_row_bytes),
+          with_draft_(with_draft), with_kv_cow_(with_kv_cow) {
         opt_.metal_balanced = balanced;
         opt_.kv_grow = !whole;
         opt_.max_context = 12288;
         opt_.gpu_experts = false;
+        draft_ = with_draft;
         g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
         state_n_ = 4;
+        state_dev_n_ = state_n_;
         state_ = static_cast<float*>(dmalloc(16, "test state"));
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
     void grow(int64_t rows) { cover(rows); }
+    size_t test_trim_card_kv(int64_t end) { return trim_card_kv(end); }
+    size_t test_release_card_kv() { return release_card_kv(); }
+    void test_zero_draft_gap(int64_t from, int64_t to) {
+        zero_draft_gap(from, to);
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+    void* test_kv_cow_pfx_ptr(size_t idx) const {
+        return const_cast<void*>(kv_cow_buf_view(bound_, idx).pfx);
+    }
+    void* test_buf_ptr(size_t idx) const { return idx < bufs_.size() ? bufs_[idx].p : nullptr; }
+    size_t test_buf_cap(size_t idx) const { return idx < bufs_.size() ? bufs_[idx].capacity : 0; }
+    bool supports_kv_cow_prefix() const override { return with_kv_cow_; }
+    int64_t kv_cow_idx_block() const override { return with_kv_cow_ ? 4 : 0; }
+    int64_t kv_cow_min_len() const override { return 0; }
+    size_t test_projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses = nullptr,
+                                        const int* multi_n_drafts = nullptr) const {
+        return projected_step_kv_bytes(seqs, n, guesses, multi_n_drafts);
+    }
+    bool test_ensure_vram_for_kv(size_t more, bool allow_reclaim = true,
+                                 strata::poly::MetalPendingFreeSnapshot* persist = nullptr) {
+        return ensure_vram_for_kv(more, allow_reclaim, persist);
+    }
+    int64_t ahead_pos_for_test() const { return ahead_pos_; }
+    void set_ahead_pos_for_test(int64_t p) { ahead_pos_ = p; }
+    size_t pending_wired_bytes() const { return metal_pending_free_.freed_bytes; }
+    void install_pending_for_test(const strata::poly::MetalPendingFreeSnapshot& s) { metal_pending_free_ = s; }
+    void clear_pending_for_test() { metal_pending_free_ = {}; }
+    void set_kv_resident_for_test(int r) { opt_.kv_resident = r; }
     size_t capacity() const { return bufs_[0].capacity; }
     size_t allocations() const { return dev_allocs_.size(); }
     int64_t covered() const { return kv_rows_; }
@@ -170,9 +208,10 @@ public:
     static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
                                          const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
                                          const char** reason_out = nullptr,
-                                         uint64_t prev_swapout = UINT64_MAX) {
+                                         uint64_t prev_swapout = UINT64_MAX,
+                                         bool in_place = false) {
         return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out,
-                                         prev_swapout);
+                                         prev_swapout, in_place);
     }
     static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                       uint64_t min_free_bytes, int in_flight) {
@@ -219,6 +258,7 @@ public:
         for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
         if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
     }
+    void set_pool_reseed_inplace_env(int v) { metal_pool_reseed_inplace_env_ = v; }
     void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap, uint64_t prev_swapout = UINT64_MAX) {
         metal_swap_prev_bytes_ = prev_swap;
         metal_swap_low_bytes_ = low_swap;
@@ -406,6 +446,7 @@ public:
         exp_at_ = 0;
         scratch_at_ = fake_scratch_floats;
         state_n_ = fake_state_floats;
+        state_dev_n_ = state_n_;
         if (alloc_h_state && !h_state_) {
             h_state_bytes_ = 16;
             h_state_ = static_cast<uint8_t*>(hmalloc(h_state_bytes_, "test h_state"));
@@ -613,9 +654,24 @@ protected:
         if (on_resize) on_resize(limit);
     }
     void alloc_caches() override {
-        key = kv_alloc(8, 1);
-        if (fail_rebind && again_ != SIZE_MAX) { fail_rebind = false; throw std::runtime_error("injected rebind failure"); }
-        value = kv_alloc(4, 2);
+        {
+            const bool cow = with_kv_cow_;
+            alloc_for_kv_cow_ = cow;
+            key = kv_alloc(key_row_bytes_, 1);
+            if (fail_rebind && again_ != SIZE_MAX) {
+                alloc_for_kv_cow_ = false;
+                fail_rebind = false;
+                throw std::runtime_error("injected rebind failure");
+            }
+            value = kv_alloc(val_row_bytes_, cow ? 4 : 2);
+            if (with_draft_) {
+                alloc_for_draft_ = true;
+                draft_key = kv_alloc(val_row_bytes_, 1);
+                if (cow) draft_idx = kv_alloc(val_row_bytes_, 4);
+                alloc_for_draft_ = false;
+            }
+            alloc_for_kv_cow_ = false;
+        }
         ring = seq_alloc(17, "test fixed ring");
     }
     void load_geometry() override {}
@@ -1561,7 +1617,9 @@ public:
         draft_ = true;
         block_layer_ = true;
         rec_n_ = kEmbd;
+        rec_dev_n_ = rec_n_;
         state_n_ = rec_n_ + kEmbd;
+        state_dev_n_ = state_n_;
         const size_t state_floats = state_n_ + size_t(rows_) * kEmbd;
         for (int s = 0; s < kSeqs; ++s) {
             seqs_[s].state = static_cast<float*>(dmalloc(state_floats * sizeof(float), "step seq state"));
@@ -1574,6 +1632,7 @@ public:
         step_snap_slots_ = kSeqs;
         step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
         snap_ = step_snap_;
+        step_h_rows_ = 2 * kSeqs;
         step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
         h_guesses_ = static_cast<strata::poly::Likeliest*>(
             hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
@@ -1684,7 +1743,7 @@ protected:
         last_can_record_n_ = n;
         return true;
     }
-    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*, float*) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
         const size_t ne = size_t(n_expert_);
@@ -1951,7 +2010,9 @@ public:
 
         // State + hn_ (row 0 = model output, row 1 = draft own output).
         rec_n_ = 0;
+        rec_dev_n_ = 0;
         state_n_ = kEmbd;
+        state_dev_n_ = state_n_;
         state_ = static_cast<float*>(dmalloc(size_t(1 + rows_) * kEmbd * sizeof(float), "draft state"));
         hn_ = state_;
         float* h_hn = static_cast<float*>(g::host_view(hn_));
@@ -4519,13 +4580,55 @@ int main() {
                             &preason, 0) && std::strcmp(preason, "vm-pressure") == 0,
                         "CRITICAL pressure with !vm.valid must still deny with vm-pressure");
 
-                // WARN (2) WITH active swapout_bytes jump (+33 MiB) triggers swap-growing deny.
+                // WARN (2) WITH mild swapout_bytes jump (+33 MiB):
+                // in_place=false denies with swap-growing; in_place=true allows (0 bytes new heap),
+                // while CRITICAL, low-ram, rekeep_backed_off, swap>=12GiB, wired+comp>65%, and severe swapout (>128 MiB) still deny!
                 const MemoryEngine::MetalVmStats vm_warn_so_jump{
                     2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
                 require(!MemoryEngine::eval_pool_reseed_allowed(
                             false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
-                            &preason, 100 * kMiB) && std::strcmp(preason, "swap-growing") == 0,
-                        "WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+                            &preason, 100 * kMiB, /*in_place=*/false) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=false: WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+                require(MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && !preason,
+                        "in_place=true: mild swapout jump (+33 MiB) under non-critical pressure & healthy RAM must allow");
+                // Mild swap_used jump (+48 MiB) below calm ceiling: denied when in_place=false, allowed when in_place=true.
+                const MemoryEngine::MetalVmStats vm_warn_swap_jump{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g + 48 * kMiB, true, 2, 100 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_swap_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/false) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=false: swap_used jump (+48 MiB) must deny with swap-growing");
+                require(MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_swap_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && !preason,
+                        "in_place=true: mild swap_used jump (+48 MiB) below calm ceiling must allow");
+                // in_place=true MUST still block on rekeep_backed_off, low-ram, CRITICAL, swap>=12GiB, and severe swapout (>128 MiB).
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            true, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "rekeep-shrunk") == 0,
+                        "in_place=true must still block when rekeep_backed_off");
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 900 * kMiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "low-ram") == 0,
+                        "in_place=true must still block when avail < host_min_free_bytes");
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_reseed, 2 * kGiB, 2 * kGiB,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "vm-pressure") == 0,
+                        "in_place=true must still block under CRITICAL pressure");
+                const MemoryEngine::MetalVmStats vm_warn_12g_ip{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_12g, true, 2, 133 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_12g_ip, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "swap>=12GiB") == 0,
+                        "in_place=true must still block when swap >= calm ceiling");
+                const MemoryEngine::MetalVmStats vm_warn_severe_so{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 230 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_severe_so, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=true must still block under severe swapout thrash (> 128 MiB)");
 
                 // E2E rekeep() + pool_reseed(): calm 8.5 GiB under WARN (2) allows both and leaves baselines untouched.
                 MemoryEngine prs;
@@ -4560,19 +4663,101 @@ int main() {
                 require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
                         "pool_reseed() must directly skip under CRITICAL pressure without mutating swapout_prev");
 
-                // E2E WARN (2) + active swapout jump (> 32 MiB) denies rekeep() and skips pool_reseed().
+                // E2E production sequence rekeep() -> pool_reseed() under WARN (2) + mild swapout (+33 MiB)
+                // with allocated resident pool_ (pool_ != nullptr && pool_bytes_ > 0):
+                // - pool_uncached_ = true: rekeep() passes in_place_only=true -> does NOT back off, pool_reseed() SUCCEEDS.
+                // - pool_uncached_ = false: rekeep() backs off ("swap-growing", skips kept_ page faulting),
+                //   but in-place pool_reseed() STILL SUCCEEDS (0-allocation slot overwrite)!
                 prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.set_pool_uncached(true);
                 prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
                 prs.call_rekeep();
-                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
-                        "rekeep() must back off on WARN + swapout jump without mutating swapout_prev");
+                require(!prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() with pool_uncached_ + resident pool_ must not falsely back off on mild +33 MiB swapout");
                 prs.call_pool_reseed();
-                require(prs.reseed_skips() == 3 && prs.swapout_prev() == 100 * kMiB,
-                        "pool_reseed() must skip after swapout-jump rekeep() backoff");
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "production rekeep()->pool_reseed() (pool_uncached_=true) must succeed on mild +33 MiB swapout");
+
                 prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.set_pool_uncached(false);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.rekeep_backoff_reason() &&
+                            std::strcmp(prs.rekeep_backoff_reason(), "swap-growing") == 0 &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() with !pool_uncached_ must back off with swap-growing to avoid kept_ page faults");
                 prs.call_pool_reseed();
-                require(prs.reseed_skips() == 4 && prs.swapout_prev() == 100 * kMiB,
-                        "pool_reseed() must directly skip on WARN + swapout jump without mutating swapout_prev");
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "production rekeep()->pool_reseed() (pool_uncached_=false, resident pool_) must still succeed in-place on mild +33 MiB swapout");
+
+                // E2E production sequence rekeep() -> pool_reseed() under severe +130 MiB swapout (> 128 MiB thrash):
+                // BOTH pool_uncached_=true and pool_uncached_=false MUST back off in rekeep() AND skip pool_reseed()!
+                for (bool uncached_mode : {true, false}) {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(uncached_mode);
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 230 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                            "rekeep() must back off under severe +130 MiB swapout thrash (> 128 MiB)");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1 && prs.swapout_prev() == 100 * kMiB,
+                            "production rekeep()->pool_reseed() must skip under severe +130 MiB swapout thrash");
+                }
+
+                // E2E production sequence rekeep() -> pool_reseed() under low-ram (avail < floor):
+                // rekeep() backs off with low-ram AND pool_reseed() MUST skip even with resident pool_!
+                {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.small_host = 512 * kMiB;
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag() && prs.rekeep_backoff_reason() &&
+                                std::strcmp(prs.rekeep_backoff_reason(), "low-ram") == 0,
+                            "rekeep() must back off with low-ram when avail < floor");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1,
+                            "production rekeep()->pool_reseed() must skip under low-ram even with resident pool_");
+                    prs.small_host = 4000 * kMiB;
+                }
+
+                // STRATA_METAL_POOL_RESEED_INPLACE=0 rollback (16 GiB) and >18 GiB default (24 GiB) both
+                // preserve legacy backoff + skip on mild +33 MiB swapout; =1 explicitly opts in on 24 GiB.
+                {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.set_pool_reseed_inplace_env(0);
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag(), "STRATA_METAL_POOL_RESEED_INPLACE=0 must back off in rekeep()");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1,
+                            "STRATA_METAL_POOL_RESEED_INPLACE=0 must skip pool_reseed() on mild swapout");
+
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.total_ram = uint64_t(24) << 30;
+                    prs.set_pool_reseed_inplace_env(-1);
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag(), "24 GiB (>18 GiB whitelist) defaults in-place pool_reseed OFF");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 2,
+                            "24 GiB default must skip pool_reseed() on mild swapout");
+
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.set_pool_reseed_inplace_env(1);
+                    prs.call_rekeep();
+                    require(!prs.rekeep_backed_off_flag(), "STRATA_METAL_POOL_RESEED_INPLACE=1 opts in on 24 GiB");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 2,
+                            "STRATA_METAL_POOL_RESEED_INPLACE=1 must succeed on 24 GiB under mild swapout");
+                    prs.total_ram = total16;
+                    prs.set_pool_reseed_inplace_env(-1);
+                }
 
                 // 6e. metal_mind_memory() under NORMAL/WARN 8.5 GiB calm swap vs CRITICAL pressure vs swapout jump.
                 MemoryEngine pm;
@@ -5140,18 +5325,26 @@ int main() {
             require(rc.cached_experts() >= 45 && rc.cached_experts() <= 50,
                     "Wave1 P0-3D: explicit metal_cache_limit_ double-subtracted kMetalRefillCushion");
 
-            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_.
+            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_
+            //     (both for !pool_uncached_ under mild swapout and for pool_uncached_ under severe >128 MiB thrash).
             MemoryEngine rr;
             rr.total_ram = total16;
             rr.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
             rr.set_swap_baseline(sw_flat, sw_flat, 100 * kMiB);
             rr.host = 850 * kMiB;
             rr.small_host = 4000 * kMiB;
+            rr.set_pool_uncached(false);
             rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 140 * kMiB};
             rr.call_rekeep();
             require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
                         std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
-                    "Wave1 P1-5A: rekeep() did not preserve swap-growing backoff reason");
+                    "Wave1 P1-5A: rekeep() (!pool_uncached_) did not preserve swap-growing backoff reason");
+            rr.set_pool_uncached(true);
+            rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 240 * kMiB};
+            rr.call_rekeep();
+            require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
+                        std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
+                    "Wave1 P1-5A: rekeep() (pool_uncached_ + severe thrash) did not preserve swap-growing backoff reason");
 
             // (D) P0-1: defensive bell_on() guard when !can_record(n) and direct-bell cannot run.
             struct EnvSave {
@@ -5993,6 +6186,349 @@ int main() {
                     require(oom_calls == 1 && frozen_oom.resizes == 0 && frozen_oom.covered() == 4096 &&
                                 err.find("frozen experts") != std::string::npos && !frozen_oom.pending_free_active(),
                             "9h: frozen experts with insufficient host reclaim must preserve frozen-experts KvFull error");
+                }
+
+                // 10. Metal trim_card_kv(), projected_step_kv_bytes(), and ensure_vram_for_kv()
+                {
+                    // 10a. < 32 MiB shrink is a no-op even after 2-turn hysteresis.
+                    {
+                        MemoryEngine small_kv;
+                        small_kv.grow(10000);
+                        require(small_kv.covered() == 12288, "10a: expected growth to 12288 rows");
+                        void* const old_key = small_kv.key;
+                        require(small_kv.test_trim_card_kv(16) == 0 && small_kv.covered() == 12288,
+                                "10a: turn 1 hysteresis must not shrink");
+                        require(small_kv.test_trim_card_kv(16) == 0 && small_kv.covered() == 12288 &&
+                                    small_kv.key == old_key,
+                                "10a: shrink below 32 MiB threshold must be a no-op");
+                    }
+
+                    // 10b. >= 32 MiB shrink obeys 2-turn hysteresis, preserves live rows byte-for-byte,
+                    //      zeroes draft tail, keeps fixed seq_alloc ring untouched, and skips when !kv_grow.
+                    {
+                        constexpr size_t kKeyB = 8192;
+                        constexpr size_t kValB = 4096;
+                        MemoryEngine big_kv(/*balanced=*/true, /*whole=*/false, kKeyB, kValB, /*with_draft=*/true);
+                        big_kv.grow(10000);
+                        require(big_kv.covered() == 12288 && big_kv.capacity() == 12288 * kKeyB,
+                                "10b: expected 12288-row allocation");
+                        void* const ring_before = big_kv.ring;
+                        const size_t allocs_before = big_kv.allocations();
+
+                        constexpr int64_t kLive = 32;
+                        std::vector<uint8_t> exp_k(size_t(kLive) * kKeyB);
+                        std::vector<uint8_t> exp_v(size_t((kLive + 1) / 2) * kValB);
+                        std::vector<uint8_t> exp_d(size_t(kLive) * kValB);
+                        for (size_t i = 0; i < exp_k.size(); ++i) exp_k[i] = uint8_t((i * 131 + 17) & 0xFF);
+                        for (size_t i = 0; i < exp_v.size(); ++i) exp_v[i] = uint8_t((i * 73 + 41) & 0xFF);
+                        for (size_t i = 0; i < exp_d.size(); ++i) exp_d[i] = uint8_t((i * 53 + 9) & 0xFF);
+                        std::vector<uint8_t> dirty_tail(size_t(64) * kValB, 0xCCu);
+
+                        ck(g::memcpy_sync(big_kv.key, exp_k.data(), exp_k.size(), g::kHostToDevice));
+                        ck(g::memcpy_sync(big_kv.value, exp_v.data(), exp_v.size(), g::kHostToDevice));
+                        ck(g::memcpy_sync(big_kv.draft_key, exp_d.data(), exp_d.size(), g::kHostToDevice));
+                        ck(g::memcpy_sync(static_cast<uint8_t*>(big_kv.draft_key) + exp_d.size(),
+                                          dirty_tail.data(), dirty_tail.size(), g::kHostToDevice));
+
+                        // Turn 1: records kv_reach_ = kLive; max(kLive, 10000) keeps 12288 rows.
+                        big_kv.set_ahead_pos_for_test(kLive);
+                        require(big_kv.test_trim_card_kv(kLive) == 0 && big_kv.covered() == 12288,
+                                "10b: turn 1 hysteresis must keep 12288 rows");
+
+                        // Turn 2: confirms short reach, shrinks 12288 -> 4096 rows sequentially.
+                        const size_t expected_freed = size_t(8192) * kKeyB + size_t(4096) * kValB + size_t(8192) * kValB;
+                        const size_t freed = big_kv.test_trim_card_kv(kLive);
+                        require(freed == expected_freed, "10b: trim_card_kv must return exact freed byte total");
+                        require(big_kv.covered() == 4096 && big_kv.capacity() == 4096 * kKeyB,
+                                "10b: trim_card_kv must update kv_rows_ and buffer capacities to 4096 rows");
+                        require(big_kv.ahead_pos_for_test() == -1,
+                                "10b: trim_card_kv must invalidate ahead_pos_ after zeroing draft tail");
+                        require(big_kv.ring == ring_before && big_kv.allocations() == allocs_before,
+                                "10b: fixed seq_alloc ring and allocation count must remain intact");
+
+                        std::vector<uint8_t> got_k(exp_k.size()), got_v(exp_v.size()), got_d(exp_d.size());
+                        std::vector<uint8_t> got_tail(dirty_tail.size(), 0xFFu);
+                        ck(g::memcpy_sync(got_k.data(), big_kv.key, got_k.size(), g::kDeviceToHost));
+                        ck(g::memcpy_sync(got_v.data(), big_kv.value, got_v.size(), g::kDeviceToHost));
+                        ck(g::memcpy_sync(got_d.data(), big_kv.draft_key, got_d.size(), g::kDeviceToHost));
+                        ck(g::memcpy_sync(got_tail.data(),
+                                          static_cast<uint8_t*>(big_kv.draft_key) + exp_d.size(), got_tail.size(),
+                                          g::kDeviceToHost));
+                        require(got_k == exp_k && got_v == exp_v && got_d == exp_d,
+                                "10b: live KV rows must be preserved byte-for-byte after shrink");
+                        require(std::all_of(got_tail.begin(), got_tail.end(), [](uint8_t b) { return b == 0; }),
+                                "10b: draft KV tail beyond live rows must be zeroed after shrink");
+
+                        // 10b-2. Passing end < pos_ must floor with pos_, never truncating live [0, pos_) rows.
+                        {
+                            MemoryEngine floored(/*balanced=*/true, /*whole=*/false, kKeyB, kValB, /*with_draft=*/true);
+                            floored.grow(10000);
+                            floored.set_position(5000);
+                            floored.set_ahead_pos_for_test(5000);
+                            std::vector<uint8_t> row4999(kKeyB);
+                            for (size_t i = 0; i < kKeyB; ++i) row4999[i] = uint8_t((i * 29 + 7) & 0xFF);
+                            ck(g::memcpy_sync(static_cast<uint8_t*>(floored.key) + size_t(4999) * kKeyB,
+                                              row4999.data(), row4999.size(), g::kHostToDevice));
+
+                            // Turn 1: kv_reach_ floored at pos_=5000; max(5000, 10000) keeps 12288 rows.
+                            require(floored.test_trim_card_kv(1) == 0 && floored.covered() == 12288,
+                                    "10b-2: turn 1 hysteresis must keep 12288 rows");
+                            // Turn 2: max(floor_end=5000, before=5000) -> 8192 rows (>= pos_=5000, NOT 4096!).
+                            const size_t exp_floor_freed =
+                                size_t(4096) * kKeyB + size_t(2048) * kValB + size_t(4096) * kValB;
+                            require(floored.test_trim_card_kv(1) == exp_floor_freed && floored.covered() == 8192,
+                                    "10b-2: trim_card_kv(end < pos_) must shrink only down to kv_rows_for(pos_)");
+                            require(floored.ahead_pos_for_test() == -1,
+                                    "10b-2: trim_card_kv must clear ahead_pos_ on shrink");
+                            std::vector<uint8_t> got_row4999(kKeyB, 0u);
+                            ck(g::memcpy_sync(got_row4999.data(),
+                                              static_cast<uint8_t*>(floored.key) + size_t(4999) * kKeyB,
+                                              got_row4999.size(), g::kDeviceToHost));
+                            require(got_row4999 == row4999,
+                                    "10b-2: live row at pos_-1 must survive trim_card_kv(end < pos_) intact");
+                            // Turn 3: cannot shrink below 8192 while pos_ == 5000.
+                            require(floored.test_trim_card_kv(1) == 0 && floored.covered() == 8192,
+                                    "10b-2: repeated trim_card_kv(1) while pos_==5000 must stay at 8192 rows");
+                        }
+
+                        // Whole-context (!kv_grow) engine must never trim.
+                        MemoryEngine whole_kv(/*balanced=*/true, /*whole=*/true, kKeyB, kValB);
+                        require(whole_kv.test_trim_card_kv(1) == 0 && whole_kv.test_trim_card_kv(1) == 0,
+                                "10b: trim_card_kv must return 0 when !kv_grow");
+                    }
+
+                    // 10c. Metal projected_step_kv_bytes(): returns sequential-copy peak across growing sequences,
+                    //      0 when end <= kv_rows, deduplicates duplicate seq IDs, respects kv_resident & !kv_grow.
+                    {
+                        MemoryEngine proj;
+                        proj.add_sequence();
+                        proj.select(1);
+                        proj.set_position(4094);
+                        proj.select(0);
+                        proj.set_position(4095);
+
+                        const int seq0_only[1] = {0};
+                        const int32_t no_guess[1] = {-1};
+                        const int32_t one_guess[1] = {42};
+                        require(proj.test_projected_step_kv_bytes(seq0_only, 1, no_guess) == 0,
+                                "10c: end == kv_rows (4096) must return 0");
+
+                        // 4096 -> 8192 rows: key (32 KiB -> 64 KiB, delta 32 KiB), value (8 KiB -> 16 KiB, delta 8 KiB).
+                        // Sequential migration peak per seq = 64 KiB (kPeak8192), net delta per seq = 40 KiB.
+                        constexpr size_t kSeqPeak = 8192 * 8;
+                        constexpr size_t kSeqNet = 4096 * 8 + 2048 * 4;
+                        require(proj.test_projected_step_kv_bytes(seq0_only, 1, one_guess) == kSeqPeak,
+                                "10c: single growing seq must report exact sequential-copy peak");
+
+                        const int dup_seqs[2] = {0, 0};
+                        const int32_t dup_guess[2] = {42, 42};
+                        require(proj.test_projected_step_kv_bytes(dup_seqs, 2, dup_guess) == kSeqPeak,
+                                "10c: duplicate sequence IDs must not be double-counted");
+
+                        const int both_seqs[2] = {0, 1};
+                        const int multi_drafts[2] = {1, 3};   // seq0: 4095+2=4097, seq1: 4094+4=4098 -> both grow!
+                        require(proj.test_projected_step_kv_bytes(both_seqs, 2, nullptr, multi_drafts) ==
+                                    kSeqNet + kSeqPeak,
+                                "10c: two growing seqs must report max(peak0, net0 + peak1)");
+
+                        proj.set_kv_resident_for_test(4096);
+                        require(proj.test_projected_step_kv_bytes(both_seqs, 2, nullptr, multi_drafts) == 0,
+                                "10c: kv_resident cap must suppress projected KV growth");
+
+                        MemoryEngine proj_whole(/*balanced=*/true, /*whole=*/true);
+                        proj_whole.set_position(4095);
+                        require(proj_whole.test_projected_step_kv_bytes(seq0_only, 1, one_guess) == 0,
+                                "10c: !kv_grow must return 0");
+                    }
+
+                    // 10d. Metal ensure_vram_for_kv() + persistent MetalPendingFreeSnapshot across cover() under
+                    //      100% lagging XNU VM counters: shrinks experts once, does not double-evict or false-KvFull,
+                    //      and deducts each metal_cover()'s consumed net_delta from the outer pending-free credit.
+                    {
+                        MemoryEngine ev;
+                        ev.total_ram = total_16g;
+                        ev.attach_mock_exp(1024 * kMiB);
+                        ev.mock_metal_used = 2 * kGiB;
+                        const size_t hres16 = ev.host_reserve();
+                        ev.host = hres16 + (size_t(16) << 10);
+                        ev.small_host = ev.host;
+                        ev.mock_vm_stats = {5000 * kMiB, 2000 * kMiB, hres16 + (size_t(16) << 10), 1000 * kMiB,
+                                            true, 1, 0};
+                        // Lagging XNU counters: on_resize leaves host & mock_vm_stats unchanged!
+                        ev.on_resize = [&](size_t) {};
+
+                        ev.add_sequence();
+                        ev.select(1);
+                        ev.set_position(4095);
+                        ev.select(0);
+                        ev.set_position(4095);
+                        const int both[2] = {0, 1};
+                        const int32_t guesses[2] = {7, 9};
+                        constexpr size_t kSeqNet = 4096 * 8 + 2048 * 4;
+                        constexpr size_t kSeqPeak = 8192 * 8;
+                        const size_t proj_peak = ev.test_projected_step_kv_bytes(both, 2, guesses);
+                        require(proj_peak == kSeqNet + kSeqPeak,
+                                "10d: projected_step_kv_bytes mismatch for 2 growing seqs");
+
+                        require(!ev.test_ensure_vram_for_kv(proj_peak, /*allow_reclaim=*/false),
+                                "10d: allow_reclaim=false must fail when headroom < need");
+                        strata::poly::MetalPendingFreeSnapshot persisted{};
+                        require(ev.test_ensure_vram_for_kv(proj_peak, /*allow_reclaim=*/true, &persisted),
+                                "10d: allow_reclaim=true must shrink Metal expert cache and succeed");
+                        require(ev.resizes == 1 && !ev.pending_free_active() && persisted.freed_bytes == 512 * kMiB,
+                                "10d: standalone ensure_vram_for_kv must shrink once, populate persisted snapshot, and unwind local guard");
+
+                        // Install outer step_impl()-style guard and run both cover() calls under stale XNU stats:
+                        // must NOT shrink experts a second time or throw false KvFull, and must deduct 2 * kSeqNet.
+                        ev.install_pending_for_test(persisted);
+                        ev.select(0);
+                        ev.grow(4097);
+                        require(ev.covered() == 8192 && ev.resizes == 1 &&
+                                    ev.pending_wired_bytes() == 512 * kMiB - kSeqNet,
+                                "10d: seq 0 cover() must reuse persisted pending credit and deduct net_delta");
+                        ev.select(1);
+                        ev.grow(4097);
+                        require(ev.covered() == 8192 && ev.resizes == 1 &&
+                                    ev.pending_wired_bytes() == 512 * kMiB - 2 * kSeqNet,
+                                "10d: seq 1 cover() must reuse remaining pending credit with zero double-eviction");
+                        ev.clear_pending_for_test();
+                        require(!ev.pending_free_active(), "10d: outer pending-free credit cleared cleanly");
+                    }
+                }
+
+                // 11. Metal KV CoW (PfxSlab) lifecycle: zero_draft_gap (b.per=1 and b.per=4),
+                //     trim_card_kv() under mounted prefix, and release_card_kv() refcount/leak safety.
+                {
+                    // 11a. zero_draft_gap(from, to) with kv_cow_pfx_ mounted:
+                    //      never touches read-only prefix slab, zeroes exact suffix slots for both b.per=1 and b.per=4.
+                    {
+                        MemoryEngine cow(/*balanced=*/true, /*whole=*/false,
+                                         /*key_row_bytes=*/16, /*val_row_bytes=*/8,
+                                         /*with_draft=*/true, /*with_kv_cow=*/true);
+                        cow.grow(64);
+                        cow.set_position(64);
+                        const uint64_t sid = cow.capture_kv_cow_prefix(64, 64, nullptr);
+                        require(sid != 0 && cow.kv_cow_bound_id() == sid && cow.kv_cow_bound_len() == 64,
+                                "11a: capture_kv_cow_prefix must freeze PfxSlab at len=64");
+                        // Paint prefix slab draft buffers (buf 2: per=1, buf 3: per=4) with 0x5A.
+                        auto* pfx_d1 = static_cast<uint8_t*>(g::host_view(cow.test_kv_cow_pfx_ptr(2)));
+                        auto* pfx_d4 = static_cast<uint8_t*>(g::host_view(cow.test_kv_cow_pfx_ptr(3)));
+                        require(pfx_d1 && pfx_d4, "11a: prefix slab host_view must be valid");
+                        std::memset(pfx_d1, 0x5A, 64 * 8);
+                        std::memset(pfx_d4, 0x5A, 16 * 8);
+
+                        // Grow suffix to cover 24 rows (logical 64..88) and paint suffix with 0xA5.
+                        cow.grow(88);
+                        auto* sfx_d1 = static_cast<uint8_t*>(g::host_view(cow.test_buf_ptr(2)));
+                        auto* sfx_d4 = static_cast<uint8_t*>(g::host_view(cow.test_buf_ptr(3)));
+                        require(sfx_d1 && sfx_d4, "11a: suffix draft host_view must be valid");
+                        const size_t cap1 = cow.test_buf_cap(2);
+                        const size_t cap4 = cow.test_buf_cap(3);
+                        std::memset(sfx_d1, 0xA5, cap1);
+                        std::memset(sfx_d4, 0xA5, cap4);
+
+                        // Pure-prefix range [0, 64): complete no-op on both prefix and suffix.
+                        cow.test_zero_draft_gap(0, 64);
+                        for (size_t i = 0; i < 64 * 8; ++i)
+                            require(pfx_d1[i] == 0x5A, "11a: pure-prefix zero_draft_gap must not mutate pfx_d1");
+                        for (size_t i = 0; i < 16 * 8; ++i)
+                            require(pfx_d4[i] == 0x5A, "11a: pure-prefix zero_draft_gap must not mutate pfx_d4");
+                        for (size_t i = 0; i < 24 * 8; ++i)
+                            require(sfx_d1[i] == 0xA5, "11a: pure-prefix zero_draft_gap must not mutate sfx_d1");
+
+                        // Straddling range [52, 76): prefix untouched; suffix [0..12) zeroed (per=1) and [0..3) zeroed (per=4).
+                        cow.test_zero_draft_gap(52, 76);
+                        for (size_t i = 0; i < 64 * 8; ++i)
+                            require(pfx_d1[i] == 0x5A, "11a: straddling zero_draft_gap must not mutate pfx_d1");
+                        for (size_t i = 0; i < 16 * 8; ++i)
+                            require(pfx_d4[i] == 0x5A, "11a: straddling zero_draft_gap must not mutate pfx_d4");
+                        for (size_t i = 0; i < 12 * 8; ++i)
+                            require(sfx_d1[i] == 0x00, "11a: sfx_d1 [0..12) must be zeroed");
+                        for (size_t i = 12 * 8; i < 24 * 8; ++i)
+                            require(sfx_d1[i] == 0xA5, "11a: sfx_d1 [12..24) must stay untouched");
+                        for (size_t i = 0; i < 3 * 8; ++i)
+                            require(sfx_d4[i] == 0x00, "11a: sfx_d4 [0..3) must be zeroed (per=4)");
+                        for (size_t i = 3 * 8; i < 6 * 8; ++i)
+                            require(sfx_d4[i] == 0xA5, "11a: sfx_d4 [3..6) must stay untouched (per=4)");
+                        cow.release_kv_cow_prefix(sid);
+                    }
+
+                    // 11b. trim_card_kv() under mounted PfxSlab shrinks ONLY suffix (>= 32 MiB threshold, 2-turn hysteresis),
+                    //      preserves prefix mount and live suffix rows.
+                    {
+                        MemoryEngine cow_trim(/*balanced=*/true, /*whole=*/false,
+                                              /*key_row_bytes=*/8192, /*val_row_bytes=*/16,
+                                              /*with_draft=*/false, /*with_kv_cow=*/true);
+                        cow_trim.grow(64);
+                        cow_trim.set_position(64);
+                        const uint64_t sid = cow_trim.capture_kv_cow_prefix(64, 64, nullptr);
+                        require(sid != 0, "11b: capture_kv_cow_prefix");
+                        // Grow suffix past 8192 rows so suffix buf 0 reaches 12224 * 8192 > 95 MiB.
+                        cow_trim.grow(64 + 9000);
+                        require(cow_trim.covered() >= 64 + 9000, "11b: expected suffix growth");
+                        auto* sfx_before = static_cast<uint8_t*>(g::host_view(cow_trim.test_buf_ptr(0)));
+                        require(sfx_before != nullptr, "11b: suffix host_view");
+                        for (size_t r = 0; r < 16; ++r) std::memset(sfx_before + r * 8192, int(0x30 + r), 8192);
+
+                        require(cow_trim.test_trim_card_kv(64 + 16) == 0, "11b: turn 1 hysteresis must not shrink");
+                        const size_t freed = cow_trim.test_trim_card_kv(64 + 16);
+                        require(freed >= (size_t(32) << 20), "11b: turn 2 must shrink oversized CoW suffix >= 32 MiB");
+                        require(cow_trim.kv_cow_bound_id() == sid && cow_trim.kv_cow_bound_len() == 64 &&
+                                    cow_trim.covered() >= 64 + 16 && cow_trim.covered() < 64 + 9000,
+                                "11b: trim_card_kv must keep prefix mounted and shrink suffix cap");
+                        auto* sfx_after = static_cast<uint8_t*>(g::host_view(cow_trim.test_buf_ptr(0)));
+                        require(sfx_after != nullptr, "11b: shrunk suffix host_view");
+                        for (size_t r = 0; r < 16; ++r) {
+                            for (size_t b = 0; b < 8192; ++b)
+                                require(sfx_after[r * 8192 + b] == uint8_t(0x30 + r),
+                                        "11b: trim_card_kv must preserve live suffix rows byte-for-byte");
+                        }
+                        cow_trim.release_kv_cow_prefix(sid);
+                    }
+
+                    // 11c. release_card_kv() under mounted PfxSlab: detaches seq 1 without disturbing seq 0's shared slab,
+                    //      recomputes kv_rows_ == 0, and frees PfxSlab completely once last cache & seq ref drops.
+                    {
+                        MemoryEngine cow_rel(/*balanced=*/true, /*whole=*/false,
+                                             /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                             /*with_draft=*/false, /*with_kv_cow=*/true);
+                        cow_rel.grow(64);
+                        cow_rel.set_position(64);
+                        const uint64_t sid = cow_rel.capture_kv_cow_prefix(64, 64, nullptr);
+                        require(sid != 0 && cow_rel.has_kv_cow_prefix(sid), "11c: capture_kv_cow_prefix");
+                        const size_t slab_b = cow_rel.kv_cow_prefix_bytes(sid);
+                        require(slab_b > 0 && cow_rel.kv_cow_total_prefix_bytes() == slab_b, "11c: slab bytes tracked");
+
+                        cow_rel.add_sequence();
+                        cow_rel.select(1);
+                        require(cow_rel.mount_kv_cow_prefix(sid, 64), "11c: mount on seq 1");
+                        // Grow seq 1 past kv_rows_for(1) == 4096 so release_card_kv() shrinks suffix back to 4096.
+                        cow_rel.grow(64 + 5000);
+                        require(cow_rel.kv_cow_bound_id() == sid && cow_rel.covered() >= 64 + 5000,
+                                "11c: seq 1 suffix grown past min_rows");
+                        const size_t rel1 = cow_rel.test_release_card_kv();
+                        require(rel1 > 0 && cow_rel.kv_cow_bound_id() == 0 && cow_rel.kv_cow_bound_len() == 0 &&
+                                    cow_rel.covered() == 4096 && cow_rel.test_buf_ptr(0) != nullptr,
+                                "11c: release_card_kv on seq 1 must detach prefix and shrink suffix to min_rows=4096");
+                        require(cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == slab_b,
+                                "11c: seq 1 release must keep shared PfxSlab alive for seq 0 & cache");
+
+                        cow_rel.select(0);
+                        require(cow_rel.kv_cow_bound_id() == sid && cow_rel.kv_cow_bound_len() == 64,
+                                "11c: seq 0 still holds shared PfxSlab");
+                        cow_rel.release_kv_cow_prefix(sid);
+                        require(!cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == 0,
+                                "11c: cache_refs dropped -> slab removed from kv_cow_slabs_");
+                        require(cow_rel.test_kv_cow_pfx_ptr(0) != nullptr,
+                                "11c: PfxSlab GPU buffer stays alive while seq 0 still mounts it");
+                        // Clear pos_ directly (without reset(), which detaches kv_cow_pfx_) so release_card_kv()
+                        // exercises dropping the final PfxSlab seq_ref cleanly.
+                        cow_rel.set_position(0);
+                        const size_t rel0 = cow_rel.test_release_card_kv();
+                        require(rel0 == slab_b && cow_rel.kv_cow_bound_id() == 0 && cow_rel.covered() == 0 &&
+                                    cow_rel.test_kv_cow_pfx_ptr(0) == nullptr,
+                                "11c: releasing final seq ref must free PfxSlab bytes completely");
+                    }
                 }
             }
         }

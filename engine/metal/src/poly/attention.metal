@@ -4,10 +4,16 @@ struct Args {
     device void* p[11]; long pos;
     int dim,heads,kv,rows,window,ring,whole,stride,rot,sections,kind;
     float scale,eps;
+    int pfx_len;
 };
+static_assert(sizeof(Args)==152);
 kernel void poly_store(constant Args& a [[buffer(0)]],uint i [[thread_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     if(i>=uint(a.dim)*a.rows) return;
-    long pos=(a.p[3]?*static_cast<device long*>(a.p[3]):a.pos)+i/a.dim;
+    long pos=(a.p[3]?*static_cast<device long*>(a.p[3]):a.pos)+long(i/a.dim);
+    if(a.pfx_len>0) {
+        if(pos<long(a.pfx_len)) return;
+        pos-=long(a.pfx_len);
+    }
     if(a.ring) pos%=a.ring;
     ulong j=ulong(pos)*a.dim+i%a.dim;
     float x=static_cast<device float*>(a.p[0])[i];
@@ -76,30 +82,20 @@ kernel void poly_rope(constant Args& a [[buffer(0)]],uint head [[threadgroup_pos
     device const float* x=static_cast<device float*>(a.p[0])+ulong(head)*a.stride;
     device const float* w=static_cast<device float*>(a.p[1]);
     device float* y=static_cast<device float*>(a.p[2])+ulong(head)*a.dim;
-    float values[32];
-    // a.eps < 0 skips per-head RMSNorm; a.rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
-    float inv=1.0f;
-    if(a.eps>=0.0f) {
-        float sum=0;
-        for(int i=lane;i<a.dim;i+=32) { float v=x[i];sum+=v*v; }
-        inv=rsqrt(simd_sum(sum)/a.dim+a.eps);
-    }
-    const bool norm_pair=a.rot<0;
-    const int rot=norm_pair?-a.rot:a.rot;
-    const int token=int(head)/a.heads,half_rot=rot/2;
+    float values[32]; float sum=0;
+    for(int i=lane;i<a.dim;i+=32) { float v=x[i];sum+=v*v; }
+    float inv=rsqrt(simd_sum(sum)/a.dim+a.eps);
+    int token=head/a.heads,half_rot=a.rot/2;
     long own=(a.p[5]?(a.kind?static_cast<device long*>(a.p[5])[2*token]:(*static_cast<device long*>(a.p[5])+token)):(a.pos+token));
     for(int i=lane;i<a.dim;i+=32) {
         float value=x[i]*inv*(w?w[i]:1.0f);
-        if(i<rot) {
-            const int j=norm_pair?(i>>1):(i%half_rot);
-            const bool first=norm_pair?((i&1)==0):(i<half_rot);
-            const int i0=norm_pair?(2*j):j;
-            const int i1=norm_pair?(2*j+1):(j+half_rot);
+        if(i<a.rot) {
+            int j=i%half_rot;
             float position=a.p[4]?float(static_cast<device int*>(a.p[4])[token*3+(j%a.sections)%3]):float(own);
             float theta=position*pow(a.scale,float(j));
             if(a.p[3]) theta/=static_cast<device float*>(a.p[3])[j];
-            float x0=x[i0]*inv*(w?w[i0]:1.0f),x1=x[i1]*inv*(w?w[i1]:1.0f);
-            value=first?x0*cos(theta)-x1*sin(theta):x0*sin(theta)+x1*cos(theta);
+            float x0=x[j]*inv*(w?w[j]:1.0f),x1=x[j+half_rot]*inv*(w?w[j+half_rot]:1.0f);
+            value=i<half_rot?x0*cos(theta)-x1*sin(theta):x0*sin(theta)+x1*cos(theta);
         }
         values[i/32]=value;
     }

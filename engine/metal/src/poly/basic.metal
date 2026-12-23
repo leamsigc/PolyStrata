@@ -1169,18 +1169,18 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     device float* out = a.p[1] + ulong(row) * 2;
     const uint groups = (nt + 31) / 32;
     float m = -INFINITY;
-    for (int i = tid; i < a.n; i += nt) m = max(m, x[i]);
+    for (int i = tid; i < a.n; i += nt) m = fmax(m, x[i]);
     m = simd_max(m);
     if (!lane) tm[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     m = tm[0];
-    for (uint g = 1; g < groups; ++g) m = max(m, tm[g]);
+    for (uint g = 1; g < groups; ++g) m = fmax(m, tm[g]);
     float sum = 0;
     int at = a.n;
     for (int i = tid; i < a.n; i += nt) {
         float v = x[i];
         if (v == m) at = min(at, i);
-        if (v > m - 20) sum += exp(v - m);
+        if (v - m > -20.0f) sum += exp(v - m);
     }
     sum = simd_sum(sum);
     at = simd_min(at);
@@ -1216,17 +1216,16 @@ kernel void poly_likeliest_v4(constant BasicArgs& a [[buffer(0)]], uint row [[th
     float m = -INFINITY;
     for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
         const float4 v = float4(x4[i4]);
-        m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+        m = fmax(m, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));
     }
-    for (int i = tail + int(tid); i < a.n; i += int(nt)) m = max(m, x[i]);
+    for (int i = tail + int(tid); i < a.n; i += int(nt)) m = fmax(m, x[i]);
     m = simd_max(m);
     if (!lane) tm[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     m = tm[0];
-    for (uint g = 1; g < groups; ++g) m = max(m, tm[g]);
+    for (uint g = 1; g < groups; ++g) m = fmax(m, tm[g]);
     float sum = 0.0f;
     int at = a.n;
-    const float m_lo = m - 20.0f;
     for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
         const float4 v = float4(x4[i4]);
         const int base = i4 << 2;
@@ -1234,15 +1233,15 @@ kernel void poly_likeliest_v4(constant BasicArgs& a [[buffer(0)]], uint row [[th
         if (v.y == m) at = min(at, base + 1);
         if (v.z == m) at = min(at, base + 2);
         if (v.w == m) at = min(at, base + 3);
-        if (v.x > m_lo) sum += exp(v.x - m);
-        if (v.y > m_lo) sum += exp(v.y - m);
-        if (v.z > m_lo) sum += exp(v.z - m);
-        if (v.w > m_lo) sum += exp(v.w - m);
+        if (v.x - m > -20.0f) sum += exp(v.x - m);
+        if (v.y - m > -20.0f) sum += exp(v.y - m);
+        if (v.z - m > -20.0f) sum += exp(v.z - m);
+        if (v.w - m > -20.0f) sum += exp(v.w - m);
     }
     for (int i = tail + int(tid); i < a.n; i += int(nt)) {
         const float v = x[i];
         if (v == m) at = min(at, i);
-        if (v > m_lo) sum += exp(v - m);
+        if (v - m > -20.0f) sum += exp(v - m);
     }
     sum = simd_sum(sum);
     at = simd_min(at);

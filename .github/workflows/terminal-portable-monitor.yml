@@ -15,6 +15,7 @@ on:
       - terminal/requirements-monitor.txt
       - LICENSE
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/terminal-portable-monitor.yml
       - tools/packaging/monitor_bundle.py
@@ -32,11 +33,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: terminal-portable-monitor-${{ github.ref }}
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: terminal-portable-monitor-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   client:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     strategy:

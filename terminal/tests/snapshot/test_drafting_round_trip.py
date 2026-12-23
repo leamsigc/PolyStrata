@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tests.snapshot.driver import drive_launch  # noqa: E402
-from tests.snapshot.matrix import MACHINES, MODEL_SETS  # noqa: E402
+from tests.snapshot.matrix import MACHINES, MODEL_SETS, add_machine_tests  # noqa: E402
 from tests.snapshot.normalize import normalize  # noqa: E402
 from tests.snapshot.world import World  # noqa: E402
 
@@ -87,28 +87,28 @@ def drafter(rec: dict) -> str:
 class AutoAgainIsAuto(unittest.TestCase):
     maxDiff = None
 
-    def cells(self, setup_runs=(False, True)):
+    def cells(self, setup_runs=(False, True), machines=MACHINES):
         for runs in setup_runs:
-            for m in MACHINES:
+            for m in machines:
                 for s in MODEL_SETS:
                     yield m, s, runs
 
-    def round_trip(self, middle: str, back: str = "auto"):
-        for m, s, runs in self.cells():
+    def round_trip(self, machine, middle: str, back: str = "auto"):
+        for m, s, runs in self.cells(machines=(machine,)):
             with self.subTest(machine=m.key, set=s.key, setup_runs=runs):
                 recs = launches(m, s, [("auto", runs), (back, runs), (middle, runs), (back, runs)])
                 self.assertEqual(drafter(recs[2]), middle, f"the explicit {middle} stays {middle}")
                 self.assertEqual(argv(recs[3]), argv(recs[1]), f"{back} after {middle} starts as {back} did before")
                 self.assertEqual(recs[3]["config_file"].get("drafting"), back)
 
-    def test_off_then_auto_is_auto(self):
-        self.round_trip("off")
+    def off_then_auto_is_auto(self, machine):
+        self.round_trip(machine, "off")
 
-    def test_mtp_then_auto_is_auto(self):
-        self.round_trip("mtp")
+    def mtp_then_auto_is_auto(self, machine):
+        self.round_trip(machine, "mtp")
 
-    def test_off_then_mtp_is_mtp(self):
-        self.round_trip("off", back="mtp")
+    def off_then_mtp_is_mtp(self, machine):
+        self.round_trip(machine, "off", back="mtp")
 
     def test_auto_after_off_runs_setup_again_when_the_install_would_be_reused(self):
         # setup ran at the Off launch only (a change of context, a --model-path), the Auto launch after it would reuse the installed copy as it is
@@ -156,6 +156,10 @@ class AutoAgainIsAuto(unittest.TestCase):
                 recs = launches(m, s, [((TUI, None), "when_needed")], prepare=app_turned_the_layer_off)
                 self.assertEqual(recs[0]["tui"], ("off", None), "Off is shown, and leaving it writes nothing new")
                 self.assertEqual(drafter(recs[0]), "off", "the draft layer stays off")
+
+
+add_machine_tests(AutoAgainIsAuto, AutoAgainIsAuto.off_then_auto_is_auto, AutoAgainIsAuto.mtp_then_auto_is_auto,
+                  AutoAgainIsAuto.off_then_mtp_is_mtp)
 
 
 if __name__ == "__main__":

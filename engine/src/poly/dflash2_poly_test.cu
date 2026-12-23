@@ -932,7 +932,22 @@ bool run_synthetic_suite() {
                         std::fprintf(stderr,
                                      "[PASS] batched_ctx_q4_0 fast vs legacy: cos=%.7f rmse=%.2e max_diff=%.2e\n",
                                      lcos, lrmse, lmax);
-                        if (lrmse > 5e-3 || lcos < 0.99995) {
+                        auto kv_fp16_on = []() -> bool {
+                            const char* raw = std::getenv("STRATA_POLY_DF2_KV_FP16");
+                            if (!raw || !*raw) return false;
+                            auto eq_ci = [&](const char* lit) {
+                                for (size_t i = 0;; ++i) {
+                                    unsigned char a = static_cast<unsigned char>(raw[i]);
+                                    unsigned char b = static_cast<unsigned char>(lit[i]);
+                                    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                                    if (a != b) return false;
+                                    if (b == 0) return true;
+                                }
+                            };
+                            return eq_ci("1") || eq_ci("on") || eq_ci("true") || eq_ci("yes");
+                        };
+                        const double lrmse_lim = kv_fp16_on() ? 1e-2 : 5e-3;
+                        if (lrmse > lrmse_lim || lcos < 0.99995) {
                             std::fprintf(stderr,
                                          "FAIL batched_ctx_q4_0 fast vs legacy: cos=%.7f rmse=%.2e max_diff=%.2e\n",
                                          lcos, lrmse, lmax);

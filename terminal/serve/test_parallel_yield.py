@@ -10,6 +10,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 from serve import test_parallel as tp
@@ -461,15 +462,25 @@ class ParallelServiceYield(tp.FakeEngineCase):
         tokens counted the reply so far, so a request continued in a slot showed a rate several times too high."""
         self.start(2, slot_cache=True)
         e, rows = self.engine, []
-        long = threading.Thread(target=lambda: self.chat("LONGREPLY please", max_tokens=200))
-        long.start()
-        time.sleep(0.35)                                   # some solo tokens first
-        short = threading.Thread(target=lambda: self.chat("short", max_tokens=200))
-        short.start()
-        while short.is_alive():                            # the long one's row: more than the short reply's 10 tokens
-            rows += [r for r in e.slots_view() if r["state"] == "decoding" and r["generated"] > 10]
-            time.sleep(0.005)
-        long.join(30)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            long = pool.submit(self.chat, "LONGREPLY please", max_tokens=200)
+            # Thread startup and HTTP admission do not count toward the request's clock.
+            deadline = time.monotonic() + 15
+            while not long.done() and time.monotonic() < deadline:
+                solo = e._solo_live
+                if solo and solo["generated"] > 10 and time.time() - solo["started"] >= 0.35:
+                    break
+                time.sleep(0.005)
+            else:
+                if long.done():
+                    long.result()
+                self.fail(f"long request never reached solo decode: {e._solo_live}")
+            short = pool.submit(self.chat, "short", max_tokens=200)
+            while not short.done():                         # the short reply has only 10 tokens
+                rows += [r for r in e.slots_view() if r["state"] == "decoding" and r["generated"] > 10]
+                time.sleep(0.005)
+            short.result()
+            long.result(timeout=30)
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
         self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)           # solo, then continued in a slot
         self.assertTrue(rows)
@@ -925,60 +936,67 @@ class ParallelServiceYield(tp.FakeEngineCase):
         e.decode_quantum = tp.server.parse_decode_quantum(8)
 
         orig_take = e._take_control
+        orig_send = e._send_gen
         resume_plens = []
+        resume_ready = threading.Event()
+        cold_has_control = threading.Event()
+        cold_q = "cold " * 2000  # ~10,000-token cold prefill with the byte tokenizer
+        cold_slot = None
+        parked_request = None
 
         def tracked_take(cancel, plen, after_epoch=None, new=False, prompt=None):
+            nonlocal parked_request
             if not new and after_epoch is None:
                 resume_plens.append(plen)
+                # Hold one real quantum resume, leaving the second decode permit for the cold read.
+                with e.slot_cv:
+                    park = not resume_ready.is_set() and sum(
+                        1 for s in e.slot_live if s and s["prompt_tokens"] > 2048 and s["generated"]
+                    ) == 3
+                    if park:
+                        parked_request = cancel
+                        resume_ready.set()
+                if park and not cold_has_control.wait(15):
+                    raise TimeoutError("cold prefill did not acquire control")
             return (yield from orig_take(cancel, plen, after_epoch=after_epoch, new=new, prompt=prompt))
+
+        def resume_waiting():
+            return any(w[0] == 1 and w[4] is parked_request for w in e.wait_lens)
+
+        def send_gen(cmd, max_new, keys, prompt, **kwargs):
+            nonlocal cold_slot
+            if cmd == "BGEN" and len(prompt) >= len(cold_q) and cold_slot is None:
+                cold_slot = kwargs["slot"]
+                # Register the waiter while the cold read owns control, before its first chunk.
+                # The real scheduler must still decide to send BYIELD and the engine must honor it.
+                with e.slot_cv:
+                    cold_has_control.set()
+                    if not e.slot_cv.wait_for(resume_waiting, timeout=15):
+                        raise TimeoutError(f"no short continuation waiting: {resume_plens}")
+            return orig_send(cmd, max_new, keys, prompt, **kwargs)
 
         want_long = "ok, " + "la " * 15 + "done."
         # All three streaming prompts exceed YIELD_WAITER_MAX_TOKENS (2048).
         convs = [f"conv{i} " + f"{chr(ord('a') + i)} " * 1150 + " LONGREPLY" for i in range(3)]
-        cold_q = "cold " * 2000  # ~10,000-token cold prefill
-        replies, errors = {}, []
 
-        def run_req(name, text, max_tokens=64):
+        def reply(text, max_tokens=64):
+            return self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
+
+        with mock.patch.object(e, "_take_control", tracked_take), \
+                mock.patch.object(e, "_send_gen", send_gen), ThreadPoolExecutor(max_workers=4) as pool:
+            conversations = [pool.submit(reply, p) for p in convs]
             try:
-                replies[name] = self.chat(text, max_tokens=max_tokens)["choices"][0]["message"]["content"]
-            except Exception as exc:  # noqa: BLE001
-                errors.append((name, repr(exc)))
+                self.assertTrue(resume_ready.wait(15), (e.slot_live, resume_plens))
+                self.assertEqual(pool.submit(reply, cold_q, 32).result(timeout=30), "ok, done.")
+            finally:
+                cold_has_control.set()
+            for conversation in conversations:
+                self.assertEqual(conversation.result(timeout=30), want_long)
 
-        with mock.patch.object(e, "_take_control", side_effect=tracked_take):
-            conv_threads = [threading.Thread(target=run_req, args=(f"c{i}", p, 64)) for i, p in enumerate(convs)]
-            for th in conv_threads:
-                th.start()
-            # Wait until all 3 streaming conversations have produced output tokens and are time-slicing.
-            deadline = time.time() + 15.0
-            while time.time() < deadline:
-                streaming = sum(
-                    1 for s in e.slot_live
-                    if isinstance(s, dict) and s.get("prompt_tokens", 0) > 2048 and s.get("generated", 0) >= 1
-                )
-                if streaming >= 3:
-                    break
-                time.sleep(0.01)
-            self.assertGreaterEqual(
-                sum(1 for s in e.slot_live if isinstance(s, dict) and s.get("generated", 0) >= 1),
-                2,
-                e.slot_live,
-            )
-
-            t_cold = threading.Thread(target=run_req, args=("cold", cold_q, 32))
-            t_cold.start()
-            t_cold.join(30)
-            for th in conv_threads:
-                th.join(30)
-
-        self.assertEqual(errors, [])
-        self.assertFalse(t_cold.is_alive() or any(th.is_alive() for th in conv_threads))
-        for i in range(3):
-            self.assertEqual(replies[f"c{i}"], want_long)
-        self.assertEqual(replies["cold"], "ok, done.")
         self.assertIn(1, resume_plens, f"quantum resume did not register plen=1: {resume_plens}")
         log = self.log.read_text().splitlines()
         self.assertTrue(
-            any(x.startswith("YIELD ") for x in log),
+            any(x.startswith(f"YIELD {cold_slot} ") for x in log),
             f"long cold prefill did not yield to >2048-token streaming continuation: {log}",
         )
         self.assertFalse(any(e.slot_busy))

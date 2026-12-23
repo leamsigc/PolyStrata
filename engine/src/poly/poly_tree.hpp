@@ -4,6 +4,8 @@
 // Root is always DFS index 0 (the verified anchor token, depth 0, parent -1).
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::poly {
@@ -139,6 +141,183 @@ inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int3
         out_tree.ple_anc[b][2] = (dep >= 3) ? out_tree.anc[b][dep - 3] : (int8_t) (dep - 3);
     }
     out_tree.is_linear = (int8_t) is_lin;
+}
+
+/// Compact 448-byte GPU-resident pre-order DFS tree descriptor for B <= 16 speculative tree verify.
+struct alignas(16) PolyTreeSpec16 {
+    static constexpr int kMaxN = 16;
+
+    uint8_t  n;               ///< number of nodes in tree (1..16)
+    uint8_t  is_linear;       ///< 1 iff linear chain 0->1->...->n-1
+    uint8_t  max_branch_slot; ///< number of branching nodes assigned slots (0..7, <= floor((16-1)/2))
+    uint8_t  _pad[5];
+    int8_t   parent[16];      ///< parent DFS index (-1 for root 0; parent[b] < b for b > 0)
+    uint8_t  depth[16];       ///< depth from root 0 (0..15)
+    int8_t   branch_slot[16]; ///< >= 0 (0..6) iff node has >= 2 children (TGSM/SMEM GDN checkpoint slot), else -1
+    uint16_t mask[16];        ///< ancestor bitmask: bit a set iff a is ancestor of b or a == b
+    uint8_t  anc[16][16];     ///< anc[b][d] = DFS index at depth d on path root..b (0 <= d <= depth[b])
+    int8_t   gdn_anc[16][3];  ///< GDN conv4 lags 3, 2, 1 (<0: past[3+idx]; >=0: raw_qkv[idx])
+    int8_t   ple_anc[16][3];  ///< PLE conv4 dil=3 lags 9, 6, 3 (<0: hist[9+idx]; >=0: conv_in[idx])
+    uint8_t  _tail_pad[8];
+};
+static_assert(sizeof(PolyTreeSpec16) == 448, "PolyTreeSpec16 size mismatch");
+static_assert(offsetof(PolyTreeSpec16, n) == 0, "PolyTreeSpec16::n offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, is_linear) == 1, "PolyTreeSpec16::is_linear offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, max_branch_slot) == 2, "PolyTreeSpec16::max_branch_slot offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, _pad) == 3, "PolyTreeSpec16::_pad offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, parent) == 8, "PolyTreeSpec16::parent offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, depth) == 24, "PolyTreeSpec16::depth offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, branch_slot) == 40, "PolyTreeSpec16::branch_slot offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, mask) == 56, "PolyTreeSpec16::mask offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, anc) == 88, "PolyTreeSpec16::anc offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, gdn_anc) == 344, "PolyTreeSpec16::gdn_anc offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, ple_anc) == 392, "PolyTreeSpec16::ple_anc offset mismatch");
+static_assert(offsetof(PolyTreeSpec16, _tail_pad) == 440, "PolyTreeSpec16::_tail_pad offset mismatch");
+
+/// Discrete ICB-friendly Tree16 verification buckets and all-cached Apple10 initial latency ratios (relative to N=8).
+static constexpr int kTree16Buckets[5] = {4, 6, 8, 12, 16};
+static constexpr double kTree16InitScale[5] = {0.86, 0.93, 1.00, 1.07, 1.15};
+
+inline int tree16_bucket_index(int sz) noexcept {
+    for (int i = 0; i < 5; ++i) {
+        if (kTree16Buckets[i] == sz) return i;
+    }
+    return -1;
+}
+
+inline int poly_tree16_max_depth(const PolyTreeSpec16& ts, int t = PolyTreeSpec16::kMaxN) noexcept {
+    const int lim = std::min({t, (int) ts.n, PolyTreeSpec16::kMaxN});
+    int md = 0;
+    for (int b = 0; b < lim; ++b) {
+        const int d = (int) ts.depth[b];
+        if (d > md) md = d;
+    }
+    return md;
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline void fill_linear_poly_tree16(PolyTreeSpec16* out, int n) {
+    if (!out) return;
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+    out->n = (uint8_t) n;
+    out->is_linear = 1;
+    out->max_branch_slot = 0;
+    for (int i = 0; i < 5; ++i) out->_pad[i] = 0;
+    for (int i = 0; i < 8; ++i) out->_tail_pad[i] = 0;
+    for (int b = 0; b < 16; ++b) {
+        if (b >= n) {
+            out->parent[b] = (int8_t) -1;
+            out->depth[b] = (uint8_t) 0;
+            out->branch_slot[b] = (int8_t) -1;
+            out->mask[b] = 0u;
+            for (int d = 0; d < 16; ++d) out->anc[b][d] = 0;
+            for (int k = 0; k < 3; ++k) out->gdn_anc[b][k] = (int8_t) -1;
+            for (int k = 0; k < 3; ++k) out->ple_anc[b][k] = (int8_t) -1;
+            continue;
+        }
+        out->parent[b] = (b == 0) ? (int8_t) -1 : (int8_t) (b - 1);
+        out->depth[b] = (uint8_t) b;
+        out->branch_slot[b] = (int8_t) -1;
+        out->mask[b] = (uint16_t) ((1u << (b + 1)) - 1u);
+        for (int d = 0; d < 16; ++d) out->anc[b][d] = (d <= b) ? (uint8_t) d : (uint8_t) 0;
+        out->gdn_anc[b][0] = (int8_t) (b - 3);
+        out->gdn_anc[b][1] = (int8_t) (b - 2);
+        out->gdn_anc[b][2] = (int8_t) (b - 1);
+        out->ple_anc[b][0] = (int8_t) (b - 9);
+        out->ple_anc[b][1] = (int8_t) (b - 6);
+        out->ple_anc[b][2] = (int8_t) (b - 3);
+    }
+}
+
+/// Renumber any connected rooted tree of `n` nodes (1..16, root 0 with `raw_parent[0] == -1`)
+/// into canonical spine-first pre-order DFS order, populating `out` and optional `old_to_new` / `new_to_old`.
+inline void rebuild_poly_tree16_dfs(const int8_t* raw_parent, int n, PolyTreeSpec16* out,
+                                    int* old_to_new = nullptr, int* new_to_old = nullptr) {
+    if (!out || !raw_parent) return;
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+
+    int ch[16][16] = {};
+    int ch_cnt[16] = {};
+    for (int r = 1; r < n; ++r) {
+        const int p = (int) raw_parent[r];
+        if (p >= 0 && p < n && p != r) ch[p][ch_cnt[p]++] = r;
+    }
+
+    int stk[16] = {};
+    int dfs_to_raw[16] = {};
+    int raw_to_dfs[16] = {};
+    bool visited[16] = {};
+    for (int i = 0; i < 16; ++i) raw_to_dfs[i] = -1;
+    int top = 0, n_dfs = 0;
+    stk[top++] = 0;
+    visited[0] = true;
+    while (top > 0) {
+        const int r = stk[--top];
+        raw_to_dfs[r] = n_dfs;
+        dfs_to_raw[n_dfs] = r;
+        ++n_dfs;
+        for (int i = ch_cnt[r] - 1; i >= 0; --i) {
+            const int c = ch[r][i];
+            if (!visited[c]) {
+                visited[c] = true;
+                stk[top++] = c;
+            }
+        }
+    }
+
+    if (old_to_new) {
+        for (int r = 0; r < n; ++r) old_to_new[r] = raw_to_dfs[r];
+    }
+    if (new_to_old) {
+        for (int b = 0; b < n_dfs; ++b) new_to_old[b] = dfs_to_raw[b];
+    }
+
+    out->n = (uint8_t) n_dfs;
+    for (int i = 0; i < 5; ++i) out->_pad[i] = 0;
+    for (int i = 0; i < 8; ++i) out->_tail_pad[i] = 0;
+    int next_bslot = 0;
+    int is_lin = 1;
+    for (int b = 0; b < 16; ++b) {
+        if (b >= n_dfs) {
+            out->parent[b] = (int8_t) -1;
+            out->depth[b] = (uint8_t) 0;
+            out->branch_slot[b] = (int8_t) -1;
+            out->mask[b] = 0u;
+            for (int d = 0; d < 16; ++d) out->anc[b][d] = 0;
+            for (int k = 0; k < 3; ++k) out->gdn_anc[b][k] = (int8_t) -1;
+            for (int k = 0; k < 3; ++k) out->ple_anc[b][k] = (int8_t) -1;
+            continue;
+        }
+        const int r = dfs_to_raw[b];
+        const int8_t par = (b == 0) ? (int8_t) -1 : (int8_t) raw_to_dfs[(int) raw_parent[r]];
+        const int dep = (b == 0) ? 0 : ((int) out->depth[(int) par] + 1);
+        out->parent[b] = par;
+        out->depth[b] = (uint8_t) dep;
+        if (b > 0 && (int) par != b - 1) is_lin = 0;
+        out->branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+        if (b == 0) {
+            out->mask[0] = 1u;
+            out->anc[0][0] = 0;
+            for (int d = 1; d < 16; ++d) out->anc[0][d] = 0;
+        } else {
+            out->mask[b] = (uint16_t) (out->mask[(int) par] | (1u << b));
+            for (int d = 0; d < dep; ++d) out->anc[b][d] = out->anc[(int) par][d];
+            out->anc[b][dep] = (uint8_t) b;
+            for (int d = dep + 1; d < 16; ++d) out->anc[b][d] = 0;
+        }
+        out->gdn_anc[b][0] = (dep >= 3) ? (int8_t) out->anc[b][dep - 3] : (int8_t) (dep - 3);
+        out->gdn_anc[b][1] = (dep >= 2) ? (int8_t) out->anc[b][dep - 2] : (int8_t) (dep - 2);
+        out->gdn_anc[b][2] = (dep >= 1) ? (int8_t) out->anc[b][dep - 1] : (int8_t) (dep - 1);
+        out->ple_anc[b][0] = (dep >= 9) ? (int8_t) out->anc[b][dep - 9] : (int8_t) (dep - 9);
+        out->ple_anc[b][1] = (dep >= 6) ? (int8_t) out->anc[b][dep - 6] : (int8_t) (dep - 6);
+        out->ple_anc[b][2] = (dep >= 3) ? (int8_t) out->anc[b][dep - 3] : (int8_t) (dep - 3);
+    }
+    out->is_linear = (uint8_t) is_lin;
+    out->max_branch_slot = (uint8_t) next_bslot;
 }
 
 }  // namespace strata::poly

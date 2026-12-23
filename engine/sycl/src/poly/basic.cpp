@@ -432,35 +432,25 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
         const Cu c{it};
         const float* xr = x + size_t(c.bx()) * x_stride;
         float* yr = y + size_t(c.bx()) * dim;
-        // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
-        float scale = 1.0f;
-        if (eps >= 0.0f) {
-            float ss = 0.0f;
-            for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
-            ss = block_sum(ss, part, it, c.dx());
-            scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
-        }
+        float ss = 0.0f;
+        for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
+        ss = block_sum(ss, part, it, c.dx());
+        const float scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
         const int tok = c.bx() / heads;
         const float own = float((at ? *at : p0) + tok);
-        const bool norm_pair = n_rot < 0;
-        const int rot = norm_pair ? -n_rot : n_rot;
-        const int half = rot / 2;
+        const int half = n_rot / 2;
         for (int i = c.tx(); i < dim; i += c.dx()) {
-            if (i >= rot) {
+            if (i >= n_rot) {
                 yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
                 continue;
             }
-            const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
-            const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
-            const int i0 = norm_pair ? (2 * j) : j;
-            const int i1 = norm_pair ? (2 * j + 1) : (j + half);
+            const int j = i < half ? i : i - half;
             const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
             const float turn = p * sycl::pow(theta_scale, float(j));
             const float theta = freq ? turn / freq[j] : turn;
-            const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
-            const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
-            yr[i] = first ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta)
-                          : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
+            const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+            const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+            yr[i] = i < half ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta) : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
         }
     });
 }
@@ -488,7 +478,7 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             for (int i = c.tx(); i < n; i += c.dx()) {
                 const float v = x[i];
                 if (v == m) best = sycl::min(best, i);
-                if (v > m - 20.0f) sum += sycl::exp(v - m);
+                if (v - m > -20.0f) sum += sycl::exp(v - m);
             }
             for (int o = WARP / 2; o > 0; o >>= 1) best = sycl::min(best, shfl_xor(best, o));
             if ((c.tx() & 31) == 0) first[c.tx() >> 5] = best;

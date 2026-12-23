@@ -59,6 +59,13 @@ public:
     bool mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
              const float* x, float* y, int n, void* stream);
 
+    /// Computes BF16 router GEMM y_router = x * W_router^T while fusing the 1-row BF16 shared-expert
+    /// gate dot product y_shgate[t] = dot(x[t], w_shgate_bf16) into the f32->bf16 activation conversion pass.
+    /// Returns false without modifying outputs if unsupported or unaligned.
+    bool mul_bf16_with_shgate(void* blas, const void* w_router, int n_in, int n_out,
+                              const void* w_shgate_bf16, const float* x,
+                              float* y_router, float* y_shgate, int n, void* stream);
+
     /// Computes y1 = s1 * (x * W1^T) and y2 = s2 * (x * W2^T), converting/quantizing `x` once.
     /// Returns false without modifying `y1`/`y2` if either matrix is ineligible or VRAM headroom is insufficient.
     bool mul_pair(void* blas,

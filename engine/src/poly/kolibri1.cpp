@@ -582,6 +582,7 @@ void Kolibri1::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
         if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
             (n_embd_ % 32) == 0) {
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         } else

@@ -27,23 +27,25 @@ namespace {
 std::atomic<int> g_hip_i8_k128_override{-1};
 
 int hip_i8_k128_arch() {
-    static int arch[64] = {};
+    static std::atomic<int> arch[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 3;
     }
-    if (arch[dev] == 0) {
+    int cached = arch[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return 3;
         }
-        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) arch[dev] = 2;
-        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) arch[dev] = 1;
-        else arch[dev] = 3;
+        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) cached = 2;
+        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) cached = 1;
+        else cached = 3;
+        arch[dev].store(cached, std::memory_order_relaxed);
     }
-    return arch[dev];
+    return cached;
 }
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -593,6 +595,7 @@ bool launch_k128_type(cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t
     }
     const long long ch = (max_rows + 16 * nj - 1) / (16 * nj);
     const long long gy = (long long) n_mats * ch;
+    if (ch <= 0 || ch > 65535) return false;
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per) {
@@ -918,6 +921,9 @@ bool hip_i8_k128_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int
         if (K <= 0 || (K & 31) != 0) return false;
     } else if (ty == 11 || ty == 12 || ty == 13 || ty == 14) {
         if (K <= 0 || (K & 255) != 0) return false;
+        if ((ty == 12 || ty == 13) &&
+            ((reinterpret_cast<uintptr_t>(W) & 15u) != 0u || (at == nullptr && (mat_bytes & 15u) != 0u)))
+            return false;
     } else {
         return false;
     }
@@ -957,6 +963,7 @@ bool hip_gr_up_gate_mean_k128(int ty, const void* W_up, int n_embd, int hc, int 
                               int rows, void* stream) {
     if (!hip_i8_k128_enabled() || !W_up || !lo_xq || !gr_xn || !out_mixed) return false;
     if (hc != 4 || hc_lr != 256 || n_embd <= 0 || rows <= 0) return false;
+    if ((ty == 12 || ty == 13) && (reinterpret_cast<uintptr_t>(W_up) & 15u) != 0u) return false;
     const uint8_t* X = static_cast<const uint8_t*>(lo_xq);
     const float* XD = reinterpret_cast<const float*>(X + (size_t) rows * 256u);
     const float* XS = XD + (size_t) rows * 8u;

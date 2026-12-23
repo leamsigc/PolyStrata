@@ -10,6 +10,7 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "guesses.hpp"
 #include "basinkv_paged.hpp"
 #include "runtime.hpp"
 #include "inkling2_bell_test.hpp"
@@ -46,6 +47,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -55,6 +57,75 @@ namespace strata::poly {
 struct DraftHeadTestAccess {
     static bool indexed(const Qwen4& engine) {
         return engine.mtp_dvocab_ && !engine.mtp_head_sub_ && !engine.mtp_head_q4_;
+    }
+};
+
+struct Qwen4RoVerifyTestAccess {
+    static bool ro_verify_supported(const Qwen4& e) { return e.ro_verify_supported(); }
+    static bool ro_verify_active(const Qwen4& e, int t) { return e.ro_verify_active(t); }
+    static bool has_d_gdn_ro(const Qwen4& e) { return e.d_gdn_ro_ != nullptr; }
+    static bool all_cached(const Qwen4& e) { return e.all_cached(); }
+    static int snap_places(const Qwen4& e) { return e.snap_places_; }
+    static size_t forced_ro_reserve_margin(const Qwen4& e) {
+        const size_t res_bytes = e.reserve_mib_ > 0 ? (size_t(e.reserve_mib_) << 20) : 0u;
+        return std::max<size_t>(size_t(128) << 20, res_bytes) + e.post_cache_vram_breakdown().total();
+    }
+    static bool batch_df2_allowed() { return poly_batch_df2_enabled() || Qwen4::hybrid_df2_enabled(); }
+    static bool commit_ro_verify_rejects_invalid_bound(Qwen4& e) {
+        const int saved = e.bound_;
+        e.bound_ = e.sequences();
+        bool threw = false;
+        try {
+            e.commit_ro_verify(1);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        e.bound_ = saved;
+        return threw;
+    }
+#if !defined(STRATA_GPU_SYCL)
+    static bool tree_verify_supported(const Qwen4& e) { return e.tree_verify_supported(); }
+    static bool tree_verify_active(const Qwen4& e, int t) { return e.tree_verify_active(t); }
+    static bool has_d_tree(const Qwen4& e) { return e.d_tree_ != nullptr; }
+    static bool has_df2(const Qwen4& e) { return e.df2_ != nullptr; }
+    static bool df2_tree_mode(const Qwen4& e) { return e.df2_ != nullptr && e.df2_->tree_mode(); }
+    static bool commit_ro_verify_tree_rejects_invalid_bound(Qwen4& e, const PolyCommitPath& path) {
+        const int saved = e.bound_;
+        e.bound_ = e.sequences();
+        bool threw = false;
+        try {
+            e.commit_ro_verify_tree(1, path);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        e.bound_ = saved;
+        return threw;
+    }
+#endif
+};
+
+struct MultiSeqBindTestAccess {
+    static void drop_all_recordings(Engine& engine) {
+        engine.drop_all_recordings();
+    }
+    static bool ro_verify_supported(const Engine& engine) {
+        return engine.ro_verify_supported();
+    }
+    static bool ro_verify_active(const Engine& engine, int t) {
+        return engine.ro_verify_active(t);
+    }
+    static bool full_window_passes_cleared(const Engine& engine) {
+        if (!engine.full_window_passes_.empty()) return false;
+        for (const Engine::Seq& q : engine.seqs_) {
+            if (!q.full_window_passes.empty()) return false;
+        }
+        return true;
+    }
+    static void set_prefetched_il(Qwen4& q4, int il) {
+        q4.prefetched_il_ = il;
+    }
+    static int prefetched_il(const Qwen4& q4) {
+        return q4.prefetched_il_;
     }
 };
 
@@ -805,6 +876,73 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_instant_sam15_policy() {
+        using E = Engine;
+        // parse_instant_sam15_env: strict {1, 2} with optional ASCII whitespace; all else fails closed to 0.
+        if (E::parse_instant_sam15_env(nullptr) != 0) return false;
+        if (E::parse_instant_sam15_env("") != 0) return false;
+        if (E::parse_instant_sam15_env("   \t\r\n") != 0) return false;
+        if (E::parse_instant_sam15_env("0") != 0) return false;
+        if (E::parse_instant_sam15_env("1") != 1) return false;
+        if (E::parse_instant_sam15_env("2") != 2) return false;
+        if (E::parse_instant_sam15_env(" 1 ") != 1) return false;
+        if (E::parse_instant_sam15_env("\t2\n") != 2) return false;
+        if (E::parse_instant_sam15_env("\r 1\t\n") != 1) return false;
+        if (E::parse_instant_sam15_env("-1") != 0) return false;
+        if (E::parse_instant_sam15_env("3") != 0) return false;
+        if (E::parse_instant_sam15_env("10") != 0) return false;
+        if (E::parse_instant_sam15_env("1a") != 0) return false;
+        if (E::parse_instant_sam15_env("1abc") != 0) return false;
+        if (E::parse_instant_sam15_env("true") != 0) return false;
+        if (E::parse_instant_sam15_env("abc") != 0) return false;
+
+        // Greedy (temperature <= 0): always permitted regardless of mode or cache/arch state.
+        for (float temp : {0.0f, -0.1f}) {
+            for (int mode : {0, 1, 2, -1}) {
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                    return false;
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/true))
+                    return false;
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
+                    return false;
+            }
+        }
+
+        // Sampled decode (temperature > 0 or NaN):
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (float temp : {0.6f, qnan}) {
+            // Mode 0 (default): always false even when all-cached and non-pre-SM80.
+            if (E::should_allow_instant_sam15(/*mode=*/0, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            // Mode 1 (opt-in all-cached non-pre-SM80): true iff cached >= total > 0 && !pre_sm80.
+            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10500, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/false))
+                return false;
+            // Mode 2 (opt-in unconditional): always true even on partial VRAM, pre-SM80, or total == 0.
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
+                return false;
+            // Invalid modes fail closed to false.
+            for (int bad_mode : {-1, 3}) {
+                if (E::should_allow_instant_sam15(bad_mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     static bool check_all_cached_resize_preserves_cache(Engine& e, int32_t tok) {
         if (!e.all_cached()) return false;
         e.reset();
@@ -1118,8 +1256,45 @@ int main() {
     {
         Options o;
         expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv &&
-               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f,
-               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off");
+               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f &&
+               o.dflash2_conf_cut == -2.f,
+               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off, dflash2_conf_cut=-2");
+        {
+            bool valid = false;
+            expect(parse_df2_conf_cut_env(nullptr, &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("off", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("0", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("auto", &valid) == -1.f && valid &&
+                   parse_df2_conf_cut_env("ON", &valid) == -1.f && valid &&
+                   std::fabs(parse_df2_conf_cut_env("0.55", &valid) - 0.55f) < 1e-6f && valid &&
+                   parse_df2_conf_cut_env("-0.1", &valid) == 0.f && !valid &&
+                   parse_df2_conf_cut_env("1.5", &valid) == 0.f && !valid &&
+                   parse_df2_conf_cut_env("invalid", &valid) == 0.f && !valid,
+                   "parse_df2_conf_cut_env handles default-off, auto, float, and invalid values");
+            expect(std::fabs(resolve_df2_conf_cut_auto(10, false) - 0.55f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f &&
+                   resolve_df2_conf_cut_auto(64, true) == 0.f &&
+                   resolve_df2_conf_cut_auto(0, true) == 0.f,
+                   "resolve_df2_conf_cut_auto maps partial-cache and GPU core tiers cleanly");
+            Qwen4 eng;
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", nullptr);
+                expect(eng.effective_dflash2_conf_cut() == 0.f,
+                       "effective_dflash2_conf_cut defaults OFF when CLI and env are unset");
+            }
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", "0.50");
+                expect(std::fabs(eng.effective_dflash2_conf_cut() - 0.50f) < 1e-6f,
+                       "effective_dflash2_conf_cut honors STRATA_POLY_DF2_CONF_CUT float");
+            }
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", "bad_val");
+                expect(eng.effective_dflash2_conf_cut() == 0.f,
+                       "effective_dflash2_conf_cut fails closed to 0.f on invalid env");
+            }
+        }
         bool ok = true;
         try {
             check_options_abi(o, "poly_regression_test");
@@ -5915,6 +6090,8 @@ int main() {
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
         expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
+        expect(StageNextTestAccess::check_instant_sam15_policy(),
+               "poly: STRATA_POLY_INSTANT_SAM15 parses mode and gates sampled instant SAM M=15 burst");
     }
 
     // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:
@@ -5967,7 +6144,8 @@ int main() {
     }
 
     // 22. Qwen4 unsplit GDN state_: save_state()/load_state(), read() 2048-token checkpoint (save_run/save_slots),
-    //     upstream wire-compatible state_format_tag(), and STRATA_POLY_GDN_RO_VERIFY=1/0 speculative parity across 3 GDN layers.
+    //     upstream wire-compatible state_bytes()/raw_state_bytes()/row_format_tag(), and STRATA_POLY_GDN_RO_VERIFY=1/0
+    //     speculative parity across 3 GDN layers.
     {
         constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
         constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
@@ -6101,7 +6279,16 @@ int main() {
                 o.kv_grow = false;
                 o.kv_format = KvFmt::kQ8_0;
                 auto eng = Engine::open(o);
-                const bool tag_ok = eng->state_bytes() > 0;
+                constexpr size_t kPleHist = (size_t) (kPleConvK - 1) * kPleNgram;
+                constexpr size_t kExpectedRecFloats =
+                    size_t(3) * (size_t(3) * kConvDim + (size_t) kVHeads * kSDim * kSDim) + kPleHist * kHcDim;
+                constexpr size_t kExpectedStateFloats = kExpectedRecFloats + kHcDim;  // +1 draft_h_floats() for kNextn=1
+                constexpr size_t kExpectedExtraBytes =
+                    (size_t) (kPleNgram - 1) * sizeof(int32_t) + size_t(4 - 1) * kIdxDim * sizeof(float);
+                constexpr size_t kExpectedStateBytes = kExpectedStateFloats * sizeof(float) + kExpectedExtraBytes;
+                const bool layout_ok = eng->state_bytes() == kExpectedStateBytes &&
+                                       eng->raw_state_bytes() == kExpectedStateBytes &&
+                                       eng->row_format_tag().empty();
 
                 std::vector<uint8_t> ckpt_state(eng->state_bytes(), 0);
                 std::vector<uint8_t> ckpt_rows((size_t) kCkpt * eng->row_bytes(), 0);
@@ -6186,13 +6373,17 @@ int main() {
                 for (int v = 0; v < eng->n_vocab(); ++v)
                     mid_md = std::max(mid_md, std::fabs((double) eng->logits()[v] - (double) ref_post_mid_logits[(size_t) v]));
 
-                ok = tag_ok && read_ok && suffix_ok && ckpt_toks == ref_toks && mid_toks == post_mid_toks &&
+                ok = layout_ok && read_ok && suffix_ok && ckpt_toks == ref_toks && mid_toks == post_mid_toks &&
                      std::isfinite(ckpt_md) && ckpt_md < 1e-3 && std::isfinite(mid_md) && mid_md < 1e-4 &&
                      cudaGetLastError() == cudaSuccess;
                 if (!ok) {
-                    std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) failed: tag=%d read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
-                                 label, tag_ok ? 1 : 0, read_ok ? 1 : 0, suffix_ok ? 1 : 0,
-                                 ckpt_toks == ref_toks ? 1 : 0, mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
+                    std::fprintf(stderr,
+                                 "  Qwen4 unsplit GDN ckpt (%s) failed: layout=%d (state=%zu raw=%zu exp=%zu tag='%s') "
+                                 "read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
+                                 label, layout_ok ? 1 : 0, eng->state_bytes(), eng->raw_state_bytes(),
+                                 kExpectedStateBytes, eng->row_format_tag().c_str(), read_ok ? 1 : 0,
+                                 suffix_ok ? 1 : 0, ckpt_toks == ref_toks ? 1 : 0,
+                                 mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) threw: %s\n", label, e.what());
@@ -6358,6 +6549,1056 @@ int main() {
             expect(all_ok, graphs ? "poly: run()->draft_input() h_r_ sync matches AR (graphs=true)"
                                   : "poly: run()->draft_input() h_r_ sync matches AR (graphs=false)");
         }
+    }
+
+    // 24. Multi-sequence Solo bind() + RO-GDN verify isolation + drop_all_recordings() full_window_passes_ safety:
+    //     Verify that with batch >= 2 on Qwen4 (s_dim=128), switching bind(0) <-> bind(1) across window() + keep()
+    //     preserves exact per-sequence recurrent state and logits vs single-seq baseline in default (post-cache RO ON),
+    //     explicit STRATA_POLY_GDN_RO_VERIFY=1, and rollback STRATA_POLY_GDN_RO_VERIFY=0 modes (exercising per-seq
+    //     d_gdn_ro_ in commit_ro_verify()), resets singleton prefetch state on_bind(), and survives
+    //     drop_all_recordings() followed by another window() + keep().
+    {
+        const fs::path q4_ms_path = tmp.path / "qwen4_multiseq_bind_ro.gguf";
+        write_synthetic_qwen4_s128(q4_ms_path);
+
+        const std::vector<int32_t> p0 = {3, 11, 29, 47, 5, 19};
+        const std::vector<int32_t> p1 = {41, 7, 53, 13, 61, 23};
+        const int32_t win0[3][4] = {
+            {9, 21, 35, 49},
+            {15, 27, 43, 57},
+            {2, 18, 34, 50},
+        };
+        const int keep0[3] = {1, 2, 3};
+        const int32_t win1[3][4] = {
+            {44, 12, 58, 6},
+            {31, 55, 8, 24},
+            {60, 14, 38, 4},
+        };
+        const int keep1[3] = {2, 3, 1};
+        const int32_t probe0 = 23;
+        const int32_t probe1 = 17;
+        const int32_t win0_post[4] = {25, 39, 51, 10};
+        const int32_t win1_post[4] = {48, 22, 36, 1};
+        const int32_t probe0_post = 31;
+        const int32_t probe1_post = 59;
+
+        auto make_opts = [&](int batch, bool graphs) {
+            Options o;
+            o.model = q4_ms_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.window = 4;
+            o.threads = 2;
+            o.batch = batch;
+            o.draft = false;
+            o.graphs = graphs;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            return o;
+        };
+
+        auto max_f32_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            if (a.size() != b.size() || a.empty()) return INFINITY;
+            double md = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+                md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            }
+            return md;
+        };
+
+        auto max_state_diff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+            if (a.size() != b.size() || a.empty() || (a.size() % sizeof(float)) != 0) return INFINITY;
+            const size_t nf = a.size() / sizeof(float);
+            double md = 0.0;
+            for (size_t i = 0; i < nf; ++i) {
+                float fa = 0.f, fb = 0.f;
+                std::memcpy(&fa, a.data() + i * sizeof(float), sizeof(float));
+                std::memcpy(&fb, b.data() + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(fa) || !std::isfinite(fb)) return INFINITY;
+                md = std::max(md, std::fabs((double) fa - (double) fb));
+            }
+            return md;
+        };
+
+        struct SeqRef {
+            std::vector<uint8_t> state;
+            std::vector<float> logits;
+            std::vector<uint8_t> post_state;
+            std::vector<float> post_logits;
+        };
+
+        SeqRef ref0, ref1;
+        bool refs_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+            auto ref = Engine::open(make_opts(0, false));
+            const int V = ref->n_vocab();
+            auto run_ref = [&](const std::vector<int32_t>& prompt, const int32_t wins[3][4], const int keeps[3],
+                               int32_t probe, const int32_t post_win[4], int post_keep, int32_t post_probe) -> SeqRef {
+                SeqRef out;
+                ref->bind(0);
+                ref->reset();
+                ref->eval(prompt.data(), (int) prompt.size(), false);
+                for (int r = 0; r < 3; ++r) {
+                    ref->window(wins[r], 4);
+                    ref->keep(keeps[r]);
+                }
+                out.state.resize(ref->state_bytes());
+                ref->save_state(out.state.data());
+                ref->eval(&probe, 1, true);
+                out.logits.assign(ref->logits(), ref->logits() + V);
+                ref->window(post_win, 4);
+                ref->keep(post_keep);
+                out.post_state.resize(ref->state_bytes());
+                ref->save_state(out.post_state.data());
+                ref->eval(&post_probe, 1, true);
+                out.post_logits.assign(ref->logits(), ref->logits() + V);
+                return out;
+            };
+            ref0 = run_ref(p0, win0, keep0, probe0, win0_post, 2, probe0_post);
+            ref1 = run_ref(p1, win1, keep1, probe1, win1_post, 3, probe1_post);
+            const double logit_sep = max_f32_diff(ref0.logits, ref1.logits);
+            const double state_sep = max_state_diff(ref0.state, ref1.state);
+            refs_ok = std::isfinite(logit_sep) && logit_sep > 1e-2 && std::isfinite(state_sep) && state_sep > 1e-2 &&
+                      cudaGetLastError() == cudaSuccess;
+            if (!refs_ok) {
+                std::fprintf(stderr, "  qwen4 multiseq bind ref sep too small: logit=%g state=%g\n",
+                             logit_sep, state_sep);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  qwen4 multiseq bind ref threw: %s\n", e.what());
+        }
+
+        auto run_multiseq_case = [&](const char* ro_env, const char* label) {
+            bool ok = false;
+            try {
+                ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+                ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", ro_env);
+                auto eng = Engine::open(make_opts(2, true));
+                const int V = eng->n_vocab();
+                const bool ro_off = (ro_env != nullptr && ro_env[0] == '0');
+                const bool ro_sup = MultiSeqBindTestAccess::ro_verify_supported(*eng);
+                const bool ro_act = MultiSeqBindTestAccess::ro_verify_active(*eng, 4);
+#if defined(STRATA_GPU_METAL)
+                const bool ro_explicit = (ro_env != nullptr && ro_env[0] == '1');
+                const bool ro_gate_ok = ro_explicit ? (ro_sup && ro_act) : (ro_off ? (!ro_sup && !ro_act) : true);
+#else
+                const bool ro_gate_ok = ro_off ? (!ro_sup && !ro_act) : (ro_sup && ro_act);
+#endif
+                bool bind_hook_ok = true;
+                if (auto* q4 = dynamic_cast<Qwen4*>(eng.get())) {
+                    eng->bind(0);
+                    MultiSeqBindTestAccess::set_prefetched_il(*q4, 1);
+                    eng->bind(1);
+                    bind_hook_ok = (MultiSeqBindTestAccess::prefetched_il(*q4) == -1);
+                }
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(p0.data(), (int) p0.size(), false);
+
+                eng->bind(1);
+                eng->reset();
+                eng->eval(p1.data(), (int) p1.size(), false);
+
+                for (int r = 0; r < 3; ++r) {
+                    eng->bind(0);
+                    eng->window(win0[r], 4);
+                    eng->keep(keep0[r]);
+
+                    eng->bind(1);
+                    eng->window(win1[r], 4);
+                    eng->keep(keep1[r]);
+                }
+
+                eng->bind(0);
+                std::vector<uint8_t> st0(eng->state_bytes());
+                eng->save_state(st0.data());
+                eng->eval(&probe0, 1, true);
+                std::vector<float> lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                std::vector<uint8_t> st1(eng->state_bytes());
+                eng->save_state(st1.data());
+                eng->eval(&probe1, 1, true);
+                std::vector<float> lg1(eng->logits(), eng->logits() + V);
+
+                // Drop all recordings while bound_ == 1 and seq 0 is parked, then replay window() + keep() on both.
+                MultiSeqBindTestAccess::drop_all_recordings(*eng);
+#if !defined(STRATA_GPU_METAL)
+                const bool dropped_ok = MultiSeqBindTestAccess::full_window_passes_cleared(*eng);
+#else
+                const bool dropped_ok = true;
+#endif
+                eng->bind(0);
+                eng->window(win0_post, 4);
+                eng->keep(2);
+                std::vector<uint8_t> post_st0(eng->state_bytes());
+                eng->save_state(post_st0.data());
+                eng->eval(&probe0_post, 1, true);
+                std::vector<float> post_lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                eng->window(win1_post, 4);
+                eng->keep(3);
+                std::vector<uint8_t> post_st1(eng->state_bytes());
+                eng->save_state(post_st1.data());
+                eng->eval(&probe1_post, 1, true);
+                std::vector<float> post_lg1(eng->logits(), eng->logits() + V);
+
+                const double sd0 = max_state_diff(st0, ref0.state);
+                const double ld0 = max_f32_diff(lg0, ref0.logits);
+                const double sd1 = max_state_diff(st1, ref1.state);
+                const double ld1 = max_f32_diff(lg1, ref1.logits);
+                const double psd0 = max_state_diff(post_st0, ref0.post_state);
+                const double pld0 = max_f32_diff(post_lg0, ref0.post_logits);
+                const double psd1 = max_state_diff(post_st1, ref1.post_state);
+                const double pld1 = max_f32_diff(post_lg1, ref1.post_logits);
+
+                ok = refs_ok && ro_gate_ok && bind_hook_ok && dropped_ok && eng->sequences() == 3 &&
+                     sd0 < 1e-3 && ld0 < 1e-3 && sd1 < 1e-3 && ld1 < 1e-3 &&
+                     psd0 < 1e-3 && pld0 < 1e-3 && psd1 < 1e-3 && pld1 < 1e-3 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  %s failed: refs=%d ro_gate=%d(sup=%d,act=%d) bind=%d drop=%d "
+                                 "s0=(%g,%g) s1=(%g,%g) post0=(%g,%g) post1=(%g,%g)\n",
+                                 label, (int) refs_ok, (int) ro_gate_ok, (int) ro_sup, (int) ro_act,
+                                 (int) bind_hook_ok, (int) dropped_ok, sd0, ld0, sd1, ld1, psd0, pld0, psd1, pld1);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  %s threw: %s\n", label, e.what());
+            }
+            expect(ok, label);
+        };
+
+        run_multiseq_case(nullptr, "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (default)");
+        run_multiseq_case("1", "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (STRATA_POLY_GDN_RO_VERIFY=1)");
+        run_multiseq_case("0", "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (STRATA_POLY_GDN_RO_VERIFY=0)");
+    }
+
+    // 25. Qwen4 --batch > 0 Post-Cache Multi-Seq Read-Only GDN Verify + Tree Verify:
+    //     (a) Solo (bound_ == 0) window() + keep() parity with RO verify active vs STRATA_POLY_GDN_RO_VERIFY=0 (< 1e-4);
+    //     (b) Interleaved multi-slot RO verify isolation: bind(0) -> bind(1) -> step({0,1}) -> bind(0) RO window+keep ->
+    //         bind(1) RO window+keep -> verify BOTH seq 0 & seq 1 have ro_verify_active() == true, match single-seq
+    //         references (< 1e-4), and commit_ro_verify() rejects invalid out-of-range bound_;
+    //     (c) Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) skips RO verify on all slots by
+    //         default (0 experts evicted, baseline snap_places_ preserved) and honors STRATA_POLY_GDN_RO_VERIFY=1 force
+    //         when headroom clears reserve_mib_ + post_cache_vram_breakdown();
+    //     (d) Tree verify (tree_verify_supported / tree_verify_active on bound_==0 & bound_==1 / df2->tree_mode sync +
+    //         branching window(tree) + keep(path) with per-seq KV compaction + zero-thrash draft_batch_df2() round-trip
+    //         + !all_cached() skip and tree_mode cleanup).
+    {
+        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+        constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 512, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 256, kFfSh = 256;
+        constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+        constexpr uint32_t kSDim = 128, kKHeads = 1, kVHeads = 2, kDInner = 256, kConv = 4;
+        constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+        constexpr uint32_t kIdxHeads = 2, kIdxDim = 128, kIdxTopK = 64;
+        constexpr uint32_t kPleNgram = 3, kPlePerGram = 2, kPleConvK = 4, kPleHeadDim = 128, kPleRows = 64;
+
+        const fs::path q4_batch_ro_path = tmp.path / "qwen4_batch_solo_ro.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 1u, 1u, 0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u, 0u, 4u, 0u});
+            m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+            m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+            m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+            m.add_u32_arr("qwen4exp.ple.layers", {3u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 9800;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 3) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.2f);
+                    m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                    m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                    m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                    m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+                }
+                if (il < 3) {
+                    m.add_q8_0_tensor(p + "attn_qkv_gate.weight", {kEmbd, kConvDim + kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta_alpha.weight", {kEmbd, 2 * kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.15f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.4f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.02f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.write(q4_batch_ro_path);
+        }
+
+        auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size() || a.empty()) return std::numeric_limits<double>::infinity();
+            double md = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
+                md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            }
+            return md;
+        };
+
+        auto run_single_seq_ref = [&](const std::vector<int32_t>& toks) {
+            ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", "0");
+            Options o;
+            o.model = q4_batch_ro_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.window = 8;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.kv_format = KvFmt::kQ8_0;
+            o.batch = 0;
+            auto eng = Engine::open(o);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                eng->eval(&toks[i], 1, i + 1 == toks.size());
+            }
+            return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+        };
+
+        // 25a. Solo (bound_ == 0) window() + keep() parity under --batch 2: RO verify ON vs STRATA_POLY_GDN_RO_VERIFY=0
+        {
+            bool ok = false;
+            try {
+                const std::vector<int32_t> pfx = {5, 17, 43, 91};
+                const int32_t w1[5] = {11, 23, 37, 53, 71};
+                const int32_t w2[4] = {19, 41, 67, 89};
+                const int32_t tail = 101;
+                auto run_solo_batch2 = [&](const char* ro_env, bool expect_ro_active, std::vector<float>& out) {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", ro_env);
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = true;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (!q4) return false;
+                    eng->bind(0);
+                    const bool sup_ok = Qwen4RoVerifyTestAccess::ro_verify_supported(*q4) == expect_ro_active;
+                    const bool act_ok = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5) == expect_ro_active;
+                    eng->eval(pfx.data(), (int) pfx.size(), true);
+                    eng->window(w1, 5);
+                    eng->keep(3);
+                    eng->window(w2, 4);
+                    eng->keep(2);
+                    eng->eval(&tail, 1, true);
+                    out.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    return sup_ok && act_ok && cudaGetLastError() == cudaSuccess;
+                };
+#if defined(STRATA_GPU_METAL)
+                const char* default_ro_env = "1";
+#else
+                const char* default_ro_env = nullptr;
+#endif
+                std::vector<float> lg_on, lg_off;
+                const bool on_ok = run_solo_batch2(default_ro_env, true, lg_on);
+                const bool off_ok = run_solo_batch2("0", false, lg_off);
+                const double md = max_abs_diff(lg_on, lg_off);
+                ok = on_ok && off_ok && md < 1e-4;
+                if (!ok) {
+                    std::fprintf(stderr, "  Qwen4 --batch 2 solo RO verify parity failed: on=%d off=%d md=%g\n",
+                                 (int) on_ok, (int) off_ok, md);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 --batch 2 solo RO verify parity threw: %s\n", e.what());
+            }
+            expect(ok, "Qwen4 --batch 2: solo bound_==0 RO verify active vs STRATA_POLY_GDN_RO_VERIFY=0 parity (<1e-4)");
+        }
+
+        // 25b. Interleaved multi-slot RO verify isolation under --batch 2 (graphs=false and graphs=true):
+        //      bind(0) eval -> bind(1) eval -> step({0,1}) -> bind(0) RO window+keep -> bind(1) RO window+keep ->
+        //      verify ro_verify_active() is true on BOTH seq 0 and seq 1, both logits match single-seq refs (<1e-4),
+        //      and commit_ro_verify() rejects invalid out-of-range bound_.
+        {
+            const std::vector<int32_t> s0_pfx = {3, 19, 55, 81};
+            const std::vector<int32_t> s1_pfx = {12, 44, 77, 131, 203};
+            const int32_t step_toks[2] = {29, 63};
+            const int32_t s0_win[5] = {7, 31, 61, 97, 127};
+            const int32_t s1_win[4] = {15, 47, 83, 149};
+            const int32_t s0_tail = 173, s1_tail = 199;
+
+            std::vector<int32_t> s0_full = s0_pfx;
+            s0_full.push_back(step_toks[0]);
+            s0_full.insert(s0_full.end(), s0_win, s0_win + 3);
+            s0_full.push_back(s0_tail);
+
+            std::vector<int32_t> s1_full = s1_pfx;
+            s1_full.push_back(step_toks[1]);
+            s1_full.insert(s1_full.end(), s1_win, s1_win + 2);
+            s1_full.push_back(s1_tail);
+
+            const std::vector<float> ref_s0 = run_single_seq_ref(s0_full);
+            const std::vector<float> ref_s1 = run_single_seq_ref(s1_full);
+
+            for (bool graphs : {false, true}) {
+                bool ok = false;
+                try {
+#if defined(STRATA_GPU_METAL)
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", "1");
+#else
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+#endif
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = graphs;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (!q4) throw std::runtime_error("expected Qwen4 engine");
+
+                    eng->bind(0);
+                    const bool s0_ro_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5);
+                    eng->eval(s0_pfx.data(), (int) s0_pfx.size(), false);
+
+                    eng->bind(1);
+                    const bool s1_ro_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                    const bool guard_threw = Qwen4RoVerifyTestAccess::commit_ro_verify_rejects_invalid_bound(*q4);
+                    eng->eval(s1_pfx.data(), (int) s1_pfx.size(), false);
+
+                    const int seqs[2] = {0, 1};
+                    eng->step(seqs, step_toks, 2);
+
+                    eng->bind(0);
+                    const bool s0_ro_still_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5);
+                    eng->window(s0_win, 5);
+                    eng->keep(3);
+
+                    eng->bind(1);
+                    const bool s1_ro_still_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                    eng->window(s1_win, 4);
+                    eng->keep(2);
+                    eng->eval(&s1_tail, 1, true);
+                    const std::vector<float> got_s1(eng->logits(), eng->logits() + eng->n_vocab());
+
+                    eng->bind(0);
+                    eng->eval(&s0_tail, 1, true);
+                    const std::vector<float> got_s0(eng->logits(), eng->logits() + eng->n_vocab());
+
+                    const double md0 = max_abs_diff(got_s0, ref_s0);
+                    const double md1 = max_abs_diff(got_s1, ref_s1);
+                    ok = s0_ro_on && s0_ro_still_on && s1_ro_on && s1_ro_still_on && guard_threw &&
+                         md0 < 1e-4 && md1 < 1e-4 && cudaGetLastError() == cudaSuccess;
+                    if (!ok) {
+                        std::fprintf(stderr,
+                                     "  Qwen4 --batch 2 isolation (graphs=%d) failed: s0_ro=%d/%d s1_ro=%d/%d "
+                                     "guard=%d md0=%g md1=%g\n",
+                                     (int) graphs, (int) s0_ro_on, (int) s0_ro_still_on, (int) s1_ro_on,
+                                     (int) s1_ro_still_on, (int) guard_threw, md0, md1);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --batch 2 isolation (graphs=%d) threw: %s\n", (int) graphs, e.what());
+                }
+                expect(ok, graphs
+                               ? "Qwen4 --batch 2: interleaved seq-0/seq-1 RO verify + step isolation (graphs=true, <1e-4)"
+                               : "Qwen4 --batch 2: interleaved seq-0/seq-1 RO verify + step isolation (graphs=false, <1e-4)");
+            }
+        }
+
+#if !defined(STRATA_GPU_METAL)
+        // 25c. Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) under --batch 2:
+        //      default skips RO verify on all slots (0 experts evicted, baseline snap_places_ preserved even with
+        //      --batch-mtp off); STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
+        //      + post_cache_vram_breakdown().
+        {
+            bool ok_skip = false;
+            bool ok_force = false;
+            try {
+                ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
+                {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    o.batch_mtp_mode = BatchMtpMode::kOff;
+                    o.batch_mtp = false;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4) {
+                        eng->bind(0);
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        const int sp = Qwen4RoVerifyTestAccess::snap_places(*q4);
+                        ok_skip = !Qwen4RoVerifyTestAccess::all_cached(*q4) &&
+                                  !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                  b0_off && b1_off && sp == kSnapPlaces;
+                        if (!ok_skip) {
+                            std::fprintf(stderr,
+                                         "  Qwen4 --batch 2 partial skip failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
+                                         (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
+                                         (int) b0_off, (int) b1_off, sp);
+                        }
+                    }
+                }
+                {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", "1");
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4) {
+                        size_t free_b = 0, total_b = 0;
+                        const size_t need_margin = Qwen4RoVerifyTestAccess::forced_ro_reserve_margin(*q4) + (size_t(64) << 20);
+                        const bool has_headroom =
+                            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need_margin;
+                        eng->bind(0);
+                        const bool b0_ok = !has_headroom ||
+                                           (Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                            Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4));
+                        eng->bind(1);
+                        const bool b1_ok = !has_headroom || Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        ok_force = !Qwen4RoVerifyTestAccess::all_cached(*q4) && b0_ok && b1_ok;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 --batch 2 partial-VRAM admission threw: %s\n", e.what());
+            }
+            expect(ok_skip, "Qwen4 --batch 2: !all_cached() skips post-cache RO verify on all slots and keeps baseline snap_places_");
+            expect(ok_force, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=1 across seq 0 and seq 1");
+        }
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // 25d. Tree Verify + DFlash2 tree_mode sync under --batch 2:
+        //      - all_cached() + STRATA_POLY_TREE=1: tree_verify_supported/active true on BOTH bound_==0 and bound_==1,
+        //        df2->tree_mode() true, branching non-linear window(tree)+keep(path) with per-seq KV compaction
+        //        matches single-seq references on BOTH seq 0 and seq 1 (<1e-4), commit_ro_verify_tree() rejects
+        //        invalid out-of-range bound_, and solo->draft_batch_df2()->solo preserves df2->tree_mode() cleanly;
+        //      - !all_cached() + STRATA_POLY_TREE=1: post-cache skip leaves tree_verify_supported/active false on all
+        //        slots AND resets df2->tree_mode() to false cleanly in on_loaded().
+        {
+            const fs::path df2_dir = tmp.path / "qwen4_batch_solo_df2";
+            fs::create_directories(df2_dir);
+            {
+                auto f32_to_bf16 = [](float f) -> uint16_t {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &f, 4);
+                    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
+                    return (uint16_t) ((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+                };
+                struct StT {
+                    std::string name;
+                    std::vector<int64_t> shape;
+                    std::vector<uint16_t> bf16;
+                };
+                std::vector<StT> tensors;
+                uint64_t rng_s = 0x51a7beef12345678ull;
+                auto next_u = [&]() -> float {
+                    uint64_t z = (rng_s += 0x9e3779b97f4a7c15ull);
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                    z ^= (z >> 31);
+                    return (float) ((z >> 40) * (1.0 / 16777216.0));
+                };
+                auto add_t = [&](const std::string& name, std::vector<int64_t> shape, float scale, float bias = 0.0f) {
+                    int64_t n = 1;
+                    for (int64_t d : shape) n *= d;
+                    StT t{name, shape, std::vector<uint16_t>((size_t) n)};
+                    for (int64_t i = 0; i < n; ++i) {
+                        t.bf16[(size_t) i] = f32_to_bf16(bias + (2.0f * next_u() - 1.0f) * scale);
+                    }
+                    tensors.push_back(std::move(t));
+                };
+
+                constexpr int N = (int) kEmbd, I = 512, NH = 4, NKV = 1, HD = 128, V = (int) kVocab, B = 8;
+                constexpr int HQ = NH * HD, KV = NKV * HD, TAP_N = 2 * N, DYN_R = 2 * 2 * (N / 16), RANK = 256;
+                add_t("fc.weight", {N, TAP_N}, 0.05f);
+                add_t("hidden_norm.weight", {N}, 0.05f, 1.0f);
+                add_t("norm.weight", {N}, 0.05f, 1.0f);
+                add_t("candidate_selector.hidden_projection.weight", {RANK, N}, 0.05f);
+                add_t("candidate_selector.predecessor_codebook", {V, RANK}, 0.08f);
+                add_t("candidate_selector.successor_codebook", {V, RANK}, 0.08f);
+                const std::string p = "layers.0.";
+                add_t(p + "input_layernorm.weight", {N}, 0.05f, 1.0f);
+                add_t(p + "post_attention_layernorm.weight", {N}, 0.05f, 1.0f);
+                add_t(p + "self_attn.q_norm.weight", {HD}, 0.05f, 1.0f);
+                add_t(p + "self_attn.k_norm.weight", {HD}, 0.05f, 1.0f);
+                add_t(p + "attention_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+                add_t(p + "mlp_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+                add_t(p + "attention_conv.kernel_projection.weight", {DYN_R, N}, 0.05f);
+                add_t(p + "mlp_conv.kernel_projection.weight", {DYN_R, N}, 0.05f);
+                add_t(p + "self_attn.q_proj.weight", {HQ, N}, 0.05f);
+                add_t(p + "self_attn.k_proj.weight", {KV, N}, 0.05f);
+                add_t(p + "self_attn.v_proj.weight", {KV, N}, 0.05f);
+                add_t(p + "self_attn.o_proj.weight", {N, HQ}, 0.05f);
+                add_t(p + "mlp.gate_proj.weight", {I, N}, 0.05f);
+                add_t(p + "mlp.up_proj.weight", {I, N}, 0.05f);
+                add_t(p + "mlp.down_proj.weight", {N, I}, 0.05f);
+
+                std::ostringstream hdr;
+                hdr << "{";
+                uint64_t off = 0;
+                for (size_t i = 0; i < tensors.size(); ++i) {
+                    const auto& t = tensors[i];
+                    const uint64_t bytes = (uint64_t) t.bf16.size() * 2u;
+                    if (i) hdr << ",";
+                    hdr << "\"" << t.name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+                    for (size_t d = 0; d < t.shape.size(); ++d) hdr << (d ? "," : "") << t.shape[d];
+                    hdr << "],\"data_offsets\":[" << off << "," << (off + bytes) << "]}";
+                    off += bytes;
+                }
+                hdr << "}";
+                std::string hs = hdr.str();
+                while ((8 + hs.size()) % 8 != 0) hs.push_back(' ');
+                const uint64_t hlen = (uint64_t) hs.size();
+                {
+                    std::ofstream sf(df2_dir / "model.safetensors", std::ios::binary);
+                    sf.write(reinterpret_cast<const char*>(&hlen), 8);
+                    sf.write(hs.data(), (std::streamsize) hs.size());
+                    for (const auto& t : tensors) {
+                        sf.write(reinterpret_cast<const char*>(t.bf16.data()),
+                                 (std::streamsize) (t.bf16.size() * 2u));
+                    }
+                }
+                {
+                    std::ofstream cf(df2_dir / "config.json");
+                    cf << "{\n"
+                       << "  \"hidden_size\": " << N << ",\n"
+                       << "  \"vocab_size\": " << V << ",\n"
+                       << "  \"draft_vocab_size\": " << V << ",\n"
+                       << "  \"num_hidden_layers\": 1,\n"
+                       << "  \"intermediate_size\": " << I << ",\n"
+                       << "  \"rms_norm_eps\": 1e-6,\n"
+                       << "  \"num_attention_heads\": " << NH << ",\n"
+                       << "  \"num_key_value_heads\": " << NKV << ",\n"
+                       << "  \"head_dim\": " << HD << ",\n"
+                       << "  \"is_causal\": true,\n"
+                       << "  \"sliding_window\": 256,\n"
+                       << "  \"use_sliding_window\": true,\n"
+                       << "  \"rope_theta\": 10000000.0,\n"
+                       << "  \"block_size\": " << B << ",\n"
+                       << "  \"dflash_config\": {\n"
+                       << "    \"block_size\": " << B << ",\n"
+                       << "    \"target_layer_ids\": [0, 2],\n"
+                       << "    \"mask_token_id\": 255,\n"
+                       << "    \"conv_kernel_size\": 2,\n"
+                       << "    \"conv_group_size\": 16,\n"
+                       << "    \"selector_rank\": " << RANK << ",\n"
+                       << "    \"selector_top_k\": 16,\n"
+                       << "    \"output_multiplier\": 1.0,\n"
+                       << "    \"final_logit_softcapping\": null\n"
+                       << "  }\n"
+                       << "}\n";
+                }
+            }
+
+            // Build branching 5-node tree: root 0 -> branch A (1 -> 2) and branch B (3 -> 4).
+            // Commit branch B: path = {0, 3, 4} (non-contiguous indices -> exercises KV compaction + QSA kraw commit).
+            const int8_t raw_par[5] = {-1, 0, 1, 0, 3};
+            const int32_t raw_tok[5] = {21, 33, 45, 79, 113};
+            const float raw_prob[5] = {1.0f, 0.80f, 0.75f, 0.60f, 0.55f};
+            PolyTreeSpec tree{};
+            int32_t tree_drafts[8] = {};
+            rebuild_poly_tree_dfs(5, raw_par, raw_tok, raw_prob, tree, tree_drafts);
+            int32_t tree_win[5] = {raw_tok[0], tree_drafts[0], tree_drafts[1], tree_drafts[2], tree_drafts[3]};
+            PolyCommitPath commit_path{};
+            commit_path.idx[0] = 0;
+            commit_path.idx[1] = 3;
+            commit_path.idx[2] = 4;
+
+            const std::vector<int32_t> s0_pfx = {6, 28, 64, 118};
+            const std::vector<int32_t> s1_pfx = {14, 52, 96, 140};
+            const int32_t s1_tree_win[5] = {18, 42, 74, 106, 154};
+            const int32_t s0_tail = 187, s1_tail = 211;
+            const int32_t tree_win2[5] = {35, 49, 67, 125, 163};
+            const int32_t s0_tail2 = 229;
+
+            std::vector<int32_t> s0_ref_toks = s0_pfx;
+            s0_ref_toks.push_back(tree_win[0]);
+            s0_ref_toks.push_back(tree_win[3]);
+            s0_ref_toks.push_back(tree_win[4]);
+            s0_ref_toks.push_back(s0_tail);
+
+            std::vector<int32_t> s0_ref_rt_toks = s0_ref_toks;
+            s0_ref_rt_toks.push_back(tree_win2[0]);
+            s0_ref_rt_toks.push_back(tree_win2[3]);
+            s0_ref_rt_toks.push_back(tree_win2[4]);
+            s0_ref_rt_toks.push_back(s0_tail2);
+
+            std::vector<int32_t> s1_ref_toks = s1_pfx;
+            s1_ref_toks.push_back(s1_tree_win[0]);
+            s1_ref_toks.push_back(s1_tree_win[3]);
+            s1_ref_toks.push_back(s1_tree_win[4]);
+            s1_ref_toks.push_back(s1_tail);
+
+            const std::vector<float> ref_t0 = run_single_seq_ref(s0_ref_toks);
+            const std::vector<float> ref_t0_rt = run_single_seq_ref(s0_ref_rt_toks);
+            const std::vector<float> ref_t1 = run_single_seq_ref(s1_ref_toks);
+
+            const bool df2_batch_allowed = Qwen4RoVerifyTestAccess::batch_df2_allowed();
+            bool ok_tree_all_cached = false;
+            bool ok_tree_partial_skip = false;
+            try {
+                // D1: all_cached() + STRATA_POLY_TREE=1 + --batch 2
+                {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+                    ScopedEnv env_tree("STRATA_POLY_TREE", "1");
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.draft_model = df2_dir.string();
+                    o.draft = true;
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = true;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4 && !df2_batch_allowed) {
+                        std::fprintf(stderr,
+                                     "  Qwen4 --batch 2 tree verify: STRATA_POLY_BATCH_DF2=0 set in env; verifying "
+                                     "non-DF2 RO/tree buffer admission and baseline snap_places_ only\n");
+                        eng->bind(0);
+                        const bool b0_ok = Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                           Qwen4RoVerifyTestAccess::has_d_tree(*q4) &&
+                                           Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5) &&
+                                           Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
+                        eng->bind(1);
+                        const bool b1_ok = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5);
+                        ok_tree_all_cached = b0_ok && b1_ok && cudaGetLastError() == cudaSuccess;
+                    } else if (q4 && Qwen4RoVerifyTestAccess::has_df2(*q4)) {
+                        eng->bind(0);
+                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
+                        const bool sup_ok = Qwen4RoVerifyTestAccess::tree_verify_supported(*q4);
+                        const bool df2_tm_on = Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
+                        const bool b0_act = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->eval(s0_pfx.data(), (int) s0_pfx.size(), false);
+
+                        eng->bind(1);
+                        const bool b1_act = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        const bool tree_guard_threw =
+                            Qwen4RoVerifyTestAccess::commit_ro_verify_tree_rejects_invalid_bound(*q4, commit_path);
+                        eng->eval(s1_pfx.data(), (int) s1_pfx.size(), false);
+
+                        eng->bind(0);
+                        const bool b0_act_after_switch = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->window(tree_win, 5, &tree);
+                        eng->keep(3, &commit_path);
+
+                        // Also exercise branching tree verify + per-seq d_kv_compact_ on bound_ == 1.
+                        eng->bind(1);
+                        const bool b1_act_after_switch = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->window(s1_tree_win, 5, &tree);
+                        eng->keep(3, &commit_path);
+                        eng->eval(&s1_tail, 1, true);
+                        const int64_t s1_pos = eng->pos();
+                        const std::vector<float> got_t1(eng->logits(), eng->logits() + eng->n_vocab());
+
+                        eng->bind(0);
+                        eng->eval(&s0_tail, 1, true);
+                        const std::vector<float> got_t0(eng->logits(), eng->logits() + eng->n_vocab());
+
+                        // Solo tree_mode -> draft_batch_df2() -> solo tree_mode round-trip must succeed WITHOUT
+                        // mutating df2->tree_mode() (zero graph teardown) and preserve exact tree verify parity.
+                        bool batch_df2_ok = true;
+                        bool df2_tm_preserved = Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
+                        if (eng->supports_batch_df2()) {
+                            const int bseqs[2] = {0, 1};
+                            const int32_t banch[2] = {s0_tail, s1_tail};
+                            const int64_t bpos[2] = {eng->pos(), s1_pos};
+                            const int bnnew[2] = {0, 0};
+                            int32_t out_d[2 * DFlash2Drafter::kMaxDrafts] = {};
+                            batch_df2_ok = eng->draft_batch_df2(bseqs, banch, bpos, bnnew, 2, 3, out_d, nullptr);
+                            df2_tm_preserved = df2_tm_preserved && Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
+                        }
+
+                        eng->bind(0);
+                        const bool b0_act_rt = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->window(tree_win2, 5, &tree);
+                        eng->keep(3, &commit_path);
+                        eng->eval(&s0_tail2, 1, true);
+                        const std::vector<float> got_t0_rt(eng->logits(), eng->logits() + eng->n_vocab());
+
+                        const double md0 = max_abs_diff(got_t0, ref_t0);
+                        const double md0_rt = max_abs_diff(got_t0_rt, ref_t0_rt);
+                        const double md1 = max_abs_diff(got_t1, ref_t1);
+                        ok_tree_all_cached = !tree.is_linear && snap_ok && sup_ok && df2_tm_on && b0_act &&
+                                             b0_act_after_switch && b0_act_rt && b1_act && b1_act_after_switch &&
+                                             tree_guard_threw && batch_df2_ok && df2_tm_preserved &&
+                                             md0 < 1e-4 && md0_rt < 1e-4 && md1 < 1e-4 &&
+                                             cudaGetLastError() == cudaSuccess;
+                        if (!ok_tree_all_cached) {
+                            std::fprintf(stderr,
+                                         "  Qwen4 --batch 2 tree verify failed: lin=%d snap=%d sup=%d tm=%d/%d "
+                                         "b0=%d/%d/%d b1=%d/%d guard=%d bdf2=%d md0=%g md0_rt=%g md1=%g\n",
+                                         (int) tree.is_linear, (int) snap_ok, (int) sup_ok, (int) df2_tm_on,
+                                         (int) df2_tm_preserved, (int) b0_act, (int) b0_act_after_switch,
+                                         (int) b0_act_rt, (int) b1_act, (int) b1_act_after_switch,
+                                         (int) tree_guard_threw, (int) batch_df2_ok, md0, md0_rt, md1);
+                        }
+                    }
+                }
+                // D2: !all_cached() + STRATA_POLY_TREE=1 + --batch 2 -> post-cache skip turns off tree_verify & df2 tree_mode
+                {
+                    ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+                    ScopedEnv env_tree("STRATA_POLY_TREE", "1");
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.draft_model = df2_dir.string();
+                    o.draft = true;
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4 && (!df2_batch_allowed || Qwen4RoVerifyTestAccess::has_df2(*q4))) {
+                        eng->bind(0);
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
+                        ok_tree_partial_skip = !Qwen4RoVerifyTestAccess::all_cached(*q4) && snap_ok &&
+                                               !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                               !Qwen4RoVerifyTestAccess::has_d_tree(*q4) &&
+                                               !Qwen4RoVerifyTestAccess::tree_verify_supported(*q4) &&
+                                               b0_off && b1_off &&
+                                               !Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
+                        if (!ok_tree_partial_skip) {
+                            std::fprintf(stderr,
+                                         "  Qwen4 --batch 2 partial tree skip failed: cached=%d snap=%d gdn_ro=%d "
+                                         "d_tree=%d sup=%d b0_off=%d b1_off=%d df2_tm=%d\n",
+                                         (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
+                                         Qwen4RoVerifyTestAccess::snap_places(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::has_d_tree(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::tree_verify_supported(*q4),
+                                         (int) b0_off, (int) b1_off,
+                                         (int) Qwen4RoVerifyTestAccess::df2_tree_mode(*q4));
+                        }
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 --batch 2 tree verify test threw: %s\n", e.what());
+            }
+            expect(ok_tree_all_cached,
+                   "Qwen4 --batch 2: tree verify active on bound_==0 & bound_==1, branching keep(path) parity (<1e-4)");
+            expect(ok_tree_partial_skip,
+                   "Qwen4 --batch 2: !all_cached() skips tree verify on all slots and resets df2->tree_mode() cleanly");
+        }
+#endif
+    }
+
+    // 25. Metadata-only images (rows == nullptr) for KV-cached historical images + Qwen4 async IMRoPE:
+    //     * Engine::images() accepts rows == nullptr while still rejecting invalid grid / out-of-order spans.
+    //     * Evaluating a row inside an image with rows == nullptr throws "missing embeddings for uncached image"
+    //       on both single-threaded (n < 64) and multi-threaded (n >= 64) embed_rows paths without SIGABRT.
+    //     * Evaluating tokens AFTER a KV-cached image whose rows were replaced with nullptr produces logits
+    //       matching full-rows evaluation (proving IMRoPE parity with metadata-only historical images).
+    {
+        const fs::path q4_meta_path = tmp.path / "qwen4_meta_images.gguf";
+        write_synthetic_qwen4_draft(q4_meta_path);
+        bool meta_accept_ok = false;
+        bool meta_reject_bad_ok = false;
+        bool null_input_throws_ok = false;
+        bool null_input_mt_throws_ok = false;
+        bool imrope_parity_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_meta_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 128;
+            o.window = 4;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+
+            auto eng = Engine::open(o);
+            const int n_embd = eng->n_embd();
+            const std::vector<float> img_rows((size_t) 4 * (size_t) n_embd, 0.125f);
+            const Image meta_im{2, 4, 2, nullptr};
+            const Image real_im{2, 4, 2, img_rows.data()};
+
+            // Accept metadata-only image
+            eng->images(&meta_im, 1);
+            meta_accept_ok = true;
+
+            // Reject invalid grid (n % nx != 0) and out-of-order spans even with rows == nullptr
+            bool threw_grid = false, threw_order = false;
+            try {
+                const Image bad_grid{2, 4, 3, nullptr};
+                eng->images(&bad_grid, 1);
+            } catch (const std::logic_error&) {
+                threw_grid = true;
+            }
+            try {
+                const Image bad_order[2] = {{6, 4, 2, nullptr}, {2, 4, 2, nullptr}};
+                eng->images(bad_order, 2);
+            } catch (const std::logic_error&) {
+                threw_order = true;
+            }
+            meta_reject_bad_ok = threw_grid && threw_order;
+
+            // Evaluating an uncached image row with rows == nullptr must throw cleanly (single-threaded n < 64)
+            eng->reset();
+            eng->images(&meta_im, 1);
+            const std::vector<int32_t> prefix = {3, 5, -1, -2, -3, -4, 7};
+            try {
+                eng->eval(prefix.data(), (int) prefix.size(), true);
+            } catch (const std::runtime_error& e) {
+                null_input_throws_ok = std::strstr(e.what(), "missing embeddings for uncached image") != nullptr;
+            }
+
+            // Multi-threaded embed_rows path (n >= 64 with threads == 2) must throw on main thread, never SIGABRT
+            eng->reset();
+            eng->images(&meta_im, 1);
+            std::vector<int32_t> long_prefix(68, 7);
+            long_prefix[0] = 3;
+            long_prefix[1] = 5;
+            long_prefix[2] = -1;
+            long_prefix[3] = -2;
+            long_prefix[4] = -3;
+            long_prefix[5] = -4;
+            try {
+                eng->eval(long_prefix.data(), (int) long_prefix.size(), true);
+            } catch (const std::runtime_error& e) {
+                null_input_mt_throws_ok = std::strstr(e.what(), "missing embeddings for uncached image") != nullptr;
+            }
+
+            // IMRoPE parity: prefill with real rows, then decode continuation with real rows vs metadata-only rows
+            eng->reset();
+            eng->images(&real_im, 1);
+            eng->eval(prefix.data(), (int) prefix.size(), false);
+            const std::vector<int32_t> cont = {11, 13, 17};
+            eng->eval(cont.data(), (int) cont.size(), true);
+            const std::vector<float> ref_logits(eng->logits(), eng->logits() + eng->n_vocab());
+
+            eng->reset();
+            eng->images(&real_im, 1);
+            eng->eval(prefix.data(), (int) prefix.size(), false);
+            eng->images(&meta_im, 1);
+            eng->eval(cont.data(), (int) cont.size(), true);
+            const std::vector<float> meta_logits(eng->logits(), eng->logits() + eng->n_vocab());
+
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref_logits.size(); ++i)
+                max_diff = std::max(max_diff, std::fabs((double) ref_logits[i] - (double) meta_logits[i]));
+            imrope_parity_ok = std::isfinite(max_diff) && max_diff < 1e-4;
+            if (!imrope_parity_ok)
+                std::fprintf(stderr, "  meta-only image IMRoPE parity failed: max_diff=%g\n", max_diff);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  meta-only image test threw: %s\n", e.what());
+        }
+        expect(meta_accept_ok, "Engine::images accepts rows == nullptr");
+        expect(meta_reject_bad_ok, "Engine::images rejects bad grid / out-of-order spans with rows == nullptr");
+        expect(null_input_throws_ok, "Engine::input throws on uncached rows == nullptr image");
+        expect(null_input_mt_throws_ok, "Engine::embed_rows(n>=64) throws catchable error on main thread (no SIGABRT)");
+        expect(imrope_parity_ok, "Qwen4 metadata-only historical image IMRoPE parity matches full rows");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

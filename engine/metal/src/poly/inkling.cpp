@@ -50,7 +50,7 @@ uint32_t blocks(size_t n, uint32_t per) { return uint32_t((n + per - 1) / per); 
 
 uint32_t pipe_max_threads(const char* name) {
     std::string err;
-    return gpu::metal::max_threads(gpu::metal::pipeline("poly_inkling", source().c_str(), name, err));
+    return gpu::metal::max_threads(strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), name, err));
 }
 
 // The mix kernels stride by the threadgroup width over at least 3 slots a thread up to 3,072 values (4 above), so a
@@ -1245,9 +1245,9 @@ bool ink_attend_batch(const InkAttn& c, void* stream) {
     const std::string& flash = flash_source();
     static const bool ready = [] {
         std::string error;
-        return gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct", error) != nullptr &&
-               gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
-               gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_g_3_0", error) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct", error) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_g_3_0", error) != nullptr;
     }();
     if (!(ready && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
           c.n_head % c.n_kv == 0)) {
@@ -1300,7 +1300,7 @@ void ink_warmup() {
     static const bool warmed = [] {
         std::string err;
         for (const char* fk : {"ink_flash_128_direct", "ink_flash_128_direct_ring", "ink_flash_128_g_3_2", "ink_flash_128_g_3_3"})
-            gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), fk, err);
+            strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), fk, err);
         for (const char* k : {"ink_mix", "ink_norm_q8", "ink_ctrl_down_bf16", "ink_ctrl_down_f32",
                               "ink_control3_gate_bf16", "ink_control3_gate_f32", "ink_gemv_set", "ink_cat_norm",
                               "ink_gate", "ink_conv_few", "ink_conv_rows", "ink_conv_tail", "ink_moe_conv_add",
@@ -1312,7 +1312,7 @@ void ink_warmup() {
                               "ink_attn_128_fused_1h_0", "ink_attn_128_fused_g_1_0", "ink_attn_128_fused_g_3_0",
                               "ink_attn_128_sg8_1h_0", "ink_attn_128_sg8_g_1_0", "ink_attn_128_sg8_g_3_0", "ink_attn_join_sg8",
                               "ink_attn_128_sg_rows_1h_0", "ink_attn_128_sg_rows_g_3_0", "ink_attn_join_sg_rows"})
-            gpu::metal::pipeline("poly_inkling", source().c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), k, err);
         return true;
     }();
     (void) warmed;
@@ -1624,7 +1624,7 @@ void ds_screen_pack(const void* w, int n_in, int64_t n_rows, void* copy, void* s
         for (const char* k : {"ds_scr_base", "ds_scr_base_3", "ds_scr_base_7", "ds_scr_step", "ds_scr_final", "ds_part",
                               "ds_join", "ds_rope", "ds_elem", "ds_mix", "ds_scr_order", "ds2_cat", "ds2_conv",
                               "ds2_topk_part", "ds2_topk_merge", "ds2_screen_final", "ds2_select", "ds_accept_embed"})
-            gpu::metal::pipeline("poly_inkling", source().c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), k, err);
         return true;
     }();
     (void) warmed;

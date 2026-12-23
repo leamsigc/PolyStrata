@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace strata::poly {
 
@@ -12,6 +13,7 @@ namespace strata::poly {
 constexpr size_t kMetalHostReserveBytes = size_t(4) << 30;
 constexpr uint64_t kMetalSmallRamThresholdBytes = uint64_t(24) << 30;
 constexpr uint64_t kMetal16GbThresholdBytes = uint64_t(16) << 30;
+inline constexpr uint64_t kMetal16GbTierMaxBytes = uint64_t(18) << 30;
 constexpr size_t kMetal16GbHostReserveBytes = size_t(1536) << 20;
 constexpr size_t kMetalSmallInitCushionBytes = size_t(128) << 20;
 constexpr size_t kMetalGrowthMarginBytes = size_t(512) << 20;
@@ -34,6 +36,13 @@ constexpr uint64_t kMetalPressureCriticalMinTrimBytes = uint64_t(1024) << 20;   
 constexpr uint32_t kMetalVmPressureNormal = 1;
 constexpr uint32_t kMetalVmPressureWarn = 2;
 constexpr uint32_t kMetalVmPressureCritical = 4;
+constexpr size_t kMetalEndReadMinFreedBytes = size_t(64) << 20;
+constexpr size_t kMetalEndReadMinGrowBytes = size_t(32) << 20;
+constexpr size_t kMetalEndReadMinShrunkBytes = size_t(64) << 20;
+constexpr int64_t kMetalEndReadReseedMinRows = 4096;
+constexpr int kMetalEndReadReseedDefaultMax = 512;
+constexpr int kMetalEndReadReseedMaxLimit = 16384;
+constexpr float kMetalEndReadReseedMinRatio = 2.0f;
 
 // On 16 GiB Macs with a ~7 GiB Metal working set, XNU routinely reports WARN (2) as normal steady-state
 // immediately after model load; only CRITICAL (4) (or active swapout/wired/compressor growth) is an emergency.
@@ -510,6 +519,146 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
     res.target_bytes = std::min(safe_grow_target, step_cap);
     res.reason = "grow-headroom";
     return res;
+}
+
+struct MetalEndReadReclaimInput {
+    bool allow_refill = true;
+    size_t held_cache_bytes = 0;
+    size_t target_cache_bytes = 0;
+    size_t freed_prompt_bytes = 0;
+    size_t peak_cache_bytes = 0;
+    uint32_t eff_pressure = 0;
+    bool swap_growing = false;
+    bool all_cached = false;
+    bool unclamp = true;
+};
+
+struct MetalEndReadReclaimResult {
+    bool should_grow = false;
+    size_t target_bytes = 0;
+    const char* reason = "none";
+};
+
+// Decide whether end_read() should immediately grow the balanced Metal expert cache back into
+// safe Decode headroom after releasing temporary prefill buffers (h_res, agg, dq_cache, temp stage_).
+// When unclamp == true (<= 18 GiB default; STRATA_METAL_END_READ_UNCLAMP=0 rolls back), skips the
+// held + freed_prompt_bytes clamp so a mid-prefill hard-deficit shrink can recover up to the full
+// safe target_cache_bytes (which already enforces eff_small_cap, host_reserve, vram_reserve,
+// max_vram_mib, and kMetalRefillCushionBytes). Strictly grow-only: end_read() never shrinks the cache.
+inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
+    const MetalEndReadReclaimInput& in) noexcept {
+    if (!in.allow_refill) return {false, in.held_cache_bytes, "refill-disabled"};
+    if (in.all_cached) return {false, in.held_cache_bytes, "all-cached"};
+    if (in.eff_pressure >= kMetalVmPressureCritical) return {false, in.held_cache_bytes, "critical"};
+    if (in.swap_growing) return {false, in.held_cache_bytes, "swap-growing"};
+    const bool shrunk_during_prompt =
+        in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
+        (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+        return {false, in.held_cache_bytes, "below-trigger"};
+    }
+    size_t target = in.target_cache_bytes;
+    if (!in.unclamp) {
+        const size_t max_reclaim =
+            in.held_cache_bytes > SIZE_MAX - in.freed_prompt_bytes
+                ? SIZE_MAX
+                : in.held_cache_bytes + in.freed_prompt_bytes;
+        target = std::min(target, max_reclaim);
+    }
+    if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
+        return {false, in.held_cache_bytes, "no-headroom"};
+    }
+    return {true, target, "end-read-reclaim"};
+}
+
+struct MetalEndReadReseedCand {
+    int il = -1;
+    int e = 0;
+    int trade = -1;
+    float score = 0.f;
+    int64_t prior = 0;
+};
+
+struct MetalEndReadReseedPair {
+    int in_il = -1;
+    int in_e = 0;
+    int out_il = -1;
+    int out_e = 0;
+    int trade = -1;
+    float gain = 0.f;
+};
+
+// STRATA_METAL_END_READ_RESEED is strictly opt-in (default off on all hardware tiers; =1 enables).
+constexpr bool metal_end_read_reseed_enabled_calc(bool metal_balanced, bool all_cached,
+                                                  int env_override) noexcept {
+    if (!metal_balanced || all_cached) return false;
+    return env_override > 0;
+}
+
+// Gate uncaptured DqStore release in end_read() / dq_cache_free() via STRATA_METAL_DQ_STORE_RELEASE:
+// env_override == 0 disables, > 0 enables, unset (< 0) defaults ON strictly on <= 18 GiB unified memory
+// and otherwise preserves the #955 condition so unmeasured tiers stay byte-identical.
+constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
+                                                   int env_override,
+                                                   bool legacy_955_enabled) noexcept {
+    if (env_override == 0) return false;
+    if (env_override > 0) return true;
+    if (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes) return true;
+    return legacy_955_enabled;
+}
+
+// Plan bounded in-place hot-for-cold VRAM expert replacements matched strictly within identical L.trade
+// size classes (0 bytes of new VRAM allocated). Only pairs with hot.score > cold.score * min_ratio are selected.
+inline std::vector<MetalEndReadReseedPair> metal_plan_end_read_reseed_calc(
+    std::vector<std::vector<MetalEndReadReseedCand>>& non_res_by_trade,
+    std::vector<std::vector<MetalEndReadReseedCand>>& res_by_trade,
+    int max_swaps,
+    float min_ratio = kMetalEndReadReseedMinRatio) {
+    std::vector<MetalEndReadReseedPair> out;
+    if (max_swaps <= 0) return out;
+    const size_t nt = std::min(non_res_by_trade.size(), res_by_trade.size());
+    if (nt == 0) return out;
+
+    const auto hot_first = [](const MetalEndReadReseedCand& a, const MetalEndReadReseedCand& b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.prior != b.prior) return a.prior > b.prior;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    };
+    const auto cold_first = [](const MetalEndReadReseedCand& a, const MetalEndReadReseedCand& b) noexcept {
+        if (a.score != b.score) return a.score < b.score;
+        if (a.prior != b.prior) return a.prior < b.prior;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    };
+
+    for (size_t c = 0; c < nt; ++c) {
+        std::sort(non_res_by_trade[c].begin(), non_res_by_trade[c].end(), hot_first);
+        std::sort(res_by_trade[c].begin(), res_by_trade[c].end(), cold_first);
+    }
+
+    std::vector<size_t> ni(nt, 0);
+    std::vector<size_t> ri(nt, 0);
+    out.reserve((size_t) max_swaps);
+    for (int step = 0; step < max_swaps; ++step) {
+        size_t best_c = nt;
+        float best_gain = 0.f;
+        for (size_t c = 0; c < nt; ++c) {
+            if (ni[c] >= non_res_by_trade[c].size() || ri[c] >= res_by_trade[c].size()) continue;
+            const MetalEndReadReseedCand& hot = non_res_by_trade[c][ni[c]];
+            const MetalEndReadReseedCand& cold = res_by_trade[c][ri[c]];
+            if (hot.score <= 0.f) continue;
+            if (!(hot.score > cold.score * min_ratio)) continue;
+            const float gain = hot.score - cold.score;
+            if (best_c == nt || gain > best_gain) {
+                best_c = c;
+                best_gain = gain;
+            }
+        }
+        if (best_c == nt) break;
+        const MetalEndReadReseedCand& hot = non_res_by_trade[best_c][ni[best_c]++];
+        const MetalEndReadReseedCand& cold = res_by_trade[best_c][ri[best_c]++];
+        out.push_back({hot.il, hot.e, cold.il, cold.e, (int) best_c, best_gain});
+    }
+    return out;
 }
 
 }  // namespace strata::poly

@@ -19,25 +19,24 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.snapshot.matrix import MACHINES, MODEL_SETS, machine as get_machine, model_set as get_set  # noqa: E402
+from tests.snapshot.matrix import MODEL_SETS, add_machine_tests, machine as get_machine, model_set as get_set  # noqa: E402
 from tests.snapshot.test_drafting_round_trip import argv, drafter, launches  # noqa: E402
 
 
 class AutoStaysAuto(unittest.TestCase):
     maxDiff = None
 
-    def test_a_restart_without_a_word_keeps_auto(self):
-        for m in MACHINES:
-            for s in MODEL_SETS:
-                with self.subTest(machine=m.key, set=s.key):
-                    recs = launches(m, s, [("auto", False), (None, False), (None, False)])
-                    for later in recs[1:]:
-                        self.assertEqual(later["config_file"].get("drafting"), "auto", "the saved word stays as it was")
-                        self.assertEqual(drafter(later), drafter(recs[0]), "the same drafter as with the word")
-                    # (the first Auto start can fetch the drafter's pack; the restarts after it start alike)
-                    self.assertEqual(argv(recs[2]), argv(recs[1]), "the restarts start alike")
-                    same = launches(m, s, [("auto", False), ("auto", False)])
-                    self.assertEqual(argv(recs[1]), argv(same[1]), "a restart with no word starts as one with --drafting auto")
+    def a_restart_without_a_word_keeps_auto(self, m):
+        for s in MODEL_SETS:
+            with self.subTest(machine=m.key, set=s.key):
+                recs = launches(m, s, [("auto", False), (None, False), (None, False)])
+                for later in recs[1:]:
+                    self.assertEqual(later["config_file"].get("drafting"), "auto", "the saved word stays as it was")
+                    self.assertEqual(drafter(later), drafter(recs[0]), "the same drafter as with the word")
+                # (the first Auto start can fetch the drafter's pack; the restarts after it start alike)
+                self.assertEqual(argv(recs[2]), argv(recs[1]), "the restarts start alike")
+                same = launches(m, s, [("auto", False), ("auto", False)])
+                self.assertEqual(argv(recs[1]), argv(same[1]), "a restart with no word starts as one with --drafting auto")
 
     def test_a_saved_off_still_holds(self):
         for mkey, skey in (("nv_12gb_streaming", "iq3_s"), ("nv_resident", "iq3_s"), ("strix_halo_win", "ud_q4_k_xl")):
@@ -69,6 +68,9 @@ class AutoStaysAuto(unittest.TestCase):
         recs = launches(get_machine("nv_resident"), get_set("iq3_s"), [("auto", False), (None, False)], prepare=models_screen_says_mtp)
         self.assertEqual(recs[0]["config_file"].get("drafting"), "auto", "the word given wins over the installed choice")
         self.assertEqual(recs[1]["config_file"].get("drafting"), "mtp", "no word: the installed config's own choice, not an auto written over it")
+
+
+add_machine_tests(AutoStaysAuto, AutoStaysAuto.a_restart_without_a_word_keeps_auto)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(STRATA_GPU_METAL)
+#include <string>
+#endif
 
 namespace strata::poly {
 
@@ -20,7 +23,7 @@ namespace strata::poly {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                      , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+                      , void* i8m_xq = nullptr, void* xn_f16 = nullptr, int gr_xn_stride = 0
 #endif
 );
 
@@ -61,9 +64,56 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
                             const float* w_norm, float* xn, void* xq,
                             int n_embd, int hc, int rows, float eps, void* stream
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                            , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+                            , void* i8m_xq = nullptr, void* xn_f16 = nullptr, int gr_xn_stride = 0
 #endif
 );
+
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+/// Fused SwiGLU with symmetric clamp writing FP16 directly (eliminates FP32 h_ + f32_to_f16 round-trip on HIP prefill).
+void q4_swiglu_clamp_f16(const float* gate, const float* up, void* out_f16, int n, float limit, void* stream);
+
+/// Fused attention output sigmoid gating writing FP16 directly (eliminates in-place att_ + f32_to_f16 round-trip).
+void q4_mul_sigmoid_f16(const float* att, const float* qg, void* out_f16,
+                        int head_dim, int n_head, int rows, void* stream);
+
+/// HIP prefill Target 4: Deferred attention residual combine + per-stream RMSNorm -> FP16 gr_xn (with padded stride).
+/// Reads FP32 or BF16 residual (`res_in`), adds `block_out * 2*sigmoid(prev_inject/hc)` in registers WITHOUT writing the
+/// residual back to HBM, and writes ONLY FP16 `xn_f16` with token row stride `gr_xn_stride` (halves; 0 -> hc * n_embd).
+void q4_hip_hc_combine_f16_defer(const void* res_in, bool res_in_bf16, int r16_stride,
+                                 const float* block_out, const float* prev_inject,
+                                 const float* w_norm, void* xn_f16, int gr_xn_stride,
+                                 int n_embd, int hc, int rows, float eps, void* stream);
+
+/// HIP prefill Target 4: Fused MoE FP16 weighted combine + gated shared expert + optional deferred prior (attention)
+/// residual update + MoE residual update -> FP32 or BF16 residual (`res_out`) + optional next-layer RMSNorm -> FP16 `xn_f16`.
+/// When `w_norm != nullptr && xn_f16 != nullptr`, writes next-layer FP16 `xn_f16` with row stride `gr_xn_stride`.
+void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_stride,
+                               void* res_out, bool res_out_bf16, int r16_out_stride,
+                               const float* prior_out, const float* prior_inject,
+                               const void* dx_f16, const float* weights,
+                               const float* sh_out, const float* sh_gate,
+                               const float* moe_inject,
+                               const float* w_norm, void* xn_f16, int gr_xn_stride,
+                               int n_embd, int n_used, int hc, int rows, float eps, void* stream);
+
+/// Expands BF16 residual (`src16`, token stride `r16_stride` halves) back into contiguous FP32 `dst32` [rows, hc, n_embd].
+void q4_hip_expand_res16(const uint16_t* src16, float* dst32,
+                         int n_embd, int hc, int rows, int r16_stride, void* stream);
+#endif
+
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+/// Cross-TU bridge (defined in qwen4.cpp, called from Engine::moe_rows in engine.cpp) for deferred HIP F16 MoE combine
+/// and 5C-3 Shared Expert side-stream overlap.
+/// Returns true iff Qwen4 has an active deferred shared-expert gate for `n` rows and accepts deferral of `dx_` + `d_w`.
+bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w);
+/// Flushes any deferred shared-expert sigmoid gate onto `fo` before falling back to unfused moe_sum / hip_moe_sum_f16.
+void q4_hip_flush_deferred_sh_gate(const void* engine_key, float* fo, int n_embd, int n, void* stream);
+/// Returns and clears any deferred shared-expert sigmoid gate pointer (`sg_`) for `n` rows without launching mul_sigmoid.
+const float* q4_hip_take_deferred_sh_gate(const void* engine_key, int n);
+/// Claims Qwen4's pre-computed fused `sh_gate_inp` (`sg_`) for 5C-3 Shared Expert side-stream overlap on `side_st_`.
+/// Sets `*out_sh_gate = sg_` and arms Target 4 RES16 deferral if eligible; returns false if ineligible or opt-out.
+bool q4_hip_claim_async_shexp(const void* engine_key, int n, const float** out_sh_gate);
+#endif
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
@@ -132,6 +182,68 @@ void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w
 void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
                         int n_keep, const Q4CommitPath* path, void* stream);
 
+#if defined(STRATA_GPU_METAL)
+/// Multi-sequence read-only PLE verify descriptor (up to 64 contiguous sequence runs).
+struct Q4PleRoSeqs {
+    static constexpr int kMaxSeqs = 64;
+    int n = 0;
+    int first[kMaxSeqs]{};
+    int rows[kMaxSeqs]{};
+    float* hist[kMaxSeqs]{};
+};
+
+/// One sequence copy-on-commit item for multi-sequence RO-PLE commit.
+struct Q4PleCommitItem {
+    float* hist;
+    const float* ro_in;
+    int32_t n_keep;
+    int32_t _pad;
+};
+/// Multi-sequence read-only GDN verify descriptor (up to 64 contiguous sequence runs).
+struct Q4GdnRoSeqs {
+    static constexpr int kMaxSeqs = 64;
+    int n = 0;
+    int first[kMaxSeqs]{};
+    int rows[kMaxSeqs]{};
+    float* past[kMaxSeqs]{};
+    float* state[kMaxSeqs]{};
+};
+/// One (layer, sequence) copy-on-commit item for multi-sequence RO-GDN commit.
+struct Q4GdnRoCommitItem {
+    float* past;
+    float* state;
+    const float* raw_qkv;
+    const float* qkv;
+    const float* alpha;
+    const float* beta;
+    int32_t n_keep;
+    int32_t _pad;
+};
+
+/// Multi-sequence read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `segs.hist[i]`;
+/// stashes `conv_in` into `ro_in` for copy-on-commit via `q4_ple_hist_commit_seqs`.
+void q4_ple_conv_res_ro_seqs(const float* conv_in, const float* gated, const float* w_conv,
+                             const Q4PleRoSeqs& segs, float* ro_in, float* hidden,
+                             int channels, int conv_k, int dil, int total_rows, void* stream);
+
+/// Single-launch multi-sequence copy-on-commit of PLE conv history across `n_items` sequences.
+void q4_ple_hist_commit_seqs(const Q4PleCommitItem* items, int n_items,
+                             int channels, int conv_k, int dil, void* stream);
+
+/// Tree-aware multi-sequence read-only PLE verify descriptor (B <= 8 per sequence, up to 64 sequences).
+struct Q4PleRoSeqsTree {
+    Q4PleRoSeqs base{};
+    const PolyTreeSpec* d_trees = nullptr;
+    int tree_idx[Q4PleRoSeqs::kMaxSeqs]{};
+};
+
+/// Tree-aware multi-sequence read-only PLE dilated causal conv1d + SiLU + residual add.
+/// Never mutates `segs.base.hist[i]`; stashes `conv_in` into `ro_in`.
+void q4_ple_conv_res_ro_seqs_tree(const float* conv_in, const float* gated, const float* w_conv,
+                                  const Q4PleRoSeqsTree& segs, float* ro_in, float* hidden,
+                                  int channels, int conv_k, int dil, int total_rows, void* stream);
+#endif
+
 #if !defined(STRATA_GPU_SYCL)
 /// Per-layer KV pointers for single-launch tree KV compaction in keep().
 struct Q4KvCompactLayer {
@@ -152,11 +264,62 @@ void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const flo
 void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                              int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
+#if defined(STRATA_GPU_METAL)
+/// Tree16-aware read-only PLE dilated causal conv1d + SiLU + residual add (reads PolyTreeSpec16::ple_anc / anc).
+void q4_ple_conv_res_ro_tree16(const float* conv_in, const float* gated, const float* w_conv,
+                               const float* hist, float* ro_in, float* hidden,
+                               const PolyTreeSpec16* d_tree, int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Builds dense ancestor sel_ids / sel_count for B<=16 solo tree verify (short/medium context pos + rows <= sel_cap).
+void q4_tree16_build_dense_sel(const PolyTreeSpec16* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                               int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA indexer stash & speculative block pooling:
+/// copies idx_kraw -> ro_kraw_dst without mutating idx_raw_ring, computes speculative pooled block vectors
+/// in spec_pool_dst (when non-null) for nodes completing an idx_block along their ancestor path,
+/// and optionally writes per-row logical (pos + depth[u], turn0 + depth[u]) pairs into tree_at_out.
+void q4_tree16_idx_stash_pool(const float* idx_kraw, const float* w_k_norm, const float* idx_raw_ring,
+                              float* ro_kraw_dst, float* spec_pool_dst, const PolyTreeSpec16* d_tree,
+                              long long* tree_at_out, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                              int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                              const long long* at = nullptr);
+
+/// Single-seq Tree16 speculative QSA indexer block scoring for blocks >= pos / idx_block.
+/// Supports both FP32 (score_is_u16 == false, float* score) and monotonic-U16 (score_is_u16 == true, uint16_t* score)
+/// matching encode_qsa_score_u16() bit-for-bit, masking non-ancestor / future speculative blocks.
+void q4_tree16_qsa_score_spec(const float* idx_q, const float* spec_pool, void* score,
+                              const PolyTreeSpec16* d_tree, int score_stride, int max_blocks,
+                              int idx_heads, int idx_dim, int idx_block, int64_t pos, int rows,
+                              bool score_is_u16, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA sel_ids remapper: keeps committed positions (< pos) unchanged, remaps speculative
+/// positions p in [pos, pos + depth[u]] to pos + anc[u][p - pos], and compacts out any out-of-depth slots.
+void q4_tree16_remap_sel_ids(int32_t* sel_ids, int32_t* sel_count, const PolyTreeSpec16* d_tree,
+                             int sel_cap, int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA indexer commit: copies accepted path.idx[0..n_keep-1] rows from ro_kraw_src
+/// into idx_raw_ring and updates idx_pool (FP32 or FP16 when pool_f16 == true) for newly completed blocks.
+void q4_tree16_idx_commit(const float* ro_kraw_src, const float* w_k_norm, float* idx_raw_ring,
+                          void* idx_pool, bool pool_f16, int idx_dim, int idx_block, int n_rot,
+                          float theta_scale, float eps, int64_t pos0, int64_t turn0, int n_keep,
+                          Q4CommitPath path, void* stream, int32_t pfx_blocks = 0);
+
+/// Host-table variant of q4_gdn_commit_all_layers for bound_ != 0 (commits into the bound sequence's state
+/// without mutating seq-0's device table d_gdn_ro_; supports n_keep <= 16 Q4CommitPath).
+void q4_gdn_commit_all_layers_host(const Q4GdnRoLayer* h_layers, int n_layers,
+                                   int s_dim, int v_heads, int k_heads, int n_keep,
+                                   const Q4CommitPath* path, void* stream, bool state_bf16 = false);
+#endif
+
 /// Single-launch KV compaction across all attention layers for accepted tree branch `path.idx[0..n_keep-1]`.
 /// kv_mode: 0=FP16, 1=Q8_0, 2=NVFP4, 3=Q4_0.
 void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
                               int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
-                              Q4CommitPath path, void* stream);
+                              Q4CommitPath path, void* stream
+#if defined(STRATA_GPU_METAL)
+                              , int64_t pfx_len = 0
+#endif
+                              );
 
 /// In-place forward row compaction: dst[step] = src[path.idx[step]] for step = 1..n_keep-1 (safe since idx[step] >= step).
 void q4_compact_rows_f32(float* buf, size_t row_floats, int n_keep, Q4CommitPath path, void* stream);
@@ -173,7 +336,35 @@ void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float*
 
 // ---- 3. QSA Indexer & Sparse GQA Attention ----
 
-/// Stores raw indexer keys [rows, idx_dim] into the 32-row ring idx_raw_ring [32, idx_dim], and for every position
+#if defined(STRATA_GPU_METAL)
+/// Immutable read-only prefix plane pointers for 2-segment CoW Q8_0 KV caches (Metal only).
+struct Kvq8Pfx {
+    const int8_t* codes = nullptr;
+    const uint16_t* scales = nullptr;
+};
+
+/// Optional immutable read-only prefix segment descriptor for 2-segment CoW Q8_0/NVFP4 KV/indexer kernels (Metal only).
+/// Invariant: pfx_len >= 0, and for QSA layers pfx_len % idx_block == 0 with pfx_blocks = pfx_len / idx_block.
+/// Logical row `cell < pfx_len` reads from `k`/`v` (Q8_0) or `k_nvfp4`/`v_nvfp4` (NVFP4); `cell >= pfx_len` reads
+/// from `sfx` at `cell - pfx_len`.
+/// Logical block `b < pfx_blocks` reads from `idx_pool` (`float*` or `uint16_t*`); `b >= pfx_blocks` reads `sfx` at `b - pfx_blocks`.
+struct QsaKv2Seg {
+    Kvq8Pfx k;
+    Kvq8Pfx v;
+    const uint8_t* k_nvfp4 = nullptr;
+    const uint8_t* v_nvfp4 = nullptr;
+    const void* idx_pool = nullptr;
+    int32_t pfx_len = 0;
+    int32_t pfx_blocks = 0;
+};
+
+/// Metal-only 2-segment-safe variant of `store_q8_at`: reads logical row `row = *at + t`;
+/// skips writing when `pfx_len > 0 && row < pfx_len`, otherwise writes `sfx` at `(row - pfx_len)` (or `% ring` if `ring > 0`).
+void store_q8_at_pfx(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at,
+                     int rows, int ring, int64_t pfx_len, void* stream, size_t rs = 0);
+#endif
+
+/// Stores raw indexer keys [rows, idx_dim] into the raw ring idx_raw_ring, and for every position
 /// completing a block of idx_block tokens computes:
 ///   pooled[b] = IMRoPE(RMSNorm(mean(raw[4b..4b+3]), w_k_norm, eps), first_member_pos).
 /// When `at` is non-null, reads {pos, turn} from device `at` (CUDA Graph capturable).
@@ -181,17 +372,29 @@ void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float*
 void q4_idx_store_pool(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, float* idx_pool,
                        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
                        int64_t pos, int64_t turn0, int rows, float eps, void* stream,
-                       const long long* at = nullptr, const int32_t* block_axes = nullptr);
+                       const long long* at = nullptr, const int32_t* block_axes = nullptr
+#if defined(STRATA_GPU_METAL)
+                       , int32_t pfx_blocks = 0
+#endif
+                       );
 
-/// Multi-sequence variant of q4_idx_store_pool for Engine::step() (up to 32 rows across sequences).
+/// Multi-sequence variant of q4_idx_store_pool for Engine::step().
 struct Q4IdxSeqs {
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMax = 64;
+#else
     static constexpr int kMax = 32;
+#endif
     float* raw_ring[kMax] = {};
     float* pool[kMax] = {};
 };
 void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqs& seqs,
                             const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
-                            int sections, int rows, float eps, void* stream);
+                            int sections, int rows, float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                            , const int32_t* pfx_blocks = nullptr
+#endif
+                            );
 
 /// Computes Metal `score_` workspace size in floats for Qwen4.
 /// Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads `score_`, so only
@@ -225,14 +428,24 @@ inline size_t q4_metal_score_floats(int max_context, int n_head, int head_dim, i
 ///   score[t, b] = (b < (p+1)/idx_block) ? (1/sqrt(idx_dim)) * sum_h relu(dot(idx_q[t, h], idx_pool[b])) : -inf.
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                   int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                  int64_t pos, int rows, void* stream, const long long* at = nullptr);
+                  int64_t pos, int rows, void* stream, const long long* at = nullptr
+#if defined(STRATA_GPU_METAL)
+                  , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
+#endif
+                  );
 
 /// Exact radix top-k selection of top_blocks complete blocks (ascending block index tie-breaking, emitted in
 /// ascending order) + incomplete tail positions (p+1)%idx_block -> sel_ids [rows, sel_cap] and sel_count [rows].
 /// When (p+1)/idx_block <= top_blocks, emits 0..p directly.
+/// When sel_mask != nullptr && mask_words > 0, also emits a compact per-query block bitmask [rows, mask_words]
+/// (skipping sel_ids global scatter when sel_ids == nullptr).
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
-                 const long long* at = nullptr);
+                 const long long* at = nullptr
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                 , uint32_t* sel_mask = nullptr, int mask_words = 0
+#endif
+);
 
 /// Sparse GQA attention over sel_ids [rows, sel_cap] (sel_count [rows] valid cells per token).
 /// Supports FP16 caches (keys/vals) or Q8_0 caches (kq8/vq8 with codes != nullptr; also used by Q4_0 via Q8 unpack).
@@ -241,7 +454,11 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
+#if defined(STRATA_GPU_METAL)
+                   , const QsaKv2Seg* pfx = nullptr
+#endif
+                   );
 /// A K/V cache's rows as up to four planes: K codes or values, K scales, V codes or values, V scales.  Plane i of row r
 /// is rb[i] bytes at p[i] + r * rb[i]; a plane of 0 bytes is not there (FP16 and NVFP4 keep K and V in planes 0 and 2).
 struct KvRows {
@@ -304,7 +521,11 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                          float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0,
-                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr
+#if defined(STRATA_GPU_METAL)
+                         , bool state_bf16 = false
+#endif
+);
 
 /// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
 /// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
@@ -312,13 +533,21 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
                             const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                             const float* dt, const float* a, const float* state, const float* o_norm,
                             float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                            float eps, void* stream);
+                            float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                            , bool state_bf16 = false
+#endif
+);
 
 /// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
 /// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
-                              const Q4CommitPath* path, void* stream);
+                              const Q4CommitPath* path, void* stream
+#if defined(STRATA_GPU_METAL)
+                              , bool state_bf16 = false
+#endif
+);
 
 #if !defined(STRATA_GPU_SYCL)
 /// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
@@ -326,7 +555,43 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                  const float* dt, const float* a, const float* state, const float* o_norm,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
-                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                                 , bool state_bf16 = false
+#endif
+);
+#endif
+
+#if defined(STRATA_GPU_METAL)
+/// Tree16-aware read-only fused GDN verify (B<=16 pre-order DFS tree in `d_tree`).
+void q4_gdn_decode_fused_ro_tree16(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                   const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                                   const float* dt, const float* a, const float* state, const float* o_norm,
+                                   float* out, void* out_xq, const PolyTreeSpec16* d_tree,
+                                   int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
+                                   bool state_bf16 = false);
+
+/// Opt-in BF16 recurrent state (`S.s` stored as BF16, FP32 compute) variants of Metal GDN prefill/step kernels.
+void metal_gdn_step_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                 float* state, const float* z, const float* norm, float* out,
+                                 int dim, int heads, int keys, int rows, float eps, void* stream,
+                                 void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                                 int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+void metal_gdn_step_sigmoid_strided_bf16(float* qkv, float* alpha, float* beta, int ab_stride,
+                                         const float* dt, const float* a, float* state,
+                                         const float* z, int z_stride, const float* norm,
+                                         float* out, void* out_h, int dim, int heads, int keys,
+                                         int rows, float eps, void* stream,
+                                         void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+bool metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+    const float* proj, int x_stride, float* conv_state, const float* conv_w,
+    float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+    float* state, const float* z, int z_stride, const float* norm,
+    float* out, void* out_h, int dim, int heads, int keys, int rows, float eps, void* stream);
+void metal_gdn_step_seqs_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                      const SeqStates& seqs, const float* z, const float* norm, float* out,
+                                      int dim, int heads, int keys, int rows, float eps, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -397,14 +662,188 @@ struct Q4GrMoeCombine {
 };
 
 #if defined(STRATA_GPU_METAL)
-/// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..16 sequences, s_dim == 128):
+/// Metal-only multi-sequence mutable GDN descriptor (up to 64 sequences; leaves upstream engine/include SeqStates at 32).
+struct Q4GdnMutSeqs {
+    static constexpr int kMaxSeqs = 64;
+    int n = 0;
+    int first[kMaxSeqs]{};
+    int rows[kMaxSeqs]{};
+    float* past[kMaxSeqs]{};
+    float* state[kMaxSeqs]{};
+    void* snap_past[kMaxSeqs]{};
+    void* snap_state[kMaxSeqs]{};
+    int snap_fmt = 0;
+    uint32_t* snap_ovf = nullptr;
+};
+
+/// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..32 sequences via SeqStates, s_dim == 128):
 /// replaces 2x q4_split_2d + per-sequence conv4_silu/gdn_step_sigmoid + separate Q8_1 quantization (3 launches total).
 /// When out_xq != nullptr (requires v_heads * s_dim % 32 == 0), writes Q8_1 blocks of `out` into out_xq for B.wo.
 void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const SeqStates& conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a_vec, const SeqStates& delta, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                              float eps, void* stream, size_t stride = 0);
+                              float eps, void* stream, size_t stride = 0, bool state_bf16 = false);
+
+/// Multi-sequence fused Qwen4 GDN decode path for up to 64 sequences (Metal-only).
+void q4_gdn_decode_fused_seqs_64(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const Q4GdnMutSeqs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                                 const float* dt, const float* a_vec, const float* o_norm,
+                                 float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
+                                 float eps, void* stream, size_t stride = 0, bool state_bf16 = false);
+
+/// Multi-sequence read-only fused GDN verify for concurrent batch DFlash2 (`Engine::step_windows()`):
+/// 0-ULP identical math to `q4_gdn_decode_fused_ro` across `segs.n` contiguous sequence runs (up to 64 sequences).
+/// Never mutates `segs.past[i]` or `segs.state[i]`; stashes raw_qkv, qkv, alpha, beta for copy-on-commit.
+void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                 float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                 const float* o_norm, float* out, void* out_xq,
+                                 int s_dim, int v_heads, int k_heads, int total_rows,
+                                 float eps, void* stream, bool state_bf16 = false);
+
+/// Tree-aware multi-sequence read-only GDN verify descriptor (B <= 8 per sequence, up to 64 sequences).
+struct Q4GdnRoSeqsTree {
+    Q4GdnRoSeqs base{};
+    const PolyTreeSpec* d_trees = nullptr;
+    int tree_idx[Q4GdnRoSeqs::kMaxSeqs]{};
+};
+
+/// Generic Metal tree-aware multi-sequence read-only fused GDN verify (B <= 8 per sequence, up to 64 sequences).
+void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                      const Q4GdnRoSeqsTree& segs, float* ro_raw_qkv, float* ro_qkv,
+                                      float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                      const float* o_norm, float* out, void* out_xq,
+                                      int s_dim, int v_heads, int k_heads, int total_rows,
+                                      float eps, void* stream, bool state_bf16 = false);
+
+/// Single-launch multi-sequence copy-on-commit of GDN `past` and `state` across `n_items` (layer, seq) items.
+/// Items with `n_keep <= 0` are skipped.
+void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
+                                   int s_dim, int v_heads, int k_heads, void* stream,
+                                   bool state_bf16 = false);
+
+/// Multi-sequence B<=8 mini-tree descriptor (up to 64 contiguous segments, each rows <= 8).
+/// `at` is a device pointer to `[total_rows * 2]` int64 pairs where `at[2 * first[si]]` is the dynamic
+/// `pos0` and `at[2 * first[si] + 1]` is the dynamic `turn0` of segment `si` (root node 0 is at depth 0).
+struct Q4TreeSeqsDesc {
+    static constexpr int kMaxSeqs = 64;
+    int n_seqs = 0;
+    int first[kMaxSeqs]{};
+    int rows[kMaxSeqs]{};
+    int tree_idx[kMaxSeqs]{};
+    const long long* at = nullptr;
+    const PolyTreeSpec* d_trees = nullptr;
+};
+
+/// Multi-sequence dense ancestor `sel_ids` / `sel_count` builder for B<=8 mini-tree verify.
+void q4_tree_build_dense_sel_seqs(const Q4TreeSeqsDesc& desc, int32_t* sel_ids, int sel_cap,
+                                  int32_t* sel_count, int total_rows, void* stream);
+
+/// Multi-sequence read-only QSA indexer stash + speculative block pooling for B<=8 mini-tree verify.
+/// `idx_raw_rings` holds `desc.n_seqs` pointers (one per segment). `spec_pool_dst` may be nullptr.
+void q4_tree_idx_stash_pool_seqs(const float* idx_kraw, const float* w_k_norm, const float* const* idx_raw_rings,
+                                 float* ro_kraw_dst, float* spec_pool_dst, const Q4TreeSeqsDesc& desc,
+                                 int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                                 int total_rows, float eps, void* stream);
+
+/// Multi-sequence speculative block scoring overlay for B<=8 mini-tree verify.
+void q4_tree_qsa_score_spec_seqs(const float* idx_q, const float* spec_pool, float* score,
+                                 const Q4TreeSeqsDesc& desc, int score_stride, int max_blocks,
+                                 int idx_heads, int idx_dim, int idx_block, int total_rows, void* stream);
+
+/// Multi-sequence speculative tail ancestor remap on `sel_ids` for B<=8 mini-tree verify.
+void q4_tree_remap_sel_ids_seqs(int32_t* sel_ids, const int32_t* sel_count, const Q4TreeSeqsDesc& desc,
+                                int sel_cap, int total_rows, void* stream);
+
+/// Path-aware multi-sequence GDN commit item (`path_packed` byte `step` in 0..7, `n_keep <= 8`).
+struct Q4GdnRoCommitPathItem {
+    float* past;
+    float* state;
+    const float* raw_qkv;
+    const float* qkv;
+    const float* alpha;
+    const float* beta;
+    uint64_t path_packed;
+    int32_t n_keep;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4GdnRoCommitPathItem) == 64, "Q4GdnRoCommitPathItem size mismatch");
+
+/// Single-launch path-aware multi-sequence copy-on-commit of GDN `past` and `state`.
+void q4_gdn_commit_all_layers_seqs_path(const Q4GdnRoCommitPathItem* items, int n_items,
+                                        int s_dim, int v_heads, int k_heads, void* stream,
+                                        bool state_bf16 = false);
+
+/// Path-aware multi-sequence PLE history commit item (`path_packed` byte `step` in 0..7, `n_keep <= 8`).
+struct Q4PleCommitPathItem {
+    float* hist;
+    const float* ro_in;
+    uint64_t path_packed;
+    int32_t n_keep;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4PleCommitPathItem) == 32, "Q4PleCommitPathItem size mismatch");
+
+/// Single-launch path-aware multi-sequence copy-on-commit of PLE conv history.
+void q4_ple_hist_commit_seqs_path(const Q4PleCommitPathItem* items, int n_items,
+                                  int channels, int conv_k, int dil, void* stream);
+
+/// Path-aware multi-sequence in-place KV compaction item (`kv_mode`: 0=FP16, 1=Q8_0, 3=Q4_0).
+/// Guards 2-segment CoW prefix slabs (`pos0 < pfx_len` skipped; suffix indexed at `pos0 - pfx_len`).
+struct Q4KvCompactSeqItem {
+    void* k_primary;
+    void* v_primary;
+    void* k_aux;
+    void* v_aux;
+    void* k_q4;
+    void* v_q4;
+    int64_t pos0;
+    int64_t pfx_len;
+    uint64_t path_packed;
+    int32_t n_keep;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4KvCompactSeqItem) == 80, "Q4KvCompactSeqItem size mismatch");
+
+/// Single-launch path-aware multi-sequence KV compaction across `(layer, seq)` items.
+void q4_kv_compact_seqs_path(const Q4KvCompactSeqItem* items, int n_items, int kv_mode,
+                             int n_kv, int head_dim, size_t q8_rs, void* stream);
+
+/// Path-aware multi-sequence QSA indexer commit item (`n_keep <= 8`, `n_keep <= kIdxRawRing - idx_block`).
+/// Guards 2-segment CoW prefix blocks (`b < pfx_blocks` never written; suffix indexed at `b - pfx_blocks`).
+struct Q4QsaCommitSeqPathItem {
+    const float* kraw_src;
+    const float* w_k_norm;
+    float* idx_raw_ring;
+    void* idx_pool;
+    int64_t pos0;
+    int64_t turn0;
+    uint64_t path_packed;
+    int32_t idx_block;
+    int32_t pfx_blocks;
+    int32_t n_keep;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4QsaCommitSeqPathItem) == 72, "Q4QsaCommitSeqPathItem size mismatch");
+
+/// Single-launch path-aware multi-sequence QSA indexer commit across `(layer, seq)` items (FP32 or FP16 idx_pool).
+void q4_qsa_idx_commit_seqs_path(const Q4QsaCommitSeqPathItem* items, int n_items,
+                                 int idx_dim, int n_rot, float theta_scale, int sections,
+                                 float eps, void* stream, bool pool_f16 = false);
+
+/// Path-aware multi-sequence in-place FP32 row compaction item (supports interior pointers).
+struct Q4RowCompactSeqItem {
+    float* row_base;
+    uint64_t path_packed;
+    int32_t n_keep;
+    int32_t _pad;
+};
+static_assert(sizeof(Q4RowCompactSeqItem) == 24, "Q4RowCompactSeqItem size mismatch");
+
+/// Single-launch path-aware multi-sequence in-place FP32 row compaction (`dst[step] = src[path[step]]`).
+void q4_compact_rows_seqs_f32(const Q4RowCompactSeqItem* items, int n_items,
+                              size_t row_floats, void* stream);
 
 /// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
 /// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.
@@ -486,7 +925,8 @@ void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w
 bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                              float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
-                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                             const QsaKv2Seg* pfx = nullptr);
 
 /// Fused Metal 4 MPP conv4+SiLU + Q/K L2-norm + FP16 pack + chunked WY GDN prefill scan (dim == 128, rows >= 64).
 /// Eliminates standalone conv4_silu_strided (and the FP32 qkv_ DRAM round-trip) when Metal 4 GDN MPP is active.
@@ -502,7 +942,54 @@ bool gdn_conv4_step_sigmoid_strided_try(
 bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
-                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                   const QsaKv2Seg* pfx = nullptr);
+
+/// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
+/// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
+bool q4_metal_qsa_topk_part_release_enabled() noexcept;
+void set_qsa_topk_part_release_for_test(int mode) noexcept;
+void metal_qsa_topk_part_release_scratch(void* stream);
+
+/// Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + top-K (STRATA_METAL_QSA_SCORE_V3=1, default OFF).
+bool q4_metal_qsa_score_v3_enabled() noexcept;
+void set_qsa_score_v3_for_test(int mode) noexcept;
+bool q4_qsa_score_v3_u16_ready(bool f16_idx);
+bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0);
+bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                        int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                        void* stream, const long long* at = nullptr, bool per_row_at = false);
+
+namespace metal_detail {
+const std::string& qsa_mpp_source();
+bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16, void* score_out,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0, int force_path = 0);
+bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, float* part_buf, size_t part_floats,
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                float* out, float* part_buf, size_t part_floats,
+                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+void set_qsa_prefill_v3_for_test(int mode) noexcept;
+void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
+bool q4_qsa_prefill_v3_enabled() noexcept;
+bool q4_qsa_prefill_v3_fast_enabled() noexcept;
+bool qsa_score_v4_enabled() noexcept;
+void set_qsa_score_v4_for_test(int mode) noexcept;
+size_t q4_qsa_mpp_store_bytes() noexcept;
+size_t q4_qsa_mpp_k_store_bytes() noexcept;
+size_t q4_qsa_topk_part_scratch_bytes() noexcept;
+void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
+}  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
@@ -585,12 +1072,22 @@ void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x,
 
 /// Quantize `rows` K and V vectors [rows, n_kv, head_dim] into native NVFP4-G16 KV pools starting at row `pos`
 /// (or wrapped modulo `ring` when `ring > 0`). Per-head stride is head_dim/2 + head_dim/16 bytes (144 B at HD=256).
+/// On Metal, `prefix_len > 0` activates 2-segment CoW suffix addressing: rows `< prefix_len` are skipped and
+/// rows `>= prefix_len` are written to `row - prefix_len` (or `(row - prefix_len) % ring`).
 void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0);
+                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0
+#if defined(STRATA_GPU_METAL)
+                       , int64_t prefix_len = 0
+#endif
+                       );
 
 /// CUDA Graph / multi-batch variant of q4_kv_store_nvfp4 reading the starting row from device `*at`.
 void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream);
+                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream
+#if defined(STRATA_GPU_METAL)
+                          , int64_t prefix_len = 0
+#endif
+                          );
 
 /// Sparse QSA GQA attention directly over native NVFP4-G16 K/V pools.
 /// Uses split-K fused decode when rows <= 16 and part_buf fits, FP16 MMA/Tensor Core prompt attention
@@ -598,7 +1095,11 @@ void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint
 void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
-                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
+#if defined(STRATA_GPU_METAL)
+                         , const QsaKv2Seg* pfx = nullptr
+#endif
+                         );
 
 /// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch
 /// kernel instead of the FP16 MMA/Tensor Core prompt kernel so the two can be compared against each other and FP64
@@ -612,7 +1113,11 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
                      int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                      int dim, int n_head, int n_kv, float scale, void* stream,
                      bool whole = false, const long long* at = nullptr, int room = 0,
-                     int ring = 0, float* ml_out = nullptr);
+                     int ring = 0, float* ml_out = nullptr
+#if defined(STRATA_GPU_METAL)
+                     , const QsaKv2Seg* pfx = nullptr
+#endif
+                     );
 
 #if !defined(STRATA_GPU_METAL)
 // ---- 9. Opt-in Batched FP16 KV Append (STRATA_POLY_BATCH_KV_F16=1, ported from upstream 744b5d74b) ----
@@ -753,18 +1258,23 @@ bool q4_qsa_attend_hip(const float* q, const uint16_t* keys, const uint16_t* val
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                        float* out, int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
-/// 4-query x 8-head packed FP16 WMMA sparse QSA attention (idx_block=32, dim=256, G=8, FP16 or Q8_0 KV)
-/// with optional fused output gate (att *= sigmoid(qg_gate)).
+/// 4-query x 8-head packed FP16 WMMA sparse QSA attention (idx_block=4..32, dim=256, G=8, FP16 or Q8_0 KV)
+/// with optional fused output gate (att *= sigmoid(qg_gate)), compact block bitmask (`sel_mask`), and direct
+/// padded FP16 output (`out_f16`, row stride `out_f16_stride`).
 bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                               const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                               float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
-                              const float* qg_gate, void* stream);
+                              const float* qg_gate, void* stream,
+                              const uint32_t* sel_mask = nullptr, int mask_words = 0, int64_t pos = 0,
+                              void* out_f16 = nullptr, int out_f16_stride = 0);
 
 /// 4-query x 8-head packed FP16 WMMA dense causal prompt attention (dim=256, G=8, FP16 or Q8_0 KV)
-/// with optional fused output gate (att *= sigmoid(qg_gate)); replaces rocBLAS attend_batch on gfx11.
+/// with optional fused output gate (att *= sigmoid(qg_gate)) and direct padded FP16 output (`out_f16`);
+/// replaces rocBLAS attend_batch on gfx11.
 bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                          int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
-                         const float* qg_gate, void* stream);
+                         const float* qg_gate, void* stream,
+                         void* out_f16 = nullptr, int out_f16_stride = 0);
 
 /// True when gfx11/gfx12 WMMA chunk-16 GDN prompt recurrence is active (default ON, opt-out STRATA_POLY_GDN_PROMPT=0).
 bool q4_gdn_prompt_enabled();
@@ -779,6 +1289,16 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
+
+/// Direct clamped FP16 output variant of q4_gdn_prompt_fused() on gfx11/gfx12: writes [rows, out_stride_h]
+/// FP16 directly into `out_f16` (for hip_f16_wmma_dense(B.wo)), eliminating f32_to_f16_vec4_kernel and
+/// halving GDN output DRAM writes. `out_stride_h == 0` uses contiguous `v_heads * s_dim` (must be multiple of 4).
+bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, void* out_f16, int out_stride_h,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -933,15 +1453,25 @@ struct Q4MetalKvSeqs {
     static constexpr int kMax = 32;
     int n_rows = 0;
     int is_q8 = 0;
+    int is_nvfp4 = 0;   ///< mutually exclusive with is_q8 (1 = native NVFP4-G16 K/V in k_data/v_data)
     void* k_data[kMax] = {};
     void* k_scales[kMax] = {};
     void* v_data[kMax] = {};
     void* v_scales[kMax] = {};
+    const void* pfx_k_data[kMax] = {};
+    const void* pfx_k_scales[kMax] = {};
+    const void* pfx_v_data[kMax] = {};
+    const void* pfx_v_scales[kMax] = {};
+    int32_t pfx_len[kMax] = {};
 };
 
-/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 32 rows).
+/// True when batched multi-sequence NVFP4 attention on Metal is enabled (STRATA_METAL_BATCH_NVFP4, default ON; =0 disables).
+bool q4_metal_batch_nvfp4_enabled() noexcept;
+
+/// Single-launch multi-sequence K+V scatter store on Metal (FP16, Q8_0, or NVFP4-G16, up to 32 rows).
+/// `head_dim` is required when `seqs.is_nvfp4 != 0`.
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream);
+                            int kv_elems, void* stream, int head_dim = 0);
 
 /// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
@@ -951,31 +1481,38 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
 /// Single-launch multi-sequence QSA block scoring (up to 32 rows across sequences; per-row pool[t] and at[2*t]).
 void q4_qsa_score_seqs_metal(const float* idx_q, const float* const* pools, float* score, int score_stride,
                              int max_blocks, int idx_heads, int idx_dim, int idx_block, const long long* at,
-                             int rows, void* stream);
+                             int rows, void* stream,
+                             const float* const* pfx_pools = nullptr, const int32_t* pfx_blocks = nullptr,
+                             const int32_t* max_blocks_row = nullptr);
 
 /// Native FP16 idx_pool variants on Metal (clamps pooled keys to [-65504, 65504] before FP16 store; halves
 /// idx_pool VRAM & scoring bandwidth and eliminates q4_qsa_pack_k staging in Metal 4 MPP prefill).
 void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
                            int64_t pos, int64_t turn0, int rows, float eps, void* stream,
-                           const long long* at = nullptr, const int32_t* block_axes = nullptr);
+                           const long long* at = nullptr, const int32_t* block_axes = nullptr,
+                           int32_t pfx_blocks = 0);
 
 struct Q4IdxSeqsF16 {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 64;
     float* raw_ring[kMax] = {};
     uint16_t* pool[kMax] = {};
 };
 void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
                                 const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
-                                int sections, int rows, float eps, void* stream);
+                                int sections, int rows, float eps, void* stream,
+                                const int32_t* pfx_blocks = nullptr);
 
 void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
                       int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                      const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false);
 
 void q4_qsa_score_seqs_metal_f16(const float* idx_q, const uint16_t* const* pools, float* score, int score_stride,
                                  int max_blocks, int idx_heads, int idx_dim, int idx_block, const long long* at,
-                                 int rows, void* stream);
+                                 int rows, void* stream,
+                                 const uint16_t* const* pfx_pools = nullptr, const int32_t* pfx_blocks = nullptr,
+                                 const int32_t* max_blocks_row = nullptr);
 
 /// Single-launch multi-sequence exact radix top-K selection (reads per-row position from at[2*t]).
 void q4_qsa_topk_seqs_metal(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -993,7 +1530,7 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  const SeqStates& conv, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
                                  float* ro_beta, const float* dt, const float* a, const SeqStates& delta,
                                  const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads, int k_heads,
-                                 int total_rows, float eps, void* stream);
+                                 int total_rows, float eps, void* stream, bool state_bf16 = false);
 
 /// Per-layer metadata for single-launch multi-sequence RO-GDN commit across all GDN layers and active sequences.
 struct Q4GdnRoSeqLayer {
@@ -1009,7 +1546,77 @@ struct Q4GdnRoSeqLayer {
 /// advancing sequence `si` by `keep[si]` accepted rows starting at stash row `first[si]`.
 void q4_gdn_commit_seqs_all_layers(const Q4GdnRoSeqLayer* h_layers, int n_layers, float* const* seq_states,
                                    const int* first, const int* keep, int n_seqs,
-                                   int s_dim, int v_heads, int k_heads, void* stream);
+                                   int s_dim, int v_heads, int k_heads, void* stream,
+                                   bool state_bf16 = false);
+
+/// Opt-in Apple10 QSA decode suite toggles (ALL default OFF / 0).
+bool metal_qsa_a10_fast_enabled() noexcept;
+void metal_qsa_a10_fast_set_override(int v) noexcept;
+bool metal_qsa_a10_fexp_enabled() noexcept;
+void metal_qsa_a10_fexp_set_override(int v) noexcept;
+bool metal_qsa_a10_merge_v2_enabled() noexcept;
+void metal_qsa_a10_merge_v2_set_override(int v) noexcept;
+bool metal_qsa_a10_cow_enabled() noexcept;
+void metal_qsa_a10_cow_set_override(int v) noexcept;
+bool metal_qsa_seqs_split_boost_enabled() noexcept;
+void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
+bool metal_qsa_decode_shared_pfx_enabled() noexcept;
+void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
+
+/// Opt-in cross-chip parallel decode QSA top-K toggle (STRATA_METAL_QSA_TOPK_DECODE_PAR, default OFF / 0).
+bool q4_metal_qsa_topk_decode_par_enabled() noexcept;
+void set_qsa_topk_decode_par_for_test(int mode) noexcept;
+
+/// Opt-in Apple10 1-dispatch U16 QSA decode score + 2-stage U16 top-K toggle (STRATA_METAL_QSA_DECODE_U16, default OFF / 0).
+bool q4_metal_qsa_decode_u16_enabled() noexcept;
+void set_qsa_decode_u16_for_test(int mode) noexcept;
+
+/// Unified pre-check verifying all combined Score + TopK constraints before launching U16 decode score.
+bool q4_qsa_decode_u16_supported(int score_stride, int max_blocks, int idx_heads, int idx_dim,
+                                 int idx_block, int top_blocks, int rows) noexcept;
+
+/// Opt-in Apple10 1-dispatch FP16-index -> U16 QSA decode score (max_blocks > 16384 only).
+bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
+                             int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                             int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                             bool uniform_committed = false);
+
+/// Opt-in Apple10 2-stage 8-bank Zero-Bitset U16 QSA decode top-K (score_stride > 16384 only).
+bool q4_qsa_topk_decode_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                            int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                            void* stream, const long long* at = nullptr, bool per_row_at = false);
+
+/// POD descriptor for multi-segment shared-prefix QSA scoring (up to 16 segments, 32 total rows).
+struct QsaA10SharedPfxScoreDesc {
+    static constexpr int kMaxSegs = 16;
+    static constexpr int kMaxRows = 32;
+    const void* pfx_idx_pool = nullptr;
+    int32_t pfx_blocks = 0;
+    int32_t n_segs = 0;
+    int32_t total_rows = 0;
+    int32_t uniform_committed = 0;
+    const void* sfx_idx_pool[kMaxSegs]{};
+    const long long* seg_at[kMaxSegs]{};
+    int64_t seg_pos[kMaxSegs]{};
+    int32_t seg_first[kMaxSegs]{};
+    int32_t seg_rows[kMaxSegs]{};
+};
+
+/// Opt-in Apple10 shared-prefix single-tile QSA score (FP16 or FP32 idx_pool, optional suffix segments).
+bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
+                                 float* score, int score_stride, int max_blocks,
+                                 int idx_heads, int idx_dim, int idx_block,
+                                 bool f16_idx, void* stream);
+
+/// Opt-in Apple10 multi-sequence QSA attend (Q8_0 or FP16, dim == 256, up to 32 rows).
+bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
+                            const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                            const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                            float* part_buf, size_t part_floats,
+                            int dim, int n_head, int n_kv, float scale, void* stream);
+
+/// Pre-compile enabled Apple10 QSA decode pipelines (no-op when disabled or on non-Apple10; 0 GPU bytes).
+void q4_qsa_a10_warm_pipelines();
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----
@@ -1073,5 +1680,22 @@ void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned lon
 /// Empties a layer's cache (a sequence switch, a prompt-cache load, a truncation).
 void q4_hk_clear(uint64_t* ent, int slots, void* stream);
 bool q4_hk_supported();
+
+#if defined(STRATA_GPU_METAL)
+/// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in
+/// `S.miss_blk`, claims cache/bypass slots into `S.miss_slot`, synchronizes `stream`, checks overflow/error flags,
+/// and returns the number of missing 4-row blocks `n_miss` for the host to fill from the cold file.
+/// If `overflow_out` is non-null and bypass/claim capacity overflows, cleans `S.mark` + `ent`, sets `*overflow_out = true`,
+/// and returns -1 so callers can retry with a smaller row slice.
+int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
+                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out = nullptr);
+
+/// Stage 2 of Metal hybrid file-backed host-KV block cache: resolves `-2` entries in `out_ids` using `S.mark` and
+/// `S.miss_slot`, clears `S.mark` for missed blocks, zeros next parity counters, and updates totals & clock.
+/// Passing `n_miss == 0` skips the resolve pass and runs a minimal 1-threadgroup counter/clock update.
+void q4_hk_resolve_unmark(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                          int ring, const Q4HkScratch& S, void* stream, int n_miss = -1);
+#endif
 
 }  // namespace strata::poly

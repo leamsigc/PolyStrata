@@ -1605,14 +1605,17 @@ void Inkling2::guess_block(int32_t token) {
         void*& g = ds_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1620,7 +1623,7 @@ void Inkling2::guess_block(int32_t token) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb);
     } else {
         ds_block(nb);
@@ -1644,14 +1647,17 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
         void*& g = ds_fused_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb, true);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1659,7 +1665,7 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb, true);
     } else {
         ds_block(nb, true);
@@ -2354,6 +2360,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             void* nq = xq_;
             ink_norm_many_q8_rows(&nx, &nw, &ny, &nq, 1, n_embd_, rows, rms_eps_, st_);
 #else
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                               sum_threads(n_embd_), st_);
 #endif
@@ -2374,6 +2381,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             float* y[2] = {gain_, forget_};
             const int outs[2] = {n_embd_, n_embd_};
             gemv_set(w, x, y, outs, 2, rank_, rows, st_);
+            hip_xn_f16_rows_ = 0;
             ink_gate_norm_q8_rows(mixf_, msg, gain_, forget_, mixf_, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                   st_);
             return true;
@@ -2409,6 +2417,7 @@ bool Inkling2::control_ffn_row(const float* msg, const Ctrl& c, const Block& B, 
         void* nq = xq;
         ink_norm_many_q8(&nx, &nw, &ny, &nq, 1, n_embd_, rms_eps_, st_);
 #else
+        hip_xn_f16_rows_ = 0;
         kernels::native_add_rms_norm_q8_1(mixf, nullptr, fp(B.ffn_norm), xn, xq, n_embd_, 1, rms_eps_,
                                           sum_threads(n_embd_), st_);
 #endif
@@ -3457,6 +3466,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix(aoraw_, past_a(run_slot(il, 0)), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                      streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_,
                      ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3466,6 +3476,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, 1);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3479,6 +3490,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix_rows(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                           streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n,
                           ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3488,6 +3500,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, n);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3557,6 +3570,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     float* mixed[1] = {mixf_};
     const bool ffn_mix_q8 = n < kStageRows && !looped && sum_threads(n_embd_) == 1024;
     if (ffn_mix_q8) {   // the mix, add_rms_norm_q8_1's norm and quantization
+        hip_xn_f16_rows_ = 0;
         ink_mix_norm(streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n, fp(B.ffn_norm), xn_,
                      rms_eps_, st_, xq_, true);
     } else {
@@ -3566,6 +3580,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         const bool ffn_done = looped && n < kStageRows && control_ffn(msg[3], B.ctrl[3], B, n);
         if (!ffn_done) {
             if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         }

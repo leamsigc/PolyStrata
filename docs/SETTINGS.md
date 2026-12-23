@@ -501,7 +501,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (279)
+## Switches that go back to earlier behaviour (280)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -670,6 +670,7 @@ version made it the default.
 | `STRATA_POLY_FULL_GRAPH` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GDN_PROMPT` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GDN_RO_VERIFY` | text | NVIDIA and AMD | - | - |
+| `STRATA_POLY_GPU_RESIDENT_SLOTS` | number | NVIDIA and AMD, Intel Arc, Mac | - | - |
 | `STRATA_POLY_GRAMMAR` | on / off | NVIDIA and AMD | - | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_GR_FAST` | on / off | NVIDIA and AMD, Intel Arc | - | - |
 | `STRATA_POLY_GR_MMA` | on / off | NVIDIA and AMD | - | - |
@@ -783,7 +784,7 @@ version made it the default.
 | `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_VMM_READDRESS` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_WDDM_OTHERS` | number | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
-| `STRATA_WDDM_SHARED_GUARD` | number | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_WDDM_SHARED_GUARD` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_WDDM_SHARED_RESERVE_MIB` | number | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_WIN_DIRECT_UPLOAD` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |

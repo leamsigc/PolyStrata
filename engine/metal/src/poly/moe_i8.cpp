@@ -96,7 +96,7 @@ const std::string& moe_i8_source() {
 bool moe_i8_ready() {
     static const bool ok = [] {
         std::string err;
-        return gpu::metal::pipeline("poly_moe_i8", moe_i8_source().c_str(), "poly_gemm_i8_row_moe_64_64", err) !=
+        return strata::poly::metal_detail::pipeline("poly_moe_i8", moe_i8_source().c_str(), "poly_gemm_i8_row_moe_64_64", err) !=
                nullptr;
     }();
     return ok;
@@ -402,22 +402,22 @@ void warm_moe_i8_pipelines() {
     const auto& src = moe_i8_source();
     std::string err;
     for (const char* k : {"poly_gather_i8_row", "poly_gemm_i8_row_moe_64_64", "poly_gemm_i8_row_moe_128_64"}) {
-        gpu::metal::pipeline("poly_moe_i8", src.c_str(), k, err);
+        strata::poly::metal_detail::pipeline("poly_moe_i8", src.c_str(), k, err);
     }
     if (mode == MoeI8Mode::Row) {
-        gpu::metal::pipeline("poly_moe_i8", src.c_str(), "poly_swiglu_clamp_i8_row", err);
+        strata::poly::metal_detail::pipeline("poly_moe_i8", src.c_str(), "poly_swiglu_clamp_i8_row", err);
     } else if (mode == MoeI8Mode::K256Down) {
         for (const char* k : {"poly_swiglu_clamp_i8_k256",
                               "poly_gemm_i8_k256_moe_64_64", "poly_gemm_i8_k256_moe_128_64"}) {
-            gpu::metal::pipeline("poly_moe_i8", src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_moe_i8", src.c_str(), k, err);
         }
     }
     for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0", "iq3_xxs", "iq3_s", "iq2_xxs", "iq2_xs", "iq2_s"}) {
         const std::string r = std::string("poly_dq_i8_row_moe_") + t;
-        gpu::metal::pipeline("poly_moe_i8", src.c_str(), r.c_str(), err);
+        strata::poly::metal_detail::pipeline("poly_moe_i8", src.c_str(), r.c_str(), err);
         if (mode == MoeI8Mode::K256Down) {
             const std::string k = std::string("poly_dq_i8_k256_moe_") + t;
-            gpu::metal::pipeline("poly_moe_i8", src.c_str(), k.c_str(), err);
+            strata::poly::metal_detail::pipeline("poly_moe_i8", src.c_str(), k.c_str(), err);
         }
     }
 }
@@ -467,7 +467,8 @@ bool metal_moe_i8_gu(const MoeI8GuParams& p) {
     if (max_e < 1u) return false;
 
     const size_t need = total_need(max_e);
-    void* base = dq_store_ensure(need);
+    DqStoreLease dq_lease = dq_store_ensure_leased(need, p.stream);
+    void* base = dq_lease.ptr;
     if (!base) return false;
 
     uint8_t* p_base = static_cast<uint8_t*>(base);
@@ -562,7 +563,8 @@ bool metal_moe_i8_down(const MoeI8DownParams& p) {
     if (max_e < 1u) return false;
 
     const size_t need = total_need(max_e);
-    void* base = dq_store_ensure(need);
+    DqStoreLease dq_lease = dq_store_ensure_leased(need, p.stream);
+    void* base = dq_lease.ptr;
     if (!base) return false;
 
     uint8_t* p_base = static_cast<uint8_t*>(base);

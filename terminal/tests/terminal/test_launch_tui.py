@@ -811,12 +811,24 @@ class AccessStep(Base):
 
 
 class SaveAndRun(Base):
-    def reach(self):
-        return ("enter",) * 8 + ("n", "enter")
+    async def wait_until(self, pilot, ready, description):
+        deadline = time.monotonic() + 5
+        while not ready():
+            if time.monotonic() >= deadline:
+                self.fail(f"Timed out waiting for {description}")
+            await pilot.pause(0.025)
 
     def test_summary_and_save_then_launch(self):
         async def case(app, pilot, ctx):
-            await press(pilot, *("enter",) * 7, "n", "enter")
+            # The Drafting screen only appears on machines that can run DFlash2.
+            for step in ("start", "model", "folder", "context", "pictures", "drafting", "parallel", "tuning", "advanced", "access"):
+                if step == "drafting" and app.current == "parallel":
+                    continue
+                self.assertEqual(app.current, step)
+                await pilot.press("n" if step == "advanced" else "enter")
+                await self.wait_until(pilot, lambda: app.current != step, f"the screen after {step}")
+            self.assertEqual(app.current, "save")
+            await self.wait_until(pilot, lambda: "Save as preset, then launch" in text_of(app), "the launch summary")
             t = text_of(app)
             self.assertIn("Save as preset, then launch", t)
             self.assertIn("Qwen3.8-Flash-Next IQ3_S", t)
@@ -825,8 +837,8 @@ class SaveAndRun(Base):
             self.assertRegex(t, r"Download +the engine for your graphics card")      # T2: the list of downloads, with sizes
             self.assertIn("the model, 84 GB", t)
             self.assertIn("This computer only, port 8080", t)
-            await press(pilot, "enter")                               # Save as a preset and launch
-            await pilot.pause(0.8)
+            await pilot.press("enter")                               # Save as a preset and launch
+            await self.wait_until(pilot, lambda: app.result is not None, "launch after saving")
             self.assertEqual([p.name for p in store.list_presets()], ["IQ3_S 128K"])
             self.assertEqual(FakeRunner.instances[0].s.name, "IQ3_S 128K")
             self.assertIsNotNone(app.result)
@@ -892,13 +904,13 @@ class SaveAndRun(Base):
             store.save(S.LaunchSettings(name="T", family="qwen", model="IQ3_XXS", context=32768))
             FakeRunner.behaviour = "fail"
             app.start_preset("T")
-            await pilot.pause(0.6)
+            await self.wait_until(pilot, lambda: "Press r to try again" in flat(app), "the retry prompt")
             t = flat(app)
             self.assertIn("Not enough disk space", t)
             self.assertIn("Press r to try again", t)
             FakeRunner.behaviour = "ok"
-            await press(pilot, "r")
-            await pilot.pause(0.8)
+            await pilot.press("r")
+            await self.wait_until(pilot, lambda: app.result is not None, "launch after retrying")
             self.assertIsNotNone(app.result)
         self.run_app(case)
 

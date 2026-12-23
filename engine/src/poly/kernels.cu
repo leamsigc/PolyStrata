@@ -2166,34 +2166,25 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     __shared__ float part[8];
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
-    // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
-    float scale = 1.0f;
-    if (eps >= 0.0f) {
-        float ss = 0.0f;
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
-        ss = block_sum(ss, part);
-        scale = 1.0f / sqrtf(ss / float(dim) + eps);
-    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
     const int tok = blockIdx.x / heads;
     // at_stride: a row of its own sequence, its turn at[tok * at_stride] (head_norm_rope_rows())
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
-    const bool norm_pair = n_rot < 0;
-    const int rot = norm_pair ? -n_rot : n_rot;
-    const int half = rot / 2;
+    const int half = n_rot / 2;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        if (i >= rot) {
+        if (i >= n_rot) {
             yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
             continue;
         }
-        const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
-        const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
-        const int i0 = norm_pair ? (2 * j) : j;
-        const int i1 = norm_pair ? (2 * j + 1) : (j + half);
+        const int j = i < half ? i : i - half;
         const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
         const float turn = p * powf(theta_scale, float(j));
         const float theta = freq ? turn / freq[j] : turn;
-        const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
-        const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
+        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
         if constexpr (YARN) {
             // ggml's rope_yarn: the interpolated angle, mixed with the extrapolated one by the ramp over the pairs
             // (rope_yarn_ramp: pair j's place between corr_low and corr_high), and the magnitude on cos and sin
@@ -2205,10 +2196,10 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
                 angle = interp * (1.0f - ramp) + theta * ramp;
             }
             const float c = cosf(angle) * yarn.mscale, s = sinf(angle) * yarn.mscale;
-            yr[i] = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+            yr[i] = i < half ? x0 * c - x1 * s : x0 * s + x1 * c;
         } else {
             (void) yarn;
-            yr[i] = first ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+            yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
         }
     }
 }
@@ -3584,7 +3575,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     float sum = 0.0f;
     const auto one = [&](float v, int i) {
         if (v == m) at = min(at, i);
-        if (v > m - 20.0f) sum += expf(v - m);
+        if (v - m > -20.0f) sum += expf(v - m);
     };
 #pragma unroll 4
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {

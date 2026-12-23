@@ -4,7 +4,7 @@
 //   2. DeepSeek4, Glm5Next, and Inkling2 GPU round-trip: save_extra_only() matches save_layer()/save_slots()
 //      byte-for-byte across unwrapped and wrapped positions, load_extra() restores exact active rows after poisoning,
 //      and burst_needs_extra() respects ring disjointness (plus BasinKV rollback safety on Inkling2).
-//   3. Flint, Gemma4, Kolibri1, Spark25 (and Laguna on CUDA/HIP) burst_needs_extra() boundary behavior.
+//   3. Flint, Gemma4, Kolibri1 (and Laguna on CUDA/HIP) burst_needs_extra() boundary behavior.
 //   4. Real Engine::burst_window() + Engine::burst_keep() zero-copy skip vs save/restore dispatch.
 //
 // Exit 0: all checks passed; 77: no GPU device available.
@@ -18,7 +18,6 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "laguna.hpp"
 #endif
-#include "spark25.hpp"
 #include "swa_ring_watermark.hpp"
 
 #include <cuda_runtime.h>
@@ -645,17 +644,6 @@ struct SaveExtraOnlyTestAccess {
             ko.blocks_.clear();
             ko.n_swa_ = 0;
             CHECK(!ko.burst_needs_extra(5), "kolibri1: extra_bytes()==0 -> false");
-        }
-        {
-            Spark25 sp;
-            sp.n_kv_ = 2;
-            sp.head_dim_ = 32;
-            sp.ring_ = 12;
-            sp.keep_ = 8;
-            sp.n_swa_ = 1;
-            check_bounds(sp, "spark25: burst_needs_extra boundaries");
-            sp.n_swa_ = 0;
-            CHECK(!sp.burst_needs_extra(5), "spark25: extra_bytes()==0 -> false");
         }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         {

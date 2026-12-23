@@ -731,7 +731,7 @@ void attn_part_f32(unsigned gx, unsigned gy, unsigned bx, void* st, const float*
             const int tile_idx = cu.bx(), chunk = cu.by(), tid = cu.tx();
             const int kvh = tile_idx / q_tiles;
             const int qt = tile_idx % q_tiles;
-            const int gqa = n_heads / n_kv;
+            const int gqa = q_tiles * 4;
             const int n_tiles = n_kv * q_tiles;
 
             const int s = *anchor_pos;
@@ -748,7 +748,7 @@ void attn_part_f32(unsigned gx, unsigned gy, unsigned bx, void* st, const float*
                 const int a = i / (kHd / 4), d4 = i % (kHd / 4);
                 const int row = a >> 2, g = qt * 4 + (a & 3);
                 sycl::float4 v(0.f, 0.f, 0.f, 0.f);
-                if (row < n_blk && g < gqa) {
+                if (row < n_blk) {
                     v = *reinterpret_cast<const sycl::float4*>(q + ((size_t) row * n_heads + kvh * gqa + g) * kHd +
                                                                d4 * 4);
                     v *= scale;
@@ -829,8 +829,8 @@ void attn_part_f32(unsigned gx, unsigned gy, unsigned bx, void* st, const float*
                     for (int i = 0; i < 4; ++i)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2, g = qt * 4 + (qi & 3);
-                            bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
+                            const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                            bool ok = (row < n_blk) && (k < nkeys);
                             if (ok) {
                                 if (k < nctx) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                                 else if (is_causal) ok = (k - nctx) <= row;
@@ -947,7 +947,7 @@ void attn_part_xmx_t(unsigned gx, unsigned gy, void* st, const float* q, const v
             const int tile_idx = cu.bx() * QT + (tid >> 6);
             const int sgi = (tid >> 4) & 3, lane = tid & 15;
             const int kvh = tile_idx / q_tiles, qt = tile_idx % q_tiles;
-            const int gqa = n_heads / n_kv, n_tiles = n_kv * q_tiles;
+            const int gqa = q_tiles * 4, n_tiles = n_kv * q_tiles;
             const int s = *anchor_pos;
             const int lo = (window > 0 && s - (window - 1) > 0) ? s - (window - 1) : 0;
             const int nctx = s - lo;
@@ -1011,11 +1011,9 @@ void attn_part_xmx_t(unsigned gx, unsigned gy, void* st, const float* q, const v
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int row = (sgi * 8 + r) >> 2;
-                const int g = qt * 4 + (r & 3);
-                const float* qp = q + ((size_t) row * n_heads + kvh * gqa + g) * kHd + lane;
+                const float* qp = q + ((size_t) row * n_heads + kvh * gqa + qt * 4 + (r & 3)) * kHd + lane;
 #pragma unroll
-                for (int ks = 0; ks < kHd / 16; ++ks)
-                    a[ks][r] = (short) f2bf(row < n_blk && g < gqa ? qp[ks * 16] * scale : 0.0f);
+                for (int ks = 0; ks < kHd / 16; ++ks) a[ks][r] = (short) f2bf(row < n_blk ? qp[ks * 16] * scale : 0.0f);
             }
             // S: lane = key nt * 16 + lane, element r = query
             f8v sc[4];
@@ -1036,12 +1034,11 @@ void attn_part_xmx_t(unsigned gx, unsigned gy, void* st, const float* q, const v
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int row = (sgi * 8 + r) >> 2;
-                const int g = qt * 4 + (r & 3);
                 float mx = -kInf;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int t = nt * 16 + lane, k = k_begin + t;
-                    bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
+                    bool ok = (row < n_blk) && (k < nkeys);
                     if (ok) {
                         if (k < nctx) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                         else if (is_causal) ok = (k - nctx) <= row;
@@ -1155,10 +1152,10 @@ void attn_merge(unsigned gx, unsigned bx, void* st, const float* part, const int
         const int tile_idx = a >> 5, qi = a & 31, d = cu.tx();
         const int kvh = tile_idx / q_tiles;
         const int qt = tile_idx % q_tiles;
-        const int gqa = n_heads / n_kv;
+        const int gqa = q_tiles * 4;
         const int n_tiles = n_kv * q_tiles;
         const int row = qi >> 2, g = qt * 4 + (qi & 3);
-        if (row >= n_blk || g >= gqa) return;
+        if (row >= n_blk) return;
 
         const int s = *anchor_pos;
         const int lo = (window > 0 && s - (window - 1) > 0) ? s - (window - 1) : 0;

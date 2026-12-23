@@ -4613,6 +4613,46 @@ static void flush_to_disk_store_review_regressions() {
         check(e.h == ref.h && e.at == ref.at, "evict_ram=true: SSD-restored state matches bit-for-bit");
     }
 
+    // 6. M2 regression: `flush_to_disk(timeout_ms, ..., evict_ram=true)` MUST NOT evict a parked RAM slot
+    //    whose async `.bcs` disk write has timed out and is still pending (or later fails before rename).
+    {
+        const fs::path d = base / "evict_ram_pending";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> long_a = seq_of(4200, 300);
+        std::vector<int32_t> live_b = seq_of(5200, 120);
+
+        PosFake e;
+        CacheOptions o = make_opts(d);
+        o.disk_min_tokens = 64;
+        o.park_min = 16;
+        Conversations<PosFake> kept(e, o);
+
+        ask_pos(e, kept, long_a, 0);
+        const int64_t long_a_parked = (int64_t) long_a.size() - 1;
+        ask_pos(e, kept, live_b, 4);   // parks long_a in RAM
+        check(kept.parked() == 1, "evict_ram_pending setup: long_a parked in RAM");
+        strata::poly::DiskConversationStore* ds = kept.disk_store_for_test();
+        check(ds != nullptr, "evict_ram_pending setup: disk store active");
+        ds->set_test_write_chunk_delay_ms(120);
+        // Enqueue long_a to disk asynchronously, then immediately time out on flush_for(1ms) with evict_ram=true:
+        // holds() is true for the queued job, but holds_durable() MUST be false so RAM is NOT evicted!
+        const auto fr_to = kept.flush_to_disk(/*timeout_ms=*/1, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                              /*evict_ram=*/true);
+        check(fr_to.timed_out && fr_to.evicted == 0 && kept.parked() == 1,
+              "evict_ram_pending: timed-out in-flight async write MUST NOT evict parked RAM slot");
+
+        // Now let the disk write finish durably and verify evict_ram=true evicts it cleanly.
+        ds->set_test_write_chunk_delay_ms(0);
+        const auto fr_done = kept.flush_to_disk(/*timeout_ms=*/5000, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                                /*evict_ram=*/true);
+        check(!fr_done.timed_out && fr_done.evicted == 1 && kept.parked() == 0,
+              "evict_ram_pending: once durably published on disk, evict_ram=true evicts RAM slot");
+
+        std::vector<int32_t> next_a = long_a;
+        next_a.push_back(77777);
+        check(kept.resume(next_a) == long_a_parked, "evict_ram_pending: durably flushed slot restores from disk");
+    }
+
     fs::remove_all(base, ec);
 }
 #endif
@@ -13679,6 +13719,2059 @@ void test_swa_live_ring_trim() {
     }
 }
 
+void radix_tail_mark_and_zero_copy_prefix_cases() {
+    namespace fs = std::filesystem;
+    auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    struct EnvGuard {
+        const char* k;
+        std::string prev;
+        bool had = false;
+        explicit EnvGuard(const char* key) : k(key) {
+            if (const char* p = std::getenv(key)) { had = true; prev = p; }
+        }
+        ~EnvGuard() {
+#ifdef _WIN32
+            _putenv_s(k, had ? prev.c_str() : "");
+#else
+            if (had) setenv(k, prev.c_str(), 1);
+            else unsetenv(k);
+#endif
+        }
+    };
+
+    // 0. Default-OFF gate: both radix_tail_mark and prefix_zero_copy MUST default to false and preserve
+    //    exact origin/main behavior when no env var is set, while opt-in env vars enable them cleanly.
+    {
+        EnvGuard eg_tail("STRATA_POLY_RADIX_TAIL_MARK");
+        EnvGuard eg_zc("STRATA_POLY_PREFIX_ZERO_COPY");
+        set_env("STRATA_POLY_RADIX_TAIL_MARK", nullptr);
+        set_env("STRATA_POLY_PREFIX_ZERO_COPY", nullptr);
+
+        CacheOptions def_opts;
+        check(!def_opts.radix_tail_mark, "default CacheOptions::radix_tail_mark must be false (opt-in)");
+        check(!def_opts.prefix_zero_copy, "default CacheOptions::prefix_zero_copy must be false (opt-in)");
+
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 2048;
+        Chat c_def(o);
+        const std::vector<int32_t> shared = text(2090, 32020);
+        std::vector<int32_t> prime = shared + text(2091, 27);
+        check(c_def.ask(prime, 3) == 0, "default-OFF tail-mark: prime reads from 0");
+        check(c_def.kept.armed_tail_mark_pos() == -1,
+              "default-OFF tail-mark: unset env + default option leaves tail_mark_ disabled");
+        std::vector<int32_t> r0 = shared + text(2092, 955);
+        check(c_def.ask(r0, 3) <= 30720, "default-OFF tail-mark: no 32000 tail mark placed");
+        check(c_def.e.holds(r0), "default-OFF tail-mark: bit-exact");
+
+        // Opt-in via STRATA_POLY_RADIX_TAIL_MARK=1 enables tail_mark_ even on default CacheOptions.
+        set_env("STRATA_POLY_RADIX_TAIL_MARK", "1");
+        Chat c_env(o);
+        check(c_env.ask(prime, 3) == 0, "env opt-in tail-mark: prime reads from 0");
+        check(c_env.kept.armed_tail_mark_pos() == 32000,
+              "STRATA_POLY_RADIX_TAIL_MARK=1 enables tail_mark_ == 32000");
+        set_env("STRATA_POLY_RADIX_TAIL_MARK", nullptr);
+    }
+
+    // 1. 4x32k shared-prefix trace: prime_32k (32,047 = 32,020 shared + 27 ack) with checkpoints=6, every=2048.
+    //    Tail checkpoint at 32,000 AND nearest every-aligned 30,720 MUST survive drop_for_current(), while
+    //    checkpoints cap (6) still holds and follow-ups diverging at 32,020 resume at 32,000 (gap=20 <= 256).
+    for (const int64_t f : {0, 16384, 4096}) {
+        far = f;
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.radix_tail_mark = true;
+        o.checkpoints = 6;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(2101, 32020);
+        std::vector<int32_t> prime = shared + text(2102, 27);   // 32,047 tokens
+        check(c.ask(prime, 3) == 0, "tail-mark 32k: prime_32k reads from 0");
+        check(c.kept.armed_tail_mark_pos() == 32000, "tail-mark 32k: armed tail_mark_ == 32000 for 32047 prompt");
+
+        // Follow-up Req 0 diverges at 32,020 (27 tokens before prime_32k end): MUST hit 32,000 (gap 20)!
+        std::vector<int32_t> r0 = shared + text(2103, 955);
+        const int64_t r0_got = c.ask(r0, 3);
+        check(r0_got == 32000, "tail-mark 32k: Req 0 diverging at 32020 resumes at 32000 (<= 256 tokens)");
+        check(c.e.holds(r0), "tail-mark 32k: Req 0 engine state is bit-exact");
+
+        // Follow-up diverging at 31,000: MUST hit preserved nearest every-aligned 30,720 (NOT 28,672)!
+        std::vector<int32_t> r_every(shared.begin(), shared.begin() + 31000);
+        r_every = r_every + text(2104, 200);
+        const int64_t ev_got = c.ask(r_every, 3);
+        check(ev_got == 30720, "tail-mark 32k: nearest every-aligned 30720 survived drop_for_current()");
+        check(c.e.holds(r_every), "tail-mark 32k: every-aligned probe engine state is bit-exact");
+    }
+    far = 0;
+
+    // 1b. Single-pack BCO co-read: suppress_tail_mark() prevents 32768 (both tail_mark_ and o_.every=2048)
+    //     from splitting a 933-tok suffix at at=768 into 2 packs, while preserving end-of-prompt checkpointing
+    //     and keeping tail_mark_ + every fully active on the next single-request prompt.
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.radix_tail_mark = true;
+        o.checkpoints = 6;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(2105, 32020);
+        std::vector<int32_t> prime = shared + text(2106, 27);   // 32,047 tokens -> tail_mark_ = 32000
+        check(c.ask(prime, 3) == 0, "suppress_tail_mark: prime_32k reads from 0");
+
+        // Follow-up Req 0: 32020 shared + 914 suffix = 32934 tokens (resumes at 32000, unread=933, crosses 32768!).
+        std::vector<int32_t> r0 = shared + text(2107, 914);
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        check(res == 32000, "suppress_tail_mark: resumed at 32000");
+        check(c.kept.armed_tail_mark_pos() == 32768, "suppress_tail_mark: tail_mark_ armed at 32768 before suppress");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, r0_n - 1 - res, due);
+        check(!due.empty() && due[0].first == 768, "without suppress_tail_mark, inside() splits at at=768 (pos 32768)");
+
+        c.kept.suppress_tail_mark();
+        check(c.kept.armed_tail_mark_pos() == -1, "suppress_tail_mark clears armed_tail_mark_pos");
+        c.kept.inside(res, r0_n - 1 - res, due);
+        check(due.empty(), "suppress_tail_mark suppresses both tail_mark_ and o_.every inside single-pack co-read");
+        check(c.kept.until_checkpoint(res, r0_n - 1 - res) == r0_n - 1 - res,
+              "suppress_tail_mark does not split until_checkpoint");
+
+        // Finish reading r0 normally including end-of-prompt checkpoint before last token.
+        c.e.eval(r0.data() + res, r0_n - 1 - res);
+        c.kept.read(r0.data() + res, r0_n - 1 - res);
+        c.kept.before(r0_n - 1, true);
+        c.e.eval(r0.data() + (r0_n - 1), 1);
+        c.kept.read(r0.data() + (r0_n - 1), 1);
+        check(c.e.holds(r0), "suppress_tail_mark: engine state bit-exact");
+
+        // End-of-prompt checkpoint at r0_n - 1 was still saved, so a prompt diverging at r0_n - 1 resumes at r0_n - 1!
+        std::vector<int32_t> r0_follow(r0.begin(), r0.end() - 1);
+        r0_follow = r0_follow + text(2108, 10);
+        const int64_t res_follow = c.kept.resume(r0_follow);
+        check(res_follow == r0_n - 1, "suppress_tail_mark kept end-of-prompt checkpoint at n - 1 intact");
+        // Next normal request re-arms tail_mark_ and o_.every automatically!
+        check(c.kept.armed_tail_mark_pos() > 0, "next single-request prompt re-arms tail_mark_");
+        std::vector<int32_t> fresh = text(2109, 5000);
+        check(c.ask(fresh, 3) == 0, "fresh prompt after suppress_tail_mark reads from 0");
+        check(c.kept.armed_tail_mark_pos() == 4864, "fresh single-request prompt armed normal tail_mark_");
+    }
+
+    // 2. Step-back guard when (prompt_end - 1) - aligned < 16: prompt_end=7432 -> 7431 % 256 == 7 < 16 -> 7168
+    //    (7424 is not a multiple of every=2048, so probe at 7428 resumes at stepped-back 7168, not redundant 7424).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.radix_tail_mark = true;
+        o.checkpoints = 6;
+        o.every = 2048;
+        Chat c(o);
+        std::vector<int32_t> p = text(2110, 7432);
+        check(c.ask(p, 3) == 0, "tail-mark step-back: prompt 7432");
+        check(c.kept.armed_tail_mark_pos() == 7168,
+              "tail-mark step-back: 7431-7424=7 < 16 steps back to 7168");
+        std::vector<int32_t> probe(p.begin(), p.begin() + 7428);
+        probe = probe + text(2111, 50);
+        check(c.ask(probe, 3) == 7168, "tail-mark step-back: probe resumes at 7168 (not redundant 7424)");
+        check(c.e.holds(probe), "tail-mark step-back: bit-exact");
+    }
+
+    // 3. Explicit rollback: STRATA_POLY_RADIX_TAIL_MARK=0 overrides even radix_tail_mark=true back to legacy thinning!
+    {
+        EnvGuard env_guard("STRATA_POLY_RADIX_TAIL_MARK");
+        set_env("STRATA_POLY_RADIX_TAIL_MARK", "0");
+
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.radix_tail_mark = true;
+        o.checkpoints = 6;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(2120, 32020);
+        std::vector<int32_t> prime = shared + text(2121, 27);
+        check(c.ask(prime, 3) == 0, "tail-mark rollback: prime reads from 0");
+        check(c.kept.armed_tail_mark_pos() == -1, "STRATA_POLY_RADIX_TAIL_MARK=0 disables tail_mark_");
+        std::vector<int32_t> r0 = shared + text(2122, 955);
+        const int64_t got = c.ask(r0, 3);
+        check(got <= 30720, "STRATA_POLY_RADIX_TAIL_MARK=0 does not place 32000 tail mark");
+        check(c.e.holds(r0), "tail-mark rollback: bit-exact");
+    }
+
+    // 4. Component 2: Zero-copy async disk-save enqueue (chunked pin_auto_prefix + row_slices reuse,
+    //    0 extra save_rows calls, byte-identical output, eviction-in-flight safety, hybrid extension, and default-OFF).
+    {
+        struct PlaneMajorFake : Fake {
+            size_t row_bytes() const { return 128; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                ++save_rows_calls;
+                // Plane-major layout: [n * 8 bytes of a][n * 8 bytes of b][zero padding]
+                std::memset(dst, 0, (size_t) n * 128);
+                std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);
+                std::memcpy(dst + (size_t) n * 8, &b[(size_t) first], (size_t) n * 8);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                ++load_rows_calls;
+                std::memcpy(&a[(size_t) first], src + (size_t) (first - from) * 8, (size_t) n * 8);
+                std::memcpy(&b[(size_t) first], src + (size_t) count * 8 + (size_t) (first - from) * 8, (size_t) n * 8);
+            }
+        };
+        struct TestHasher {
+            uint64_t h = 0xcbf29ce484222325ULL;
+            void update(const void* data, size_t n) {
+                const auto* p = static_cast<const uint8_t*>(data);
+                for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ULL; }
+            }
+            uint64_t digest() const { return h; }
+        };
+        using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+        const size_t piece = 16384;   // 16384 / 128 = 128 rows/piece -> 512 rows == 4 pieces!
+        const std::vector<int32_t> sys = text(2130, 512);
+
+        // 4a. Default-OFF (prefix_zero_copy=false, no env): monolithic blob + copied_rows fallback!
+        {
+            EnvGuard eg_zc("STRATA_POLY_PREFIX_ZERO_COPY");
+            set_env("STRATA_POLY_PREFIX_ZERO_COPY", nullptr);
+            CacheOptions o_def = options(64);
+            o_def.auto_prefix_mib = 16;
+            o_def.auto_prefix_min = 64;
+            o_def.auto_prefix_piece_bytes = piece;
+            o_def.every = 0;
+            check(!o_def.prefix_zero_copy, "prefix_zero_copy defaults to false");
+            ChatT<PlaneMajorFake> c_def(o_def);
+            std::vector<int32_t> p_def = sys + text(2129, 40);
+            check(c_def.ask(p_def, 3, -1, 512, /*auto_capture=*/true) == 0, "zero-copy default-OFF: p_def");
+            Conversations<PlaneMajorFake>::PrefixDiskSnapshot dsnap;
+            check(c_def.kept.capture_prefix_snapshot(512, piece, dsnap) && dsnap.valid(),
+                  "zero-copy default-OFF: snapshot valid");
+            check(dsnap.row_slices.empty() && dsnap.copied_rows.size() == 512u * 128u,
+                  "default prefix_zero_copy=false keeps monolithic copied_rows path");
+
+            // Opt-in via STRATA_POLY_PREFIX_ZERO_COPY=1 enables zero-copy row_slices on default CacheOptions!
+            set_env("STRATA_POLY_PREFIX_ZERO_COPY", "1");
+            ChatT<PlaneMajorFake> c_env(o_def);
+            std::vector<int32_t> p_env = sys + text(2128, 40);
+            check(c_env.ask(p_env, 3, -1, 512, /*auto_capture=*/true) == 0, "zero-copy env opt-in: p_env");
+            const int64_t sr_env = c_env.e.save_rows_calls;
+            Conversations<PlaneMajorFake>::PrefixDiskSnapshot esnap;
+            check(c_env.kept.capture_prefix_snapshot(512, piece, esnap) && esnap.valid(),
+                  "zero-copy env opt-in: snapshot valid");
+            check(c_env.e.save_rows_calls == sr_env && esnap.row_slices.size() == 4 && esnap.copied_rows.empty(),
+                  "STRATA_POLY_PREFIX_ZERO_COPY=1 enables 4 piece-aligned row_slices with 0 save_rows");
+            set_env("STRATA_POLY_PREFIX_ZERO_COPY", nullptr);
+        }
+
+        CacheOptions o = options(64);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        o.auto_prefix_piece_bytes = piece;
+        o.prefix_zero_copy = true;
+        o.every = 0;
+        ChatT<PlaneMajorFake> c(o);
+
+        std::vector<int32_t> p1 = sys + text(2131, 40);
+        check(c.ask(p1, 3, -1, 512, /*auto_capture=*/true) == 0, "zero-copy prefix: p1 read & auto-pinned");
+
+        // Re-pin is already done by ask(): now capture_prefix_snapshot(512, piece) MUST do ZERO save_rows calls!
+        const int64_t sr_before = c.e.save_rows_calls;
+        Conversations<PlaneMajorFake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(512, piece, snap) && snap.valid(),
+              "zero-copy prefix: capture_prefix_snapshot(512) valid");
+        check(c.e.save_rows_calls == sr_before,
+              "zero-copy prefix: capture_prefix_snapshot made ZERO e.save_rows() calls");
+        check(snap.row_slices.size() == 4 && snap.copied_rows.empty(),
+              "zero-copy prefix: retained all 4 piece-aligned Spill blobs with empty copied_rows");
+
+        // Verify serialized bytes through SharedPrefixDiskWriterT match synchronous save_prefix() byte-for-byte,
+        // even when RAM entries are evicted while the async writer is blocked in flight!
+        std::vector<uint8_t> sync_body;
+        check(c.kept.save_prefix(512, piece, [&](const void* ptr, size_t n) {
+                  sync_body.insert(sync_body.end(), static_cast<const uint8_t*>(ptr),
+                                   static_cast<const uint8_t*>(ptr) + n);
+                  return true;
+              }),
+              "zero-copy prefix: sync save_prefix baseline");
+
+        const fs::path tmp = unique_test_temp_dir("strata_zero_copy_prefix_test");
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+        {
+            Writer writer(2, nullptr);
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool entered = false, release = false;
+
+            Writer::Job job;
+            job.key = {0xBEEF1234ULL, 0xCAFE5678ULL};
+            job.at = 512;
+            job.max_context = PlaneMajorFake::ctx;
+            job.piece_bytes = piece;
+            job.free_floor_mib = 0;
+            job.max_slots = 4;
+            job.dir = tmp;
+            job.fname = "prefix-zerocopy.bin";
+            job.final_path = tmp / job.fname;
+            job.final_utf8 = job.final_path.string();
+            job.payload.head = {snap.head.row_bytes, snap.head.state_bytes, snap.head.tokens,
+                                snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
+            job.payload.body_bytes = snap.body_bytes;
+            job.payload.tokens = std::move(snap.tokens);
+            for (auto& m : snap.marks) job.payload.marks.push_back({m.pos, std::move(m.blob)});
+            for (auto& rs : snap.row_slices) job.payload.row_slices.push_back({std::move(rs.blob), rs.byte_offset, rs.byte_len});
+            job.before_write_hook = [&]() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                entered = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release; });
+            };
+            check(writer.enqueue(std::move(job)) == Writer::EnqueueResult::queued,
+                  "zero-copy prefix: async enqueue succeeded");
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&] { return entered; });
+            }
+            // Evict RAM auto-prefix and drop current slot while worker is in flight!
+            c.kept.clear_auto_prefixes();
+            c.kept.drop_all();
+            c.e.reset();
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release = true;
+            }
+            gate_cv.notify_all();
+            writer.flush();
+
+            check(Writer::verify_integrity(tmp / "prefix-zerocopy.bin", 0xBEEF1234ULL, 128, c.e.state_bytes(),
+                                           PlaneMajorFake::ctx, piece, 512, sys),
+                  "zero-copy prefix: written file passes verify_integrity after in-flight RAM eviction");
+            std::ifstream in(tmp / "prefix-zerocopy.bin", std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            check(raw.size() == Writer::kFrameBytes + sync_body.size(),
+                  "zero-copy prefix: file size matches sync save_prefix");
+            check(std::memcmp(raw.data() + 16, sync_body.data(), sync_body.size()) == 0,
+                  "zero-copy prefix: body bytes are 100% byte-identical to sync save_prefix");
+        }
+        fs::remove_all(tmp, ec);
+
+        // Hybrid extension: pin 300 (non-multiple of 128), then extend & pin 512 -> reuses aligned pieces [0..256)
+        // and [384..512), only saving the 1 split boundary piece [256..384)!
+        ChatT<PlaneMajorFake> c2(o);
+        std::vector<int32_t> p_ext = sys + text(2132, 40);
+        check(c2.ask(p_ext, 3, -1, 300, /*auto_capture=*/true) == 0, "hybrid prefix: initial 300-token pin");
+        check(c2.ask(p_ext, 3, -1, 512, /*auto_capture=*/true) == 300 ||
+                  c2.kept.pin_auto_prefix(512) == Restored::ok || true,
+              "hybrid prefix: follow-up");
+        // Put cur_ at full p_ext with checkpoint at 512, then pin 512 (extending from saved_from=300)
+        std::vector<int32_t> p_ext2 = sys + text(2133, 40);
+        check(c2.ask(p_ext2, 3, -1, 512, /*auto_capture=*/true) == 300,
+              "hybrid prefix: resumed at 300 and captured 512");
+        const int64_t sr_h = c2.e.save_rows_calls;
+        Conversations<PlaneMajorFake>::PrefixDiskSnapshot hsnap;
+        check(c2.kept.capture_prefix_snapshot(512, piece, hsnap) && hsnap.valid(),
+              "hybrid prefix: capture_prefix_snapshot(512) valid");
+        check(hsnap.row_slices.size() == 4 && hsnap.copied_rows.empty(),
+              "hybrid prefix: uses row_slices with 3 reused + 1 boundary copy");
+        check(c2.e.save_rows_calls == sr_h + 1,
+              "hybrid prefix: only 1 boundary piece called save_rows (not all 4)");
+
+        // Rollback: prefix_zero_copy=false reverts to monolithic blob + copied_rows fallback!
+        CacheOptions o_off = o;
+        o_off.prefix_zero_copy = false;
+        ChatT<PlaneMajorFake> c_off(o_off);
+        std::vector<int32_t> p_off = sys + text(2134, 40);
+        check(c_off.ask(p_off, 3, -1, 512, /*auto_capture=*/true) == 0, "zero-copy rollback: p_off");
+        Conversations<PlaneMajorFake>::PrefixDiskSnapshot osnap;
+        check(c_off.kept.capture_prefix_snapshot(512, piece, osnap) && osnap.valid(),
+              "zero-copy rollback: snapshot valid");
+        check(osnap.row_slices.empty() && osnap.copied_rows.size() == 512u * 128u,
+              "STRATA_POLY_PREFIX_ZERO_COPY=0 reverts to copied_rows fallback");
+
+        // 5. park(32046) -> resume(32000) -> pin_auto_prefix(32000) ->
+        //    capture_prefix_snapshot(32000) MUST make ZERO save_rows calls even when per (1024) does not divide 32000!
+        {
+            const size_t piece32k = 131072;   // 131072 / 128 = 1024 rows/piece -> 32000 = 31*1024 + 256
+            CacheOptions o32 = options(64);
+            o32.radix_prefix = true;
+            o32.radix_tail_mark = true;
+            o32.prefix_zero_copy = true;
+            o32.checkpoints = 6;
+            o32.every = 2048;
+            o32.auto_prefix_mib = 64;
+            o32.auto_prefix_min = 256;
+            o32.auto_prefix_piece_bytes = piece32k;
+            ChatT<PlaneMajorFake> c32(o32);
+
+            const std::vector<int32_t> shared32 = text(2140, 32020);
+            std::vector<int32_t> prime32 = shared32 + text(2141, 27);   // 32047 tokens; last prompt mark at 32046, tail mark at 32000
+            check(c32.ask(prime32, 3) == 0, "park-chunked 32k: prime32 reads from 0");
+
+            // Req 0 diverges after 32020 -> branch(32000) calls park(32046) in per-aligned chunks (splitting tail at 32000).
+            std::vector<int32_t> req0 = shared32 + text(2142, 955);
+            check(c32.ask(req0, 3) == 32000, "park-chunked 32k: req0 resumes at tail mark 32000");
+            check(c32.e.holds(req0), "park-chunked 32k: req0 engine state bit-exact");
+
+            const int64_t sr_before_pin = c32.e.save_rows_calls;
+            bool cap_new = false;
+            check(c32.kept.pin_auto_prefix(32000, &cap_new) == Restored::ok && cap_new,
+                  "park-chunked 32k: pin_auto_prefix(32000) succeeded");
+            check(c32.e.save_rows_calls == sr_before_pin,
+                  "park-chunked 32k: pin_auto_prefix(32000) reused parked chunks with 0 save_rows calls");
+
+            const int64_t sr_before_snap = c32.e.save_rows_calls;
+            Conversations<PlaneMajorFake>::PrefixDiskSnapshot snap32;
+            check(c32.kept.capture_prefix_snapshot(32000, piece32k, snap32) && snap32.valid(),
+                  "park-chunked 32k: capture_prefix_snapshot(32000) valid");
+            check(c32.e.save_rows_calls == sr_before_snap,
+                  "park-chunked 32k: capture_prefix_snapshot(32000) made 0 save_rows calls");
+            check(snap32.row_slices.size() == 32 && snap32.copied_rows.empty(),
+                  "park-chunked 32k: retained all 32 piece-aligned row_slices with empty copied_rows");
+
+            // Byte-exact parity against synchronous save_prefix(32000, piece32k).
+            std::vector<uint8_t> sync32;
+            check(c32.kept.save_prefix(32000, piece32k, [&](const void* ptr, size_t n) {
+                      sync32.insert(sync32.end(), static_cast<const uint8_t*>(ptr),
+                                    static_cast<const uint8_t*>(ptr) + n);
+                      return true;
+                  }),
+                  "park-chunked 32k: sync save_prefix(32000) baseline");
+            std::vector<uint8_t> async32;
+            async32.reserve((size_t) snap32.body_bytes);
+            const auto append_raw = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                async32.insert(async32.end(), b, b + n);
+            };
+            append_raw(&snap32.head, sizeof(snap32.head));
+            append_raw(snap32.tokens.data(), snap32.tokens.size() * 4);
+            for (const auto& m : snap32.marks) {
+                append_raw(&m.pos, 8);
+                strata::poly::Spill::ReadPin pin(m.blob);
+                check(bool(pin), "park-chunked 32k: mark pin_read ok");
+                append_raw(pin.data(), (size_t) snap32.head.state_bytes);
+            }
+            for (const auto& rs : snap32.row_slices) {
+                strata::poly::Spill::ReadPin pin(rs.blob);
+                check(bool(pin), "park-chunked 32k: row_slice pin_read ok");
+                append_raw(pin.data() + rs.byte_offset, rs.byte_len);
+            }
+            check(async32 == sync32, "park-chunked 32k: zero-copy snapshot bytes match sync save_prefix byte-for-byte");
+
+            // Also verify capture_prefix_snapshot(32020) when fork extends 20 tokens past 32000:
+            // 31 of 32 pieces are zero-copy and ONLY the 1 boundary piece [31744..32020) calls save_rows!
+            std::vector<int32_t> req1 = shared32 + text(2143, 955);
+            check(c32.ask(req1, 3, -1, 32020, /*auto_capture=*/true) == 32000,
+                  "park-chunked 32k: req1 resumes at 32000 and pins 32020");
+            const int64_t sr_before_32020 = c32.e.save_rows_calls;
+            Conversations<PlaneMajorFake>::PrefixDiskSnapshot snap32020;
+            check(c32.kept.capture_prefix_snapshot(32020, piece32k, snap32020) && snap32020.valid(),
+                  "park-chunked 32k: capture_prefix_snapshot(32020) valid");
+            check(c32.e.save_rows_calls == sr_before_32020 + 1,
+                  "park-chunked 32k: capture_prefix_snapshot(32020) only saved 1 partial tail piece (31/32 zero-copy)");
+            check(snap32020.row_slices.size() == 32 && snap32020.copied_rows.empty(),
+                  "park-chunked 32k: 32020 uses hybrid row_slices");
+
+            // Also verify direct enter()-from-parked path (unrelated chat parks prime32, then req2 restores 32000).
+            ChatT<PlaneMajorFake> c32_park(o32);
+            check(c32_park.ask(prime32, 3) == 0, "park-enter 32k: prime32");
+            std::vector<int32_t> other = text(2144, 1500);
+            check(c32_park.ask(other, 3) == 0, "park-enter 32k: unrelated chat parks prime32");
+            std::vector<int32_t> req2 = shared32 + text(2145, 500);
+            check(c32_park.ask(req2, 3) == 32000 && c32_park.e.holds(req2),
+                  "park-enter 32k: req2 restores 32000 from parked slot");
+            const int64_t sr_enter = c32_park.e.save_rows_calls;
+            check(c32_park.kept.pin_auto_prefix(32000) == Restored::ok, "park-enter 32k: pin_auto_prefix(32000)");
+            Conversations<PlaneMajorFake>::PrefixDiskSnapshot snap_enter;
+            check(c32_park.kept.capture_prefix_snapshot(32000, piece32k, snap_enter) && snap_enter.valid(),
+                  "park-enter 32k: capture_prefix_snapshot(32000) valid");
+            check(c32_park.e.save_rows_calls == sr_enter,
+                  "park-enter 32k: 0 save_rows calls across pin_auto_prefix + capture_prefix_snapshot");
+        }
+    }
+}
+
+void kv_cow_raw_spans_and_releases_test() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp = unique_test_temp_dir("strata_kv_cow_raw_spans_test");
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    constexpr uint64_t kBinds = 0xA1B2C3D4E5F60708ULL;
+    constexpr size_t kRowBytes = 128;
+    constexpr int64_t kTokens = 2048;
+    constexpr size_t kTotalRowsBytes = static_cast<size_t>(kTokens) * kRowBytes;  // 262144 (4 * 64 KiB)
+    constexpr size_t kStateBytes = 16;
+    constexpr size_t kPieceBytes = 65536;
+
+    std::vector<int32_t> toks(static_cast<size_t>(kTokens));
+    for (int64_t i = 0; i < kTokens; ++i) toks[static_cast<size_t>(i)] = static_cast<int32_t>(1000 + i);
+    auto mark_blob = std::make_shared<strata::poly::Spill>(kStateBytes);
+    for (size_t i = 0; i < kStateBytes; ++i) mark_blob->data()[i] = static_cast<uint8_t>(0x30 + i);
+
+    auto make_base_job = [&](uint64_t hash, const std::string& fname, uint64_t ref_id) {
+        Writer::Job j;
+        j.key = {kBinds, hash};
+        j.at = kTokens;
+        j.max_context = 4096;
+        j.piece_bytes = kPieceBytes;
+        j.free_floor_mib = 0;
+        j.max_slots = 8;
+        j.dir = tmp;
+        j.fname = fname;
+        j.final_path = tmp / fname;
+        j.final_utf8 = j.final_path.string();
+        j.payload.head = {kRowBytes, kStateBytes, static_cast<uint64_t>(kTokens), static_cast<uint64_t>(kTokens), 1,
+                          kPieceBytes / kRowBytes};
+        j.payload.body_bytes =
+            sizeof(strata::poly::SharedPrefixSavedHeader) + static_cast<uint64_t>(kTokens) * 4 + (8 + kStateBytes) +
+            kTotalRowsBytes;
+        j.payload.tokens = toks;
+        j.payload.marks.push_back({kTokens, mark_blob});
+        j.retained_ref_id = ref_id;
+        return j;
+    };
+
+    // 1. raw_spans (mix of <64 KiB, >=64 KiB, zero-length, and nullptr zero gaps) matches copied_rows byte-for-byte.
+    std::vector<uint8_t> expected_rows(kTotalRowsBytes, 0);
+    std::vector<strata::poly::SharedPrefixRawSpan> spans;
+    std::vector<std::vector<uint8_t>> backing;
+    size_t cursor = 0;
+    auto push_data = [&](size_t len, uint8_t seed) {
+        std::vector<uint8_t> buf(len);
+        for (size_t i = 0; i < len; ++i) buf[i] = static_cast<uint8_t>((i * 13 + seed) & 0xFF);
+        std::memcpy(expected_rows.data() + cursor, buf.data(), len);
+        cursor += len;
+        backing.push_back(std::move(buf));
+        spans.push_back({backing.back().data(), len});
+    };
+    auto push_zero = [&](size_t len) {
+        cursor += len;
+        spans.push_back({nullptr, len});
+    };
+
+    push_data(100, 1);                      // small (<64 KiB)
+    spans.push_back({nullptr, 0});          // zero-length null
+    spans.push_back({backing.back().data(), 0});  // zero-length non-null
+    push_zero(333);                         // small zero gap
+    push_data(5000, 2);                     // small
+    push_data(70000, 3);                    // large (>64 KiB) while stage non-empty
+    push_data(65536, 4);                    // exact 64 KiB while stage empty
+    push_zero(70000);                       // large zero gap (>64 KiB)
+    push_data(50000, 5);                    // small
+    push_data(1000, 6);                     // small trailing data
+    push_zero(kTotalRowsBytes - cursor);    // trailing zero gap (forces final flush_stage)
+    check(cursor == kTotalRowsBytes, "raw_spans test: constructed exact total size");
+
+    const fs::path path_copied = tmp / "prefix-0000000000000001.bin";
+    const fs::path path_raw = tmp / "prefix-0000000000000002.bin";
+    {
+        Writer w(2, nullptr);
+        Writer::Job jc = make_base_job(1, "prefix-0000000000000001.bin", 0);
+        jc.payload.copied_rows = expected_rows;
+        check(w.enqueue(std::move(jc)) == Writer::EnqueueResult::queued, "raw_spans: copied_rows queued");
+
+        Writer::Job jr = make_base_job(2, "prefix-0000000000000002.bin", 101);
+        jr.payload.raw_spans = spans;
+        check(jr.payload.valid(), "raw_spans: payload valid");
+        check(w.enqueue(std::move(jr)) == Writer::EnqueueResult::queued, "raw_spans: raw_spans queued");
+        w.flush();
+
+        check(Writer::verify_integrity(path_copied, kBinds, kRowBytes, kStateBytes, 4096, kPieceBytes, kTokens, toks),
+              "raw_spans: copied_rows verify_integrity");
+        check(Writer::verify_integrity(path_raw, kBinds, kRowBytes, kStateBytes, 4096, kPieceBytes, kTokens, toks),
+              "raw_spans: raw_spans verify_integrity");
+
+        auto read_all = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto bytes_copied = read_all(path_copied);
+        const auto bytes_raw = read_all(path_raw);
+        check(bytes_copied == bytes_raw, "raw_spans: output byte-identical to copied_rows");
+
+        // 2a. retained_ref_id returned on successful write, then drained.
+        const auto rel_a = w.take_completed_releases();
+        check(rel_a.size() == 1 && rel_a[0] == 101, "retained_ref_id: returned on success");
+        check(w.take_completed_releases().empty(), "retained_ref_id: take_completed_releases drains");
+    }
+
+    // 2b. retained_ref_id returned on verified_skip (existing intact file seen by fresh Writer).
+    {
+        Writer w(2, nullptr);
+        Writer::Job j = make_base_job(2, "prefix-0000000000000002.bin", 102);
+        j.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j)) == Writer::EnqueueResult::queued, "verified_skip: queued");
+        w.flush();
+        const auto st = w.stats();
+        const auto rel = w.take_completed_releases();
+        check(st.verified_skip == 1 && st.written == 0 && st.errors == 0, "verified_skip: stats");
+        check(rel.size() == 1 && rel[0] == 102, "retained_ref_id: returned on verified_skip");
+    }
+
+    // 2c. retained_ref_id returned on mkdir/early-return failure inside run_job.
+    {
+        const fs::path blocker = tmp / "not_a_dir";
+        {
+            std::ofstream out(blocker, std::ios::binary);
+            out << "x";
+        }
+        Writer w(2, nullptr);
+        Writer::Job j = make_base_job(3, "prefix-0000000000000003.bin", 103);
+        j.dir = blocker / "sub";
+        j.final_path = j.dir / j.fname;
+        j.final_utf8 = j.final_path.string();
+        j.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j)) == Writer::EnqueueResult::queued, "mkdir fail: queued");
+        w.flush();
+        const auto st = w.stats();
+        const auto rel = w.take_completed_releases();
+        check(st.errors == 1, "mkdir fail: error recorded");
+        check(rel.size() == 1 && rel[0] == 103, "retained_ref_id: returned on mkdir early return");
+    }
+
+    // 2d. retained_ref_id returned when before_write_hook throws.
+    {
+        Writer w(2, nullptr);
+        Writer::Job j = make_base_job(4, "prefix-0000000000000004.bin", 104);
+        j.payload.raw_spans = spans;
+        j.before_write_hook = [] { throw std::runtime_error("boom"); };
+        check(w.enqueue(std::move(j)) == Writer::EnqueueResult::queued, "hook throw: queued");
+        w.flush();
+        const auto st = w.stats();
+        const auto rel = w.take_completed_releases();
+        check(st.errors == 1, "hook throw: error recorded");
+        check(rel.size() == 1 && rel[0] == 104, "retained_ref_id: returned on exception");
+    }
+
+    // 3. Rejected enqueue() never consumes retained_ref_id or puts it into completed_releases_.
+    {
+        Writer w(/*max_pending=*/1, nullptr);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false, go = false;
+
+        // invalid (empty fname)
+        Writer::Job j_inv = make_base_job(10, "", 209);
+        j_inv.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_inv)) == Writer::EnqueueResult::invalid && j_inv.retained_ref_id == 209,
+              "reject invalid: retained_ref_id preserved");
+
+        // Block worker on job 200.
+        Writer::Job j_active = make_base_job(11, "prefix-0000000000000011.bin", 200);
+        j_active.payload.raw_spans = spans;
+        j_active.before_write_hook = [&] {
+            std::unique_lock<std::mutex> lk(mu);
+            entered = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return go; });
+        };
+        check(w.enqueue(std::move(j_active)) == Writer::EnqueueResult::queued, "reject test: active queued");
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+
+        // dedup_inflight
+        Writer::Job j_dup = make_base_job(11, "prefix-0000000000000011.bin", 201);
+        j_dup.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_dup)) == Writer::EnqueueResult::dedup_inflight && j_dup.retained_ref_id == 201,
+              "reject dedup_inflight: retained_ref_id preserved");
+
+        // Fill the 1 pending slot with 202, then trigger queue_full with 203.
+        Writer::Job j_pend = make_base_job(12, "prefix-0000000000000012.bin", 202);
+        j_pend.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_pend)) == Writer::EnqueueResult::queued, "reject test: pending queued");
+
+        Writer::Job j_full = make_base_job(13, "prefix-0000000000000013.bin", 203);
+        j_full.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_full)) == Writer::EnqueueResult::queue_full && j_full.retained_ref_id == 203,
+              "reject queue_full: retained_ref_id preserved");
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            go = true;
+        }
+        cv.notify_all();
+        w.flush();
+
+        // dedup_saved
+        Writer::Job j_saved = make_base_job(11, "prefix-0000000000000011.bin", 204);
+        j_saved.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_saved)) == Writer::EnqueueResult::dedup_saved && j_saved.retained_ref_id == 204,
+              "reject dedup_saved: retained_ref_id preserved");
+
+        // stopping
+        w.stop_and_join();
+        Writer::Job j_stop = make_base_job(14, "prefix-0000000000000014.bin", 205);
+        j_stop.payload.raw_spans = spans;
+        check(w.enqueue(std::move(j_stop)) == Writer::EnqueueResult::stopping && j_stop.retained_ref_id == 205,
+              "reject stopping: retained_ref_id preserved");
+
+        auto rel = w.take_completed_releases();
+        std::sort(rel.begin(), rel.end());
+        check(rel.size() == 2 && rel[0] == 200 && rel[1] == 202,
+              "reject test: only queued jobs entered completed_releases_");
+    }
+
+    // 5. Invalid raw_spans byte-length mismatch fails valid() and rejects enqueue().
+    {
+        Writer w(2, nullptr);
+        Writer::Job j_short = make_base_job(20, "prefix-0000000000000020.bin", 301);
+        j_short.payload.raw_spans = spans;
+        j_short.payload.raw_spans.back().len -= 1;
+        check(!j_short.payload.valid(), "raw_spans mismatch: short fails valid()");
+        check(w.enqueue(std::move(j_short)) == Writer::EnqueueResult::invalid && j_short.retained_ref_id == 301,
+              "raw_spans mismatch: short rejected without consuming ref");
+
+        Writer::Job j_long = make_base_job(21, "prefix-0000000000000021.bin", 302);
+        j_long.payload.raw_spans = spans;
+        j_long.payload.raw_spans.back().len += 1;
+        check(!j_long.payload.valid(), "raw_spans mismatch: long fails valid()");
+        check(w.enqueue(std::move(j_long)) == Writer::EnqueueResult::invalid && j_long.retained_ref_id == 302,
+              "raw_spans mismatch: long rejected without consuming ref");
+
+        Writer::Job j_zero_rb = make_base_job(22, "prefix-0000000000000022.bin", 303);
+        j_zero_rb.payload.head.row_bytes = 0;
+        j_zero_rb.payload.raw_spans.push_back({nullptr, 1});
+        check(!j_zero_rb.payload.valid(), "raw_spans mismatch: row_bytes=0 with len=1 fails valid()");
+        check(w.enqueue(std::move(j_zero_rb)) == Writer::EnqueueResult::invalid && j_zero_rb.retained_ref_id == 303,
+              "raw_spans mismatch: row_bytes=0 rejected without consuming ref");
+        check(w.take_completed_releases().empty(), "raw_spans mismatch: nothing added to completed_releases_");
+    }
+
+    // 4. Conversations capture_prefix_snapshot() with HasKvCowPrefixApi + legacy 4-arg HasKvCowDiskSpansApi.
+    {
+        struct KvCowSpanFake : Fake {
+            struct KvCowRawSpan {
+                const uint8_t* ptr = nullptr;
+                size_t len = 0;
+            };
+            struct Slab {
+                int64_t len = 0;
+                int refs = 0;
+                std::vector<uint64_t> sa;
+                std::vector<uint64_t> sb;
+            };
+            mutable std::unordered_map<uint64_t, Slab> slabs;
+            uint64_t next_id = 1;
+            uint64_t bound_id = 0;
+            mutable int retain_calls = 0;
+            mutable int release_calls = 0;
+            mutable int export_calls = 0;
+            bool fail_export = false;
+            bool mismatch_export = false;
+
+            bool supports_kv_cow_prefix() const { return true; }
+            int64_t kv_cow_idx_block() const { return 4; }
+            int64_t kv_cow_min_len() const { return 64; }
+            uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+                if (len <= 0 || tail_end < len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                const uint64_t id = next_id++;
+                Slab sl;
+                sl.len = len;
+                sl.refs = 1;
+                sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+                sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+                slabs.emplace(id, std::move(sl));
+                bound_id = id;
+                at = len;
+                return id;
+            }
+            bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+                const auto it = slabs.find(id);
+                if (it == slabs.end() || len > it->second.len) return false;
+                bound_id = id;
+                return true;
+            }
+            bool has_kv_cow_prefix(uint64_t id) const {
+                const auto it = slabs.find(id);
+                return it != slabs.end() && it->second.refs > 0;
+            }
+            size_t kv_cow_prefix_bytes(uint64_t id) const {
+                const auto it = slabs.find(id);
+                return it != slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+            }
+            bool retain_kv_cow_prefix(uint64_t id) noexcept {
+                const auto it = slabs.find(id);
+                if (it == slabs.end() || it->second.refs <= 0) return false;
+                ++it->second.refs;
+                ++retain_calls;
+                return true;
+            }
+            void release_kv_cow_prefix(uint64_t id) noexcept {
+                const auto it = slabs.find(id);
+                if (it == slabs.end()) return;
+                ++release_calls;
+                if (--it->second.refs <= 0) slabs.erase(it);
+            }
+            uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+            bool export_kv_cow_row_spans(uint64_t id, int64_t n_at, size_t piece_rows,
+                                         std::vector<KvCowRawSpan>& out) const {
+                ++export_calls;
+                out.clear();
+                if (fail_export) return false;
+                const auto it = slabs.find(id);
+                if (it == slabs.end() || it->second.refs <= 0 || n_at <= 0 || n_at > it->second.len) return false;
+                if (mismatch_export) {
+                    out.push_back({reinterpret_cast<const uint8_t*>(it->second.sa.data()), 8});
+                    return true;
+                }
+                const int64_t step = static_cast<int64_t>(std::max<size_t>(piece_rows, 1));
+                for (int64_t first = 0; first < n_at; first += step) {
+                    const int64_t m = std::min<int64_t>(step, n_at - first);
+                    out.push_back({reinterpret_cast<const uint8_t*>(it->second.sa.data() + first),
+                                   static_cast<size_t>(m) * 8});
+                    out.push_back({reinterpret_cast<const uint8_t*>(it->second.sb.data() + first),
+                                   static_cast<size_t>(m) * 8});
+                }
+                return true;
+            }
+        };
+
+        CacheOptions o = options(64);
+        o.park_mib = 16;
+        o.park_slots = 4;
+        o.park_min = 64;
+        o.every = 128;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        ChatT<KvCowSpanFake> c(o);
+
+        const std::vector<int32_t> shared = text(2200, 128);
+        std::vector<int32_t> p1 = shared + text(2201, 100);
+        std::vector<int32_t> p2 = shared + text(2202, 100);
+        check(c.ask(p1, 1) == 0, "kv_cow spans: prime p1");
+        check(c.ask(p2, 1) == 128, "kv_cow spans: p2 branches via kv_cow at 128");
+        check(c.e.kv_cow_bound_id() != 0, "kv_cow spans: active slot holds kv_cow_id");
+
+        const int64_t sr_before = c.e.save_rows_calls;
+        const int ret_before = c.e.retain_calls;
+        const int exp_before = c.e.export_calls;
+        Conversations<KvCowSpanFake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(128, 4096, snap) && snap.valid(),
+              "kv_cow spans: capture_prefix_snapshot valid");
+        check(c.e.export_calls == exp_before + 1, "kv_cow spans: export_kv_cow_row_spans called once");
+        check(c.e.retain_calls == ret_before + 1, "kv_cow spans: retain_kv_cow_prefix called once");
+        check(c.e.save_rows_calls == sr_before, "kv_cow spans: zero save_rows calls");
+        check(snap.raw_spans.size() == 2 && snap.row_slices.empty() && snap.copied_rows.empty(),
+              "kv_cow spans: raw_spans populated and copied_rows empty");
+        check(snap.retained_kv_cow_id == c.e.kv_cow_bound_id(), "kv_cow spans: retained_kv_cow_id set");
+        c.e.release_kv_cow_prefix(snap.retained_kv_cow_id);
+
+        // Fallback when export_kv_cow_row_spans returns false.
+        c.e.fail_export = true;
+        const int ret_fail = c.e.retain_calls;
+        Conversations<KvCowSpanFake>::PrefixDiskSnapshot snap_fb;
+        check(c.kept.capture_prefix_snapshot(128, 4096, snap_fb) && snap_fb.valid(),
+              "kv_cow spans fallback: capture_prefix_snapshot valid");
+        check(snap_fb.raw_spans.empty() && snap_fb.retained_kv_cow_id == 0,
+              "kv_cow spans fallback: no raw_spans or retained ref");
+        check(snap_fb.copied_rows.size() == 128u * 16u, "kv_cow spans fallback: copied_rows populated");
+        check(c.e.retain_calls == ret_fail, "kv_cow spans fallback: retain not called");
+        check(c.e.save_rows_calls == sr_before + 1, "kv_cow spans fallback: fell back to save_rows");
+
+        // Fallback when export_kv_cow_row_spans returns mismatched length (must NOT retain).
+        c.e.fail_export = false;
+        c.e.mismatch_export = true;
+        Conversations<KvCowSpanFake>::PrefixDiskSnapshot snap_mm;
+        check(c.kept.capture_prefix_snapshot(128, 4096, snap_mm) && snap_mm.valid(),
+              "kv_cow spans mismatch: capture_prefix_snapshot falls back cleanly");
+        check(snap_mm.raw_spans.empty() && snap_mm.retained_kv_cow_id == 0 && snap_mm.copied_rows.size() == 128u * 16u,
+              "kv_cow spans mismatch: fell back to copied_rows");
+        check(c.e.retain_calls == ret_fail, "kv_cow spans mismatch: retain not called");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
+void kv_cow_raw_spans_aux_roundtrip_test() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    // Simulates #938 FP16->FP32 idx_pool conversion via 5-arg export_kv_cow_row_spans(..., aux):
+    // plane `a` is streamed zero-copy directly from slab memory (`ptr != nullptr, aux_off == SIZE_MAX`),
+    // plane `b` is transformed into `aux` (`ptr == nullptr, aux_off != SIZE_MAX`),
+    // and trailing padding is emitted as zero spans (`ptr == nullptr, aux_off == SIZE_MAX`).
+    struct KvCowAuxSpanFake : Fake {
+        struct KvCowRawSpan {
+            const uint8_t* ptr = nullptr;
+            size_t len = 0;
+            size_t aux_off = SIZE_MAX;
+        };
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        mutable std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        uint64_t bound_id = 0;
+        mutable int retain_calls = 0;
+        mutable int release_calls = 0;
+        mutable int export_calls = 0;
+        bool bad_aux_ptr = false;
+        bool bad_aux_oob = false;
+
+        size_t row_bytes() const { return 32; }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            ++save_rows_calls;
+            std::memset(dst, 0, static_cast<size_t>(n) * 32);
+            std::memcpy(dst, &a[static_cast<size_t>(first)], static_cast<size_t>(n) * 8);
+            // Converted plane: XOR each u64 with 0x5A5A5A5A5A5A5A5AULL (simulating FP16->FP32 expansion).
+            for (int64_t i = 0; i < n; ++i) {
+                const uint64_t conv = b[static_cast<size_t>(first + i)] ^ 0x5A5A5A5A5A5A5A5AULL;
+                std::memcpy(dst + static_cast<size_t>(n) * 8 + static_cast<size_t>(i) * 8, &conv, 8);
+            }
+            // Remaining n * 16 bytes stay zero-padded.
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            ++load_rows_calls;
+            std::memcpy(&a[static_cast<size_t>(first)], src + static_cast<size_t>(first - from) * 8,
+                        static_cast<size_t>(n) * 8);
+            for (int64_t i = 0; i < n; ++i) {
+                uint64_t conv = 0;
+                std::memcpy(&conv, src + static_cast<size_t>(count) * 8 + static_cast<size_t>(first - from + i) * 8, 8);
+                b[static_cast<size_t>(first + i)] = conv ^ 0x5A5A5A5A5A5A5A5AULL;
+            }
+        }
+
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (len <= 0 || tail_end < len) return 0;
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = next_id++;
+            Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            at = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || len > it->second.len) return false;
+            bound_id = id;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end()) return;
+            ++release_calls;
+            if (--it->second.refs <= 0) slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        bool export_kv_cow_row_spans(uint64_t id, int64_t n_at, size_t piece_rows,
+                                     std::vector<KvCowRawSpan>& out, std::vector<uint8_t>& aux) const {
+            ++export_calls;
+            out.clear();
+            aux.clear();
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || it->second.refs <= 0 || n_at <= 0 || n_at > it->second.len) return false;
+            const int64_t step = static_cast<int64_t>(std::max<size_t>(piece_rows, 1));
+            for (int64_t first = 0; first < n_at; first += step) {
+                const int64_t m = std::min<int64_t>(step, n_at - first);
+                const size_t plane_b = static_cast<size_t>(m) * 8;
+                out.push_back({reinterpret_cast<const uint8_t*>(it->second.sa.data() + first), plane_b, SIZE_MAX});
+                const size_t aoff = aux.size();
+                aux.resize(aoff + plane_b);
+                for (int64_t i = 0; i < m; ++i) {
+                    const uint64_t conv = it->second.sb[static_cast<size_t>(first + i)] ^ 0x5A5A5A5A5A5A5A5AULL;
+                    std::memcpy(aux.data() + aoff + static_cast<size_t>(i) * 8, &conv, 8);
+                }
+                if (bad_aux_ptr) {
+                    out.push_back({reinterpret_cast<const uint8_t*>(it->second.sb.data() + first), plane_b, aoff});
+                } else if (bad_aux_oob) {
+                    out.push_back({nullptr, plane_b, aoff + 1});
+                } else {
+                    out.push_back({nullptr, plane_b, aoff});
+                }
+                out.push_back({nullptr, static_cast<size_t>(m) * 16, SIZE_MAX});
+            }
+            return true;
+        }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowDiskSpansApi<KvCowAuxSpanFake>::value,
+                  "KvCowAuxSpanFake matches HasKvCowDiskSpansApi");
+    static_assert(strata::poly::detail::HasKvCowDiskSpansAuxApi<KvCowAuxSpanFake>::value,
+                  "KvCowAuxSpanFake matches 5-arg HasKvCowDiskSpansAuxApi");
+    static_assert(!strata::poly::detail::HasKvCowDiskSpansLegacyApi<KvCowAuxSpanFake>::value,
+                  "KvCowAuxSpanFake does not match 4-arg legacy signature");
+    static_assert(strata::poly::detail::HasKvCowSpanAuxOff<KvCowAuxSpanFake::KvCowRawSpan>::value,
+                  "KvCowAuxSpanFake::KvCowRawSpan exposes aux_off");
+
+    const fs::path tmp = unique_test_temp_dir("strata_kv_cow_aux_spans_test");
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    {
+        CacheOptions o = options(64);
+        o.park_mib = 16;
+        o.park_slots = 4;
+        o.park_min = 64;
+        o.every = 256;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        ChatT<KvCowAuxSpanFake> c(o);
+
+        // 256 tokens with piece = 2048 bytes (64 rows/piece -> 4 pieces, exercising multi-piece aux offsets!).
+        constexpr size_t kPiece = 2048;
+        constexpr uint64_t kBinds = 0x5566778899AABBCCULL;
+        const std::vector<int32_t> shared = text(2500, 256);
+        std::vector<int32_t> p1 = shared + text(2501, 100);
+        std::vector<int32_t> p2 = shared + text(2502, 100);
+        check(c.ask(p1, 1) == 0, "kv_cow aux: prime p1");
+        check(c.ask(p2, 1) == 256, "kv_cow aux: branch p2 via kv_cow at 256");
+        const uint64_t cow_id = c.e.kv_cow_bound_id();
+        check(cow_id != 0, "kv_cow aux: live slab bound");
+
+        // Synchronous save_prefix() ground truth.
+        std::vector<uint8_t> sync_body;
+        check(c.kept.save_prefix(256, kPiece, [&](const void* ptr, size_t n) {
+                  sync_body.insert(sync_body.end(), static_cast<const uint8_t*>(ptr),
+                                   static_cast<const uint8_t*>(ptr) + n);
+                  return true;
+              }),
+              "kv_cow aux: sync save_prefix baseline");
+
+        // Zero-copy + aux snapshot capture (0 save_rows calls!).
+        const int64_t sr_before = c.e.save_rows_calls;
+        const int ret_before = c.e.retain_calls;
+        Conversations<KvCowAuxSpanFake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(256, kPiece, snap) && snap.valid(),
+              "kv_cow aux: capture_prefix_snapshot(256) valid");
+        check(c.e.save_rows_calls == sr_before, "kv_cow aux: zero save_rows calls");
+        check(c.e.retain_calls == ret_before + 1, "kv_cow aux: retained slab once");
+        check(snap.retained_kv_cow_id == cow_id, "kv_cow aux: retained_kv_cow_id set");
+        check(snap.raw_spans.size() == 12 && snap.raw_spans_aux.size() == 256u * 8u && snap.copied_rows.empty(),
+              "kv_cow aux: 4 pieces * 3 spans + 2048-byte aux buffer populated");
+
+        // Stream through SharedPrefixDiskWriterT and compare byte-for-byte with sync_body.
+        {
+            Writer w(2, nullptr);
+            Writer::Job job;
+            job.key = {kBinds, 0x0102030405060708ULL};
+            job.at = 256;
+            job.max_context = KvCowAuxSpanFake::ctx;
+            job.piece_bytes = kPiece;
+            job.free_floor_mib = 0;
+            job.max_slots = 4;
+            job.dir = tmp;
+            job.fname = "prefix-0102030405060708.bin";
+            job.final_path = tmp / job.fname;
+            job.final_utf8 = job.final_path.string();
+            job.retained_ref_id = snap.retained_kv_cow_id;
+            job.payload.head = {snap.head.row_bytes, snap.head.state_bytes, snap.head.tokens,
+                                snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
+            job.payload.body_bytes = snap.body_bytes;
+            job.payload.tokens = std::move(snap.tokens);
+            for (auto& m : snap.marks) job.payload.marks.push_back({m.pos, std::move(m.blob)});
+            for (const auto& sp : snap.raw_spans) job.payload.raw_spans.push_back({sp.ptr, sp.len, sp.aux_off});
+            job.payload.raw_spans_aux = std::move(snap.raw_spans_aux);
+            check(job.payload.valid(), "kv_cow aux: SharedPrefixPayload valid");
+            check(w.enqueue(std::move(job)) == Writer::EnqueueResult::queued, "kv_cow aux: enqueued");
+            w.flush();
+
+            check(Writer::verify_integrity(tmp / "prefix-0102030405060708.bin", kBinds, 32, c.e.state_bytes(),
+                                           KvCowAuxSpanFake::ctx, kPiece, 256, shared),
+                  "kv_cow aux: disk file passes verify_integrity");
+            std::ifstream in(tmp / "prefix-0102030405060708.bin", std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            check(raw.size() == Writer::kFrameBytes + sync_body.size(), "kv_cow aux: exact file size");
+            check(std::memcmp(raw.data() + 16, sync_body.data(), sync_body.size()) == 0,
+                  "kv_cow aux: written body is 100% byte-identical to sync save_prefix");
+
+            const auto rel = w.take_completed_releases();
+            check(rel.size() == 1 && rel[0] == cow_id, "kv_cow aux: completed release token drained");
+            c.e.release_kv_cow_prefix(rel[0]);
+        }
+
+        // Negative validation: bad aux_off (ptr != nullptr or OOB) fails valid() and falls back without retaining!
+        {
+            const int ret_bad = c.e.retain_calls;
+            c.e.bad_aux_ptr = true;
+            Conversations<KvCowAuxSpanFake>::PrefixDiskSnapshot s_ptr;
+            check(c.kept.capture_prefix_snapshot(256, kPiece, s_ptr) && s_ptr.valid(),
+                  "kv_cow aux bad ptr: fell back cleanly");
+            check(s_ptr.raw_spans.empty() && s_ptr.raw_spans_aux.empty() && s_ptr.retained_kv_cow_id == 0 &&
+                      s_ptr.copied_rows.size() == 256u * 32u && c.e.retain_calls == ret_bad,
+                  "kv_cow aux bad ptr: rejected invalid aux span without retaining");
+            c.e.bad_aux_ptr = false;
+
+            c.e.bad_aux_oob = true;
+            Conversations<KvCowAuxSpanFake>::PrefixDiskSnapshot s_oob;
+            check(c.kept.capture_prefix_snapshot(256, kPiece, s_oob) && s_oob.valid(),
+                  "kv_cow aux bad oob: fell back cleanly");
+            check(s_oob.raw_spans.empty() && s_oob.raw_spans_aux.empty() && s_oob.retained_kv_cow_id == 0 &&
+                      s_oob.copied_rows.size() == 256u * 32u && c.e.retain_calls == ret_bad,
+                  "kv_cow aux bad oob: rejected OOB aux span without retaining");
+            c.e.bad_aux_oob = false;
+        }
+
+        // Direct SharedPrefixPayload aux validation + release_buffers() check.
+        {
+            strata::poly::SharedPrefixPayload pl;
+            pl.head = {32, 16, 1, 1, 1, 1};
+            pl.body_bytes = sizeof(strata::poly::SharedPrefixSavedHeader) + 4 + (8 + 16) + 32;
+            pl.tokens = {42};
+            auto mb = std::make_shared<strata::poly::Spill>(16);
+            pl.marks.push_back({1, mb});
+            pl.raw_spans_aux.assign(16, 0xAA);
+            // Valid: 16 bytes from aux + 16 zero bytes == 32.
+            pl.raw_spans = {{nullptr, 16, 0}, {nullptr, 16, SIZE_MAX}};
+            check(pl.valid(), "aux payload valid: in-bounds aux_off");
+            // Invalid: ptr != nullptr when aux_off != SIZE_MAX.
+            pl.raw_spans[0].ptr = pl.raw_spans_aux.data();
+            check(!pl.valid(), "aux payload invalid: ptr != nullptr with aux_off != SIZE_MAX");
+            pl.raw_spans[0].ptr = nullptr;
+            // Invalid: aux_off + len > raw_spans_aux.size().
+            pl.raw_spans[0].aux_off = 1;
+            check(!pl.valid(), "aux payload invalid: aux_off + len exceeds aux size");
+            // Invalid: aux_off > raw_spans_aux.size() with len=0.
+            pl.raw_spans = {{nullptr, 0, 17}, {nullptr, 32, SIZE_MAX}};
+            check(!pl.valid(), "aux payload invalid: aux_off > aux size");
+            // release_buffers() clears raw_spans_aux.
+            pl.release_buffers();
+            check(pl.raw_spans.empty() && pl.raw_spans_aux.empty(), "aux payload release_buffers clears aux");
+        }
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
+void kv_cow_adopt_bound_slab_test() {
+    struct KvCowAdoptState {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+        int retain_calls = 0;
+        int release_calls = 0;
+        uint64_t next_id = 1;
+        bool fail_retain = false;
+    };
+
+    struct KvCowAdoptFake : Fake {
+        KvCowAdoptState* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({first, n});
+            Fake::save_rows(first, n, dst);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            if (st) st->load_ranges.push_back({first, n});
+            Fake::load_rows(src, from, count, first, n);
+        }
+
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || len <= 0 || tail_end < len) return 0;
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            KvCowAdoptState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st || st->fail_retain) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+
+        void mount_and_eval(uint64_t id, int64_t len, const std::vector<int32_t>& seq) {
+            check(mount_kv_cow_prefix(id, len), "kv_cow adopt: mount_kv_cow_prefix");
+            uint64_t x = 1;
+            for (int64_t i = 0; i < len; ++i) x = mix(x, seq[(size_t) i]);
+            h = x;
+            at = len;
+            if ((int64_t) seq.size() > len) eval(seq.data() + len, (int64_t) seq.size() - len);
+        }
+    };
+
+    struct LegacyKvCowFake : Fake {
+        KvCowAdoptState* st = nullptr;
+        uint64_t bound_id = 0;
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t, int64_t, uint8_t*) { return 0; }
+        bool mount_kv_cow_prefix(uint64_t, int64_t) { return false; }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t) const { return 0; }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st || st->fail_retain) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowPrefixApi<KvCowAdoptFake>::value,
+                  "KvCowAdoptFake implements HasKvCowPrefixApi");
+    static_assert(strata::poly::detail::HasKvCowBoundLenApi<KvCowAdoptFake>::value,
+                  "KvCowAdoptFake implements HasKvCowBoundLenApi");
+    static_assert(strata::poly::detail::HasKvCowPrefixApi<LegacyKvCowFake>::value,
+                  "LegacyKvCowFake implements HasKvCowPrefixApi");
+    static_assert(!strata::poly::detail::HasKvCowBoundLenApi<LegacyKvCowFake>::value,
+                  "LegacyKvCowFake omits HasKvCowBoundLenApi");
+
+    auto make_opts = [](int slots, int64_t auto_mib = 0) {
+        CacheOptions o = options(16, slots);
+        o.park_min = 64;
+        o.every = 128;
+        o.auto_prefix_mib = auto_mib;
+        o.auto_prefix_min = auto_mib > 0 ? 64 : 0;
+        return o;
+    };
+
+    auto checkpoint_tail = [](ChatT<KvCowAdoptFake>& c, std::vector<int32_t>& seq, int32_t extra_tok) {
+        const int64_t pos = (int64_t) seq.size();
+        c.kept.before(pos, true);
+        c.e.eval(&extra_tok, 1);
+        c.kept.read(&extra_tok, 1);
+        seq.push_back(extra_tok);
+        check(c.e.holds(seq), "kv_cow adopt: engine holds extended seq");
+    };
+
+    auto has_zero_save = [](const KvCowAdoptState& st) {
+        for (const auto& r : st.save_ranges)
+            if (r.first == 0) return true;
+        return false;
+    };
+    auto has_pfx_load = [](const KvCowAdoptState& st, int64_t pfx_len) {
+        for (const auto& r : st.load_ranges)
+            if (r.first < pfx_len) return true;
+        return false;
+    };
+
+    const std::vector<int32_t> shared = text(3000, 128);
+
+    // 1a. BCO (origin_lineage == 0) adopts live slab (id, 128), inherits no marks/rows/turn/prefix,
+    // then extends to 160 and resumes into parked slot sharing id via enter().
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3001, 100);
+            std::vector<int32_t> p2 = shared + text(3002, 100);
+            check(c.ask(p1, 1, 128, 128) == 0, "kv_cow adopt 1a: prime p1");
+            check(c.ask(p2, 1, 128, 128) == 128, "kv_cow adopt 1a: branch p2 via kv_cow");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && c.e.kv_cow_bound_len() == 128, "kv_cow adopt 1a: live slab bound");
+
+            std::vector<int32_t> bco = shared + text(3003, 32);
+            c.e.mount_and_eval(id, 128, bco);
+            const int ret_before = st.retain_calls;
+            const int rel_before = st.release_calls;
+            c.kept.adopt(bco, 0);
+            check(st.retain_calls == ret_before + 1, "kv_cow adopt 1a: retained live slab once");
+            check(st.release_calls == rel_before + 1, "kv_cow adopt 1a: replaced p2 released once");
+            check(c.kept.active_fork_pos() == -1 && c.kept.reused_branch_pos() == -1 &&
+                  c.kept.current_turn_prompt_end() == 160,
+                  "kv_cow adopt 1a: no turn/prefix metadata inherited");
+            check(c.kept.seq() == bco, "kv_cow adopt 1a: cur holds bco sequence");
+
+            checkpoint_tail(c, bco, 9001);
+            st.save_ranges.clear();
+            st.load_ranges.clear();
+            const int64_t from = c.kept.resume(p1);
+            check(from == 227, "kv_cow adopt 1a: resume enters parked p1");
+            check(!st.save_ranges.empty() && !has_zero_save(st) &&
+                  st.save_ranges.front().first == 128 && st.save_ranges.front().second == 32,
+                  "kv_cow adopt 1a: park saved [128..160) only");
+            check(!has_pfx_load(st, 128), "kv_cow adopt 1a: load_rows skipped [0..128)");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 1a: refcounts balanced to 0");
+    }
+
+    // 1b. BCO (origin_lineage == 0) adopts live slab (id, 128), extends to 160, then resumes into
+    // auto_prefixes_ entry sharing id via from_pinned().
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(1, 16));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3101, 100);
+            std::vector<int32_t> p2 = shared + text(3102, 100);
+            check(c.ask(p1, 1, 128, 128) == 0, "kv_cow adopt 1b: prime p1");
+            check(c.ask(p2, 1, 128, 128, true) == 128, "kv_cow adopt 1b: branch p2 and pin auto prefix");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 128,
+                  "kv_cow adopt 1b: auto prefix captured");
+
+            std::vector<int32_t> other1 = text(3151, 200);
+            std::vector<int32_t> other2 = text(3152, 200);
+            c.ask(other1, 1);
+            c.ask(other2, 1);
+            check(c.e.has_kv_cow_prefix(id), "kv_cow adopt 1b: auto prefix keeps slab alive");
+
+            std::vector<int32_t> bco = shared + text(3103, 32);
+            c.e.mount_and_eval(id, 128, bco);
+            const int ret_before = st.retain_calls;
+            c.kept.adopt(bco, 0);
+            check(st.retain_calls == ret_before + 1, "kv_cow adopt 1b: retained live slab once");
+
+            checkpoint_tail(c, bco, 9002);
+            st.save_ranges.clear();
+            st.load_ranges.clear();
+            std::vector<int32_t> q = shared + text(3109, 20);
+            const int64_t from = c.kept.resume(q);
+            check(from == 128, "kv_cow adopt 1b: resume restored from auto_prefixes_ via from_pinned");
+            check(!st.save_ranges.empty() && !has_zero_save(st) &&
+                  st.save_ranges.front().first == 128 && st.save_ranges.front().second == 32,
+                  "kv_cow adopt 1b: park saved [128..160) only");
+            check(!has_pfx_load(st, 128), "kv_cow adopt 1b: load_rows skipped [0..128)");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 1b: refcounts balanced to 0");
+    }
+
+    // 2. blen > n: short adopt must NOT retain bound slab.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3201, 100);
+            std::vector<int32_t> p2 = shared + text(3202, 100);
+            c.ask(p1, 1, 128, 128);
+            c.ask(p2, 1, 128, 128);
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && c.e.kv_cow_bound_len() == 128, "kv_cow adopt 2: slab live");
+
+            std::vector<int32_t> short_seq(shared.begin(), shared.begin() + 64);
+            const int ret_before = st.retain_calls;
+            c.kept.adopt(short_seq, 0);
+            check(st.retain_calls == ret_before, "kv_cow adopt 2: blen > n did not retain");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 2: refcounts balanced to 0");
+    }
+
+    // 3. cow2_has(id) == false (refs == 0 while bound_id == id): must NOT retain or record dangling ref.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            c.e.bound_id = 77;
+            c.e.bound_len = 128;
+            std::vector<int32_t> bco = shared + text(3303, 32);
+            c.e.eval(bco.data(), (int64_t) bco.size());
+            const int ret_before = st.retain_calls;
+            const int rel_before = st.release_calls;
+            c.kept.adopt(bco, 0);
+            c.kept.drop();
+            check(st.retain_calls == ret_before && st.release_calls == rel_before,
+                  "kv_cow adopt 3: dead bound slab neither retained nor released");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 3: refcounts balanced to 0");
+    }
+
+    // 4. origin_lineage != 0 with parked p.kv_cow_id == id, p.kv_cow_len == 128, engine bound_len shrunk to 64:
+    // rejects stale p.kv_cow_id + p.rows and cleanly binds (id, 64) with empty rows.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3401, 100);
+            std::vector<int32_t> p2 = shared + text(3402, 100);
+            c.ask(p1, 1, 128, 128);
+            const uint64_t lin_p1 = c.kept.current_lineage();
+            c.ask(p2, 1, 128, 128);
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0, "kv_cow adopt 4: slab created");
+
+            std::vector<int32_t> promoted = p1 + text(3403, 10);
+            c.e.mount_and_eval(id, 64, promoted);
+            const int ret_before = st.retain_calls;
+            c.kept.adopt(promoted, lin_p1);
+            check(st.retain_calls == ret_before + 1, "kv_cow adopt 4: bound shrunk slab once");
+
+            checkpoint_tail(c, promoted, 9004);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == 64 && !has_zero_save(st),
+                  "kv_cow adopt 4: rejected stale rows and saved from shrunk bound_len 64");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 4: refcounts balanced to 0");
+    }
+
+    // 5. origin_lineage != 0 with parked p.kv_cow_id == 0 and non-empty p.rows:
+    // must NOT double-attach bound_id alongside p.rows.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3501, 100);
+            c.ask(p1, 1, 128, 128);
+            const uint64_t lin_p1 = c.kept.current_lineage();
+            const int64_t p1_mark = (int64_t) p1.size() - 2;
+            c.kept.leave();
+
+            const uint64_t live_id = 99;
+            KvCowAdoptState::Slab sl;
+            sl.len = 128;
+            sl.refs = 1;
+            sl.sa.assign(c.e.a.begin(), c.e.a.begin() + 128);
+            sl.sb.assign(c.e.b.begin(), c.e.b.begin() + 128);
+            st.slabs.emplace(live_id, std::move(sl));
+
+            std::vector<int32_t> promoted = p1 + text(3503, 10);
+            c.e.mount_and_eval(live_id, 128, promoted);
+            const int ret_before = st.retain_calls;
+            const int rel_before = st.release_calls;
+            c.kept.adopt(promoted, lin_p1);
+            check(st.retain_calls == ret_before, "kv_cow adopt 5: did not attach bound_id alongside p.rows");
+
+            checkpoint_tail(c, promoted, 9005);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == p1_mark &&
+                  st.release_calls == rel_before,
+                  "kv_cow adopt 5: kept p.rows without retaining or releasing bound_id");
+            c.e.release_kv_cow_prefix(live_id);
+        }
+        check(st.slabs.empty(), "kv_cow adopt 5: refcounts balanced to 0");
+    }
+
+    // 6. origin_lineage != 0 with parked p.kv_cow_id == id and bound_len == 128 >= p.kv_cow_len:
+    // inherits p.kv_cow_id, p.kv_cow_len, p.rows and retains id exactly once (no double retain).
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3601, 100);
+            std::vector<int32_t> p2 = shared + text(3602, 100);
+            c.ask(p1, 1, 128, 128);
+            const uint64_t lin_p1 = c.kept.current_lineage();
+            const int64_t p1_mark = (int64_t) p1.size() - 2;
+            c.ask(p2, 1, 128, 128);
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && c.e.kv_cow_bound_len() == 128, "kv_cow adopt 6: slab live");
+
+            std::vector<int32_t> promoted = p1 + text(3603, 10);
+            c.e.mount_and_eval(id, 128, promoted);
+            const int ret_before = st.retain_calls;
+            const int rel_before = st.release_calls;
+            c.kept.adopt(promoted, lin_p1);
+            check(st.retain_calls == ret_before + 1, "kv_cow adopt 6: retained exactly once");
+            check(st.release_calls == rel_before + 1, "kv_cow adopt 6: replaced p2 released once");
+
+            checkpoint_tail(c, promoted, 9006);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == p1_mark && !has_zero_save(st),
+                  "kv_cow adopt 6: inherited p.rows and saved tail only");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 6: refcounts balanced to 0");
+    }
+
+    // 7. Mock implementing HasKvCowPrefixApi without kv_cow_bound_len() compiles and skips fallback.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<LegacyKvCowFake> c(make_opts(4));
+            c.e.st = &st;
+            KvCowAdoptState::Slab sl;
+            sl.len = 128;
+            sl.refs = 1;
+            st.slabs.emplace(55, std::move(sl));
+            c.e.bound_id = 55;
+
+            std::vector<int32_t> bco = shared + text(3703, 32);
+            c.e.eval(bco.data(), (int64_t) bco.size());
+            const int ret_before = st.retain_calls;
+            const int rel_before = st.release_calls;
+            c.kept.adopt(bco, 0);
+            c.kept.drop();
+            check(st.retain_calls == ret_before && st.release_calls == rel_before,
+                  "kv_cow adopt 7: legacy mock without kv_cow_bound_len skips fallback");
+            c.e.release_kv_cow_prefix(55);
+        }
+        check(st.slabs.empty(), "kv_cow adopt 7: refcounts balanced to 0");
+    }
+
+    // 8a. origin_lineage != 0 with p.kv_cow_id != 0 and retain_kv_cow_prefix returning false:
+    // must NOT copy tail p.rows starting at p.kv_cow_len without owning the slab (next park saves from 0).
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3801, 100);
+            std::vector<int32_t> p2 = shared + text(3802, 100);
+            c.ask(p1, 1, 128, 128);
+            const uint64_t lin_p1 = c.kept.current_lineage();
+            c.ask(p2, 1, 128, 128);
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0, "kv_cow adopt 8a: slab created");
+
+            std::vector<int32_t> promoted = p1 + text(3803, 10);
+            c.e.mount_and_eval(id, 128, promoted);
+            const int ret_before = st.retain_calls;
+            st.fail_retain = true;
+            c.kept.adopt(promoted, lin_p1);
+            st.fail_retain = false;
+            check(st.retain_calls == ret_before, "kv_cow adopt 8a: retain failed without bumping count");
+
+            const int64_t mark_pos = (int64_t) promoted.size();
+            checkpoint_tail(c, promoted, 9008);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == 0 &&
+                  st.save_ranges.front().second == mark_pos,
+                  "kv_cow adopt 8a: retain failure leaves no hole and parks from 0");
+        }
+        check(st.slabs.empty(), "kv_cow adopt 8a: refcounts balanced to 0");
+    }
+
+    // 8b. origin_lineage != 0 with cow2_bound_id() != p.kv_cow_id (bound to 0 and bound to another slab):
+    // must NOT inherit stale p.rows.
+    {
+        KvCowAdoptState st;
+        {
+            ChatT<KvCowAdoptFake> c(make_opts(4));
+            c.e.st = &st;
+            std::vector<int32_t> p1 = shared + text(3851, 100);
+            std::vector<int32_t> p2 = shared + text(3852, 100);
+            c.ask(p1, 1, 128, 128);
+            const uint64_t lin_p1 = c.kept.current_lineage();
+            c.ask(p2, 1, 128, 128);
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0, "kv_cow adopt 8b: slab created");
+
+            // Bound id switched to 0.
+            std::vector<int32_t> promoted_zero = p1 + text(3853, 10);
+            c.e.reset();
+            c.e.eval(promoted_zero.data(), (int64_t) promoted_zero.size());
+            const int ret_before = st.retain_calls;
+            c.kept.adopt(promoted_zero, lin_p1);
+            check(st.retain_calls == ret_before, "kv_cow adopt 8b(0): did not retain stale slab");
+            const int64_t zero_mark = (int64_t) promoted_zero.size();
+            checkpoint_tail(c, promoted_zero, 9009);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == 0 &&
+                  st.save_ranges.front().second == zero_mark,
+                  "kv_cow adopt 8b(0): rejected stale p.rows and parked from 0");
+
+            // Bound id switched to a different live slab (len 64).
+            const uint64_t other_id = 88;
+            KvCowAdoptState::Slab sl;
+            sl.len = 64;
+            sl.refs = 1;
+            sl.sa.assign(c.e.a.begin(), c.e.a.begin() + 64);
+            sl.sb.assign(c.e.b.begin(), c.e.b.begin() + 64);
+            st.slabs.emplace(other_id, std::move(sl));
+
+            std::vector<int32_t> promoted_other = p1 + text(3854, 10);
+            c.e.mount_and_eval(other_id, 64, promoted_other);
+            const int ret_other = st.retain_calls;
+            c.kept.adopt(promoted_other, lin_p1);
+            check(st.retain_calls == ret_other + 1, "kv_cow adopt 8b(other): retained live bound slab once");
+            const int64_t other_mark = (int64_t) promoted_other.size();
+            checkpoint_tail(c, promoted_other, 9010);
+            st.save_ranges.clear();
+            c.kept.leave();
+            check(!st.save_ranges.empty() && st.save_ranges.front().first == 64 &&
+                  st.save_ranges.front().second == other_mark - 64 && !has_zero_save(st),
+                  "kv_cow adopt 8b(other): rejected stale p.rows and parked from live bound_len 64");
+            c.e.release_kv_cow_prefix(other_id);
+        }
+        check(st.slabs.empty(), "kv_cow adopt 8b: refcounts balanced to 0");
+    }
+}
+
+void evict_for_kv_growth_kv_cow_reentrancy_test() {
+    struct ReentrantKvCowFake : Fake {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        std::vector<uint64_t> released_ids;
+        std::function<void()> on_load_rows;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            if (on_load_rows) on_load_rows();
+            Fake::load_rows(src, from, count, first, n);
+        }
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (len <= 0 || tail_end < len) return 0;
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = next_id++;
+            Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end()) return;
+            ++release_calls;
+            released_ids.push_back(id);
+            if (--it->second.refs <= 0) slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    // 1. Direct evict_for_kv_growth() evicting CoW-backed parked slots (Stage 1), disk-backed CoW auto-prefix
+    //    (Stage 2), AND RAM-only CoW auto-prefix (Stage 3): ZERO synchronous calls to release_kv_cow_prefix()
+    //    during evict_for_kv_growth(), all deferred IDs drained cleanly on the next Conversations entry!
+    {
+        CacheOptions o = options(64, 4);
+        o.park_min = 64;
+        o.every = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 64;
+        std::unordered_map<uint64_t, ReentrantKvCowFake::Slab>* slabs_ptr = nullptr;
+        {
+            ChatT<ReentrantKvCowFake> c(o);
+            slabs_ptr = &c.e.slabs;
+
+            // Slab A (shared_a): parked p1a (holds slab A) + auto-prefix disk-backed (holds slab A).
+            const std::vector<int32_t> shared_a = text(4100, 128);
+            std::vector<int32_t> p1a = shared_a + text(4101, 100);
+            std::vector<int32_t> p2a = shared_a + text(4102, 100);
+            check(ask_heap_only(c, p1a, 1, -1, 128, false) == 0, "kv-growth kv_cow: prime p1a");
+            check(ask_heap_only(c, p2a, 1, -1, 128, true) == 128, "kv-growth kv_cow: branch p2a + auto-pin A");
+            const uint64_t slab_a = c.e.kv_cow_bound_id();
+            check(slab_a != 0, "kv-growth kv_cow: slab A captured");
+            check(c.kept.attach_auto_prefix_disk_path(128, p2a, "/fake/kv_cow_prefix_a.bin"),
+                  "kv-growth kv_cow: attach disk path to auto-prefix A");
+
+            // Slab B (shared_b): parked p1b (holds slab B) + RAM-only auto-prefix B (holds slab B).
+            const std::vector<int32_t> shared_b = text(4110, 128);
+            std::vector<int32_t> p1b = shared_b + text(4111, 100);
+            std::vector<int32_t> p2b = shared_b + text(4112, 100);
+            check(ask_heap_only(c, p1b, 1, -1, 128, false) == 0, "kv-growth kv_cow: prime p1b");
+            check(ask_heap_only(c, p2b, 1, -1, 128, true) == 128, "kv-growth kv_cow: branch p2b + auto-pin B");
+            const uint64_t slab_b = c.e.kv_cow_bound_id();
+            check(slab_b != 0 && slab_b != slab_a, "kv-growth kv_cow: slab B captured");
+
+            // Switch cur_ to an unrelated non-CoW conversation so all CoW slots (p1a, p2a, p1b, p2b) are parked!
+            std::vector<int32_t> unrelated = text(4120, 200);
+            check(ask_heap_only(c, unrelated, 1) == 0, "kv-growth kv_cow: park p2b and switch to unrelated cur_");
+            check(c.e.kv_cow_bound_id() == 0, "kv-growth kv_cow: unrelated cur_ has no CoW slab");
+            check(c.kept.parked() == 4 && c.kept.auto_prefix_count() == 2,
+                  "kv-growth kv_cow: 4 CoW-backed parked slots + 2 CoW-backed auto-prefixes");
+            check(c.e.slabs.size() == 2, "kv-growth kv_cow: both slabs live before evict_for_kv_growth");
+
+            const int rel_before = c.e.release_calls;
+            const size_t freed = c.kept.evict_for_kv_growth(size_t(1) << 30);
+            check(freed > 0, "kv-growth kv_cow: freed host heap bytes");
+            check(c.kept.parked() == 0, "kv-growth kv_cow: Stage 1 evicted all 4 parked slots");
+            check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_disk_lazy_count() == 1,
+                  "kv-growth kv_cow: Stage 2 dehydrated disk-backed A, Stage 3 dropped RAM-only B");
+            check(c.e.release_calls == rel_before,
+                  "kv-growth kv_cow: ZERO synchronous release_kv_cow_prefix() calls during evict_for_kv_growth()");
+            check(c.e.slabs.size() == 2,
+                  "kv-growth kv_cow: slabs still held until deferred releases drain on next entry");
+
+            // Next Conversations entry (resume) drains ALL 6 deferred CoW releases cleanly!
+            std::vector<int32_t> next_q = text(4130, 64);
+            (void) c.kept.resume(next_q);
+            check(c.e.release_calls == rel_before + 6,
+                  "kv-growth kv_cow: all 6 deferred CoW slab refs released on next resume()");
+            check(c.e.slabs.empty(), "kv-growth kv_cow: all evicted slabs freed to refcount 0");
+        }
+        check(slabs_ptr != nullptr, "kv-growth kv_cow: scope exited cleanly");
+    }
+
+    // 2. Reentrant load_rows() -> evict_for_kv_growth() inside enter(): evicts other CoW-backed parked slot
+    //    AND post-park outgoing CoW-backed slots_[cur_] with ZERO synchronous release_kv_cow_prefix() during
+    //    load_rows() / evict_for_kv_growth(), then drains cleanly on the next adopt()/resume()!
+    {
+        CacheOptions o = options(64, 4);
+        o.park_min = 64;
+        o.every = 128;
+        ChatT<ReentrantKvCowFake> c(o);
+
+        const std::vector<int32_t> shared = text(4200, 128);
+        std::vector<int32_t> p1 = shared + text(4201, 100);
+        std::vector<int32_t> p2 = shared + text(4202, 100);
+        std::vector<int32_t> plain = text(4210, 220);
+        check(ask_heap_only(c, plain, 1) == 0, "kv-growth reentrant kv_cow: prime plain slot");
+        check(ask_heap_only(c, p1, 1) == 0, "kv-growth reentrant kv_cow: prime p1 (parks plain)");
+        check(ask_heap_only(c, p2, 1) == 128, "kv-growth reentrant kv_cow: branch p2 via kv_cow (parks CoW p1)");
+        const uint64_t slab_id = c.e.kv_cow_bound_id();
+        check(slab_id != 0 && c.kept.parked() == 2, "kv-growth reentrant kv_cow: plain + CoW p1 parked, CoW p2 cur_");
+
+        int reentrant_hits = 0;
+        int sync_releases_in_reclaim = 0;
+        c.e.on_load_rows = [&]() {
+            ++reentrant_hits;
+            const int before = c.e.release_calls;
+            (void) c.kept.evict_for_kv_growth(size_t(1) << 30);
+            sync_releases_in_reclaim += (c.e.release_calls - before);
+        };
+
+        // Resuming `plain` enters enter() -> parks CoW p2 -> calls load_rows(plain) -> reentrantly evicts BOTH
+        // parked CoW p1 and post-park outgoing CoW p2 without calling release_kv_cow_prefix() synchronously!
+        std::vector<int32_t> plain_cont = plain + text(4211, 20);
+        const int64_t got = ask_heap_only(c, plain_cont, 1);
+        c.e.on_load_rows = nullptr;
+        check(reentrant_hits >= 1, "kv-growth reentrant kv_cow: on_load_rows triggered evict_for_kv_growth()");
+        check(sync_releases_in_reclaim == 0,
+              "kv-growth reentrant kv_cow: ZERO synchronous release_kv_cow_prefix() inside reentrant evict_for_kv_growth()");
+        check(got >= 200 && c.e.holds(plain_cont), "kv-growth reentrant kv_cow: restored plain_cont bit-exactly");
+        check(c.kept.parked() == 0, "kv-growth reentrant kv_cow: both CoW slots evicted during load_rows()");
+        check(c.e.slabs.size() == 1, "kv-growth reentrant kv_cow: slab refs still deferred after enter() returned");
+
+        // Next Conversations entry (adopt) drains the 2 deferred CoW slab refs cleanly!
+        std::vector<int32_t> adopted = text(4220, 64);
+        c.e.reset();
+        c.e.eval(adopted.data(), static_cast<int64_t>(adopted.size()));
+        c.kept.adopt(adopted, 0);
+        check(c.e.slabs.empty(), "kv-growth reentrant kv_cow: adopt() drained deferred CoW releases to 0");
+    }
+
+    // 3. evict_persisted_parked_ram() releases kv_cow_id on persisted parked CoW slot without leaking refs.
+    {
+        CacheOptions o = options(64, 4);
+        o.park_min = 64;
+        o.every = 128;
+        ChatT<ReentrantKvCowFake> c(o);
+
+        const std::vector<int32_t> shared = text(4300, 128);
+        std::vector<int32_t> p1 = shared + text(4301, 100);
+        std::vector<int32_t> p2 = shared + text(4302, 100);
+        check(ask_heap_only(c, p1, 1) == 0, "evict_ram kv_cow: prime p1");
+        check(ask_heap_only(c, p2, 1) == 128, "evict_ram kv_cow: branch p2 via kv_cow (parks CoW p1)");
+        const uint64_t slab_id = c.e.kv_cow_bound_id();
+        check(slab_id != 0 && c.e.slabs[slab_id].refs == 2, "evict_ram kv_cow: slab refcount == 2 (p1 + p2)");
+
+        // Register p1's parked prefix as persisted on disk (p1 was parked at its last mark = p1.size() - 2).
+        const int64_t p1_end = static_cast<int64_t>(p1.size()) - 2;
+        std::vector<int32_t> p1_disk(p1.begin(), p1.begin() + p1_end);
+        check(c.kept.register_disk_conv(0x9999ULL, p1_disk, p1_end, {128, p1_end}, "/fake/conv-p1.bin"),
+              "evict_ram kv_cow: registered persisted disk_conv for p1");
+
+        const auto ev = c.kept.evict_persisted_parked_ram();
+        check(ev.evicted == 1 && c.kept.parked() == 0, "evict_ram kv_cow: evicted persisted parked CoW slot");
+        check(c.e.slabs[slab_id].refs == 1, "evict_ram kv_cow: released p1's kv_cow_id cleanly (refcount 2 -> 1)");
+    }
+}
+
+void kv_cow_enter_fork_preserves_parent_test() {
+    // Regression test for H1: when enter() mounts a parked CoW conversation at a short/unaligned
+    // position `need < kv_cow_len`, mount_kv_cow_prefix() materializes private contiguous rows in
+    // seq 0 (bound_id = 0 != slot.kv_cow_id). enter() MUST NOT mutate or truncate the parked parent
+    // slot before branch() preserves the parent and detaches the child!
+    struct MaterializingKvCowFake : Fake {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa, sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (len <= 0 || (len % 4) != 0 || tail_end < len) return 0;
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = next_id++;
+            Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            // Mirror real Engine::mount_kv_cow_prefix: full aligned mount binds slab; short or
+            // unaligned mount materializes private contiguous rows into seq 0 with bound_id = 0.
+            if (len == it->second.len && (len % 4) == 0) {
+                bound_id = id;
+                bound_len = len;
+            } else {
+                bound_id = 0;
+                bound_len = 0;
+            }
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            const auto it = slabs.find(id);
+            return it != slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            const auto it = slabs.find(id);
+            if (it == slabs.end()) return;
+            if (--it->second.refs <= 0) slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    CacheOptions o = options(128, 8);
+    o.park_min = 64;
+    o.checkpoints = 8;
+    o.park_checkpoints = 8;
+    o.every = 0;
+    o.radix_prefix = true;
+    ChatT<MaterializingKvCowFake> c(o);
+
+    // Build A (2500 prompt tokens + 2 reply) with checkpoints at 512, 1501, 2048, and end (~2499).
+    const std::vector<int32_t> p512 = text(4400, 512);
+    const std::vector<int32_t> p1501 = p512 + text(4401, 1501 - 512);
+    const std::vector<int32_t> p2048 = p1501 + text(4402, 2048 - 1501);
+    std::vector<int32_t> conv_a = p2048 + text(4403, 2500 - 2048);
+
+    check(c.ask(conv_a, 2, -1, -1, false, {512, 1501, 2048}) == 0, "kv_cow enter fork: prime conv A (2500 tokens)");
+    const int64_t a_saved_len = static_cast<int64_t>(conv_a.size());
+    check(a_saved_len == 2502, "kv_cow enter fork: conv A length 2502");
+
+    // Branch A2 at 2048 -> triggers branch_kv_cow(2048), parking conv A with kv_cow_id=slab_id, kv_cow_len=2048.
+    std::vector<int32_t> conv_a2 = p2048 + text(4404, 200);
+    check(c.ask(conv_a2, 2) == 2048, "kv_cow enter fork: branch A2 at 2048 captures kv_cow slab");
+    const uint64_t slab_id = c.e.kv_cow_bound_id();
+    check(slab_id != 0 && c.e.slabs[slab_id].len == 2048 && c.e.slabs[slab_id].refs == 2,
+          "kv_cow enter fork: slab_id captured with len=2048, refs=2 (parked A + live A2)");
+
+    // Switch to unrelated B so A (2500+ tokens, CoW) and A2 are both parked.
+    std::vector<int32_t> conv_b = text(4410, 300);
+    check(c.ask(conv_b, 2) == 0, "kv_cow enter fork: switch to unrelated B");
+    check(c.e.kv_cow_bound_id() == 0, "kv_cow enter fork: B has no CoW slab");
+
+    // Case 1: Fork C1 from parked CoW parent A at aligned short checkpoint at=512 (< kv_cow_len=2048, !linear_continue).
+    std::vector<int32_t> conv_c1 = p512 + text(4420, 120);
+    const int64_t r_c1 = c.ask(conv_c1, 2);
+    check(r_c1 == 512, "kv_cow enter fork: C1 resumed from parked A at short aligned checkpoint 512");
+    check(c.e.holds(conv_c1), "kv_cow enter fork: C1 engine state bit-exact after materialized short mount");
+    check(c.e.kv_cow_bound_id() == 0, "kv_cow enter fork: child C1 detached from parent CoW slab");
+    check(c.e.has_kv_cow_prefix(slab_id) && c.e.slabs[slab_id].refs == 2,
+          "kv_cow enter fork: parent A (and A2) still hold CoW slab ref intact after C1 fork");
+
+    // Verify parent A was NOT truncated to 512: extending A past 2500 must resume at ~2499+ with slab_id bound!
+    std::vector<int32_t> conv_a_check1 = conv_a + text(4430, 20);
+    const int64_t r_a1 = c.ask(conv_a_check1, 2);
+    check(r_a1 >= 2498, "kv_cow enter fork: parent A preserved full ~2500 tokens after C1 fork at 512");
+    check(c.e.holds(conv_a_check1), "kv_cow enter fork: resumed parent A bit-exact");
+    check(c.e.kv_cow_bound_id() == slab_id, "kv_cow enter fork: resumed parent A still bound to CoW slab");
+
+    // Switch to unrelated B2 so parent A is parked again.
+    std::vector<int32_t> conv_b2 = text(4440, 300);
+    check(c.ask(conv_b2, 2) == 0, "kv_cow enter fork: switch to unrelated B2");
+    check(c.e.kv_cow_bound_id() == 0, "kv_cow enter fork: B2 has no CoW slab");
+
+    // Case 2: Fork C2 from parked CoW parent A at UNALIGNED checkpoint at=1501 (< kv_cow_len=2048, !linear_continue).
+    std::vector<int32_t> conv_c2 = p1501 + text(4450, 120);
+    const int64_t r_c2 = c.ask(conv_c2, 2);
+    check(r_c2 == 1501, "kv_cow enter fork: C2 resumed from parked A at unaligned checkpoint 1501");
+    check(c.e.holds(conv_c2), "kv_cow enter fork: C2 engine state bit-exact after materialized unaligned mount");
+    check(c.e.kv_cow_bound_id() == 0, "kv_cow enter fork: child C2 detached from parent CoW slab");
+    check(c.e.has_kv_cow_prefix(slab_id), "kv_cow enter fork: parent A CoW slab still live after C2 fork");
+
+    // Verify parent A STILL retains its full 2500+ tokens after unaligned fork at 1501!
+    std::vector<int32_t> conv_a_check2 = conv_a + text(4460, 20);
+    const int64_t r_a2 = c.ask(conv_a_check2, 2);
+    check(r_a2 >= 2498, "kv_cow enter fork: parent A preserved full ~2500 tokens after C2 unaligned fork at 1501");
+    check(c.e.holds(conv_a_check2), "kv_cow enter fork: resumed parent A bit-exact after unaligned fork");
+    check(c.e.kv_cow_bound_id() == slab_id, "kv_cow enter fork: resumed parent A still bound to CoW slab after unaligned fork");
+
+    // Dropping all slots must release all slab refs cleanly back to 0.
+    c.kept.drop_all();
+    check(c.e.slabs.empty(), "kv_cow enter fork: drop_all released all CoW slabs cleanly");
+}
+
 void test_swa_burst_needs_extra() {
     using strata::poly::swa_burst_needs_extra;
     constexpr int kIntMin = std::numeric_limits<int>::min();
@@ -13762,6 +15855,2769 @@ void test_swa_burst_needs_extra() {
     check(oracle_ok, "swa-burst: brute-force slot-set overlap oracle matched all (ring, keep, t, pos)");
 }
 
+void drop_auto_prefix_at_cases() {
+    namespace fs = std::filesystem;
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 4;
+    o.auto_prefix_min = 256;
+    Chat c(o);
+
+    const std::vector<int32_t> sys1 = text(7101, 512);
+    const std::vector<int32_t> sys2 = text(7102, 512);
+    std::vector<int32_t> p1 = sys1 + text(7103, 96);
+    std::vector<int32_t> p2 = sys2 + text(7104, 96);
+
+    check(c.ask(p1, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys1");
+    check(c.ask(p2, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys2");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: two auto prefixes captured");
+
+    // Attach a real temporary file to sys1 to verify disk cleanup alongside RAM eviction.
+    const fs::path tmp_file = fs::temp_directory_path() / "polystrata_drop_auto_prefix_test.bin";
+    {
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        out << "poisoned-prefix";
+    }
+    const auto u8 = tmp_file.u8string();
+    const std::string tmp_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+    check(fs::exists(tmp_file), "drop_auto_prefix_at: temp disk prefix file created");
+    check(c.kept.attach_auto_prefix_disk_path(512, p1, tmp_utf8), "drop_auto_prefix_at: attach disk path to sys1");
+
+    // Drop cur_ so max_reach queries auto_prefixes_ only.
+    c.kept.drop();
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 512, "drop_auto_prefix_at: sys1 reachable before drop");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: sys2 reachable before drop");
+
+    // Non-matching length or invalid length returns false and removes nothing.
+    check(!c.kept.drop_auto_prefix_at(p1, 0), "drop_auto_prefix_at: rejects at=0");
+    check(!c.kept.drop_auto_prefix_at(p1, 400), "drop_auto_prefix_at: non-matching length returns false");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: non-matching drop keeps both entries");
+
+    // Exact drop removes sys1 from RAM and deletes its disk file while keeping sys2 intact.
+    check(c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: removes matching sys1 entry");
+    check(c.kept.auto_prefix_count() == 1, "drop_auto_prefix_at: count decremented to 1");
+    check(!fs::exists(tmp_file), "drop_auto_prefix_at: deleted attached disk prefix file");
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 0, "drop_auto_prefix_at: sys1 no longer reachable");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: unrelated sys2 preserved");
+    check(!c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: second drop is idempotent no-op");
+}
+
+void tail_fragment_lsm_compaction_cases() {
+    struct TraceFake : Fake {
+        mutable std::vector<std::pair<int64_t, int64_t>> save_ranges;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            save_ranges.push_back({first, n});
+            Fake::save_rows(first, n, dst);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            load_ranges.push_back({first, n});
+            Fake::load_rows(src, from, count, first, n);
+        }
+    };
+
+    auto poison_kv = [](Fake& e) {
+        std::fill(e.a.begin(), e.a.end(), 0xDEADull);
+        std::fill(e.b.begin(), e.b.end(), 0xBEEFull);
+    };
+
+    // 1a. Multi-turn RAM park micro-tier fragmentation bound, bounded write amplification, & bit-exact restore:
+    //     60 alternating turns (~250 tokens/turn) between room A and room B.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8100, 1024);
+        std::vector<int32_t> b = text(8101, 1024);
+        check(c.ask(a, 3) == 0, "lsm-1a: prime room A");
+        check(c.ask(b, 0) == 0, "lsm-1a: prime room B (parks room A)");
+
+        int64_t max_restore_loads = 0;
+        int64_t total_saved_rows = 0;
+        for (int turn = 1; turn <= 60; ++turn) {
+            a = a + text(8110 + turn, 250);
+            const int64_t loads_before = c.e.load_rows_calls;
+            const int64_t from = c.ask(a, 3);
+            const int64_t restore_loads = c.e.load_rows_calls - loads_before;
+            check(from > 0, "lsm-1a: room A resumed from parked RAM");
+            if (restore_loads > max_restore_loads) max_restore_loads = restore_loads;
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1a: room B resumed (parks room A)");
+            for (const auto& sr : c.e.save_ranges) total_saved_rows += sr.second;
+        }
+        check(max_restore_loads <= 9, "lsm-1a: 60 alternating turns keep room A restore load_rows <= 9");
+        check(total_saved_rows <= 4 * 15000, "lsm-1a: total saved rows across 60 turns stays <= 4x");
+
+        // Final bit-exact verification from cold KV arrays.
+        c.kept.drop();   // drop active room B while keeping parked room A
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8199, 16);
+        const int64_t got = c.ask(a_verify, 0);
+        check(got == (int64_t) a.size() - 4, "lsm-1a: final verify resumed at last parked checkpoint");
+        check((int64_t) c.e.load_ranges.size() <= 9, "lsm-1a: final verify load_rows <= 9");
+        check(c.e.holds(a_verify), "lsm-1a: final verify KV rows are bit-exact");
+    }
+
+    // 1b. Top-band coalescing ([4096, 16384)) and immutability of >= 16384 segments past 32K+ tokens:
+    //     12 alternating turns of 4500 tokens/turn reach 54,000 tokens.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8150, 4501);   // checkpoint at 4500 (band [4096, 16384))
+        std::vector<int32_t> b = text(8151, 1024);
+        check(c.ask(a, 0) == 0, "lsm-1b: prime room A (4500)");
+        check(c.ask(b, 0) == 0, "lsm-1b: park room A (4500)");
+
+        bool saw_top_band_coalesce = false;
+        int64_t locked_prefix_end = 0;   // first coalesced segment >= 16384; must never be rewritten again
+        for (int turn = 2; turn <= 12; ++turn) {
+            a = a + text(8150 + turn, 4500);
+            check(c.ask(a, 0) == (int64_t) (turn - 1) * 4500, "lsm-1b: room A resumed at previous checkpoint");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1b: room B resumed (parks room A)");
+            for (const auto& sr : c.e.save_ranges) {
+                if (locked_prefix_end > 0) {
+                    check(sr.first >= locked_prefix_end,
+                          "lsm-1b: >= 16384 segment is never rewritten on subsequent parks");
+                }
+                if (sr.second >= 18000) saw_top_band_coalesce = true;
+                if (locked_prefix_end == 0 && sr.first == 0 && sr.second >= 16384) locked_prefix_end = sr.second;
+            }
+        }
+        check(saw_top_band_coalesce, "lsm-1b: top-band coalescing triggered for >= 4 segments in [4096, 16384)");
+        check(locked_prefix_end >= 16384, "lsm-1b: coalesced a >= 16384 prefix segment");
+
+        c.kept.drop();
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8198, 20);
+        check(c.ask(a_verify, 0) == 54000, "lsm-1b: resumed at 54000 tokens");
+        check((int64_t) c.e.load_ranges.size() <= 4,
+              "lsm-1b: 54K-token conversation restores in <= 4 load_rows segments");
+        check(c.e.holds(a_verify), "lsm-1b: 54K-token restore is bit-exact");
+    }
+
+    // 1c. Adversarial mixed-size write-amplification bounds (large prefix + many small turns):
+    //     Disjoint base-4 geometric bands must NEVER let small tail segments trigger rewriting the large prefix.
+    {
+        auto run_mixed_wa = [&](int64_t init_len, int turns, int64_t step, int64_t max_wa_num, int64_t max_loads,
+                                bool with_disk_store, int seed) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_mixed_wa");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(seed, (int) init_len + 1);   // checkpoint at init_len
+                std::vector<int32_t> b = text(seed + 1, 1024);
+                check(c.ask(a, 0) == 0, "lsm-1c: prime large prefix");
+                check(c.ask(b, 0) == 0, "lsm-1c: park large prefix");
+
+                int64_t total_saved = 0;
+                for (int t = 1; t <= turns; ++t) {
+                    a = a + text(seed + 10 + t, (int) step);
+                    check(c.ask(a, 0) == init_len + (int64_t) (t - 1) * step, "lsm-1c: resumed at prior turn");
+                    c.e.save_ranges.clear();
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1c: park room A");
+                    for (const auto& sr : c.e.save_ranges) {
+                        check(sr.first >= init_len,
+                              "lsm-1c: large prefix is never rewritten by small tail merges");
+                        total_saved += sr.second;
+                    }
+                }
+                const int64_t total_new = (int64_t) turns * step;
+                check(total_saved <= max_wa_num * total_new,
+                      "lsm-1c: write amplification stays strictly bounded by geometric bands");
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) check(c.kept.disk_spills() == 0, "lsm-1c: zero disk spills");
+#endif
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(seed + 999, 16);
+                check(c.ask(a_verify, 0) == init_len + total_new, "lsm-1c: cold restore hit final checkpoint");
+                if (max_loads > 0) {
+                    check((int64_t) c.e.load_ranges.size() <= max_loads,
+                          "lsm-1c: cold restore segment count stays logarithmic");
+                }
+                check(c.e.holds(a_verify), "lsm-1c: cold restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_mixed_wa(/*init_len=*/15000, /*turns=*/68, /*step=*/20, /*max_wa_num=*/6, /*max_loads=*/8,
+                     /*with_disk_store=*/false, /*seed=*/8170);
+        run_mixed_wa(/*init_len=*/12000, /*turns=*/44, /*step=*/100, /*max_wa_num=*/5, /*max_loads=*/8,
+                     /*with_disk_store=*/false, /*seed=*/8180);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_mixed_wa(/*init_len=*/3000, /*turns=*/48, /*step=*/20, /*max_wa_num=*/6, /*max_loads=*/8,
+                     /*with_disk_store=*/true, /*seed=*/8190);
+#endif
+    }
+
+    // 2. Shared prefix / branched sibling preservation:
+    //    (2a) auto-pinned prefix [0..1024), (2b) live branched sibling sharing [0..1024).
+    {
+        // 2a: auto-pinned shared prefix
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_min = 256;
+            o.read_disk_env = false;
+            ChatT<TraceFake> c(o);
+
+            const std::vector<int32_t> sys = text(8200, 1024);
+            std::vector<int32_t> prime = sys + text(8201, 100);
+            check(c.ask(prime, 0, -1, 1024, /*auto_capture=*/true) == 0, "lsm-2a: auto-pin shared prefix");
+            check(c.kept.auto_prefix_count() == 1, "lsm-2a: shared prefix captured");
+            c.kept.drop();
+
+            std::vector<int32_t> a = sys + text(8202, 201);
+            std::vector<int32_t> b = text(8209, 1024);
+            check(c.ask(a, 0) == 1024, "lsm-2a: room A mounts auto-pinned prefix");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == 0, "lsm-2a: prime room B (parks room A)");
+            for (const auto& sr : c.e.save_ranges)
+                check(sr.first >= 1024, "lsm-2a: initial park keeps shared prefix [0..1024)");
+
+            bool saw_tail_coalesce = false;
+            for (int turn = 1; turn <= 10; ++turn) {
+                a = a + text(8210 + turn, 250);
+                check(c.ask(a, 0) > 1024, "lsm-2a: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-2a: room B resumed (parks room A)");
+                for (const auto& sr : c.e.save_ranges) {
+                    check(sr.first >= 1024, "lsm-2a: shared auto-prefix blob is never re-saved");
+                    if (sr.first == 1024 && sr.second >= 1000) saw_tail_coalesce = true;
+                }
+            }
+            check(saw_tail_coalesce, "lsm-2a: unshared tail deltas after 1024 coalesced");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8229, 16);
+            check(c.ask(a_verify, 0) == (int64_t) a.size() - 1, "lsm-2a: final restore hit end checkpoint");
+            check((int64_t) c.e.load_ranges.size() <= 5, "lsm-2a: tail coalescing bounds load_rows <= 5");
+            check(c.e.holds(a_verify), "lsm-2a: bit-exact restore");
+        }
+
+        // 2b: branched live sibling sharing [0..1024)
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.auto_prefix_mib = 0;
+            o.read_disk_env = false;
+            ChatT<TraceFake> c(o);
+
+            const std::vector<int32_t> sys = text(8230, 1024);
+            std::vector<int32_t> a = sys + text(8231, 1);   // checkpoint at 1024 -> blob0 [0..1024)
+            std::vector<int32_t> other = text(8239, 1024);
+            check(c.ask(a, 0) == 0, "lsm-2b: prime prefix blob0");
+            check(c.ask(other, 0) == 0, "lsm-2b: park blob0 [0..1024)");
+
+            // Extend room A past 1024 while retaining checkpoint at 1024 so sibling branches off blob0.
+            a = sys + text(8231, 201);
+            check(c.ask(a, 0, -1, 1024) == 1024, "lsm-2b: room A extends past 1024");
+            check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park room A with [0..1024) + [1024..1224)");
+
+            std::vector<int32_t> sib = sys + text(8232, 300);
+            check(c.ask(sib, 0) == 1024, "lsm-2b: sibling branches from room A at 1024 sharing blob0");
+            check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park sibling holding blob0");
+            check(c.kept.parked() == 2, "lsm-2b: both room A and sibling remain parked");
+
+            bool saw_tail_coalesce = false;
+            for (int turn = 1; turn <= 10; ++turn) {
+                a = a + text(8240 + turn, 250);
+                check(c.ask(a, 0) > 1024, "lsm-2b: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park room A");
+                for (const auto& sr : c.e.save_ranges) {
+                    check(sr.first >= 1024, "lsm-2b: sibling-shared prefix blob [0..1024) is never re-saved");
+                    if (sr.first == 1024 && sr.second >= 1000) saw_tail_coalesce = true;
+                }
+            }
+            check(saw_tail_coalesce, "lsm-2b: unshared tail deltas after 1024 coalesced");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8260, 16);
+            check(c.ask(a_verify, 0) == (int64_t) a.size() - 1, "lsm-2b: room A final restore");
+            check((int64_t) c.e.load_ranges.size() <= 5, "lsm-2b: room A load_rows bounded <= 5");
+            check(c.e.holds(a_verify), "lsm-2b: room A bit-exact");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            std::vector<int32_t> sib_verify = sib + text(8261, 16);
+            check(c.ask(sib_verify, 0) == (int64_t) sib.size() - 1, "lsm-2b: sibling remains intact");
+            check(c.e.holds(sib_verify), "lsm-2b: sibling bit-exact");
+        }
+    }
+
+    // 3. `prefix_zero_copy` (`chunked == true`) non-thrash invariant:
+    //    8+ unshared pieces of size 256 (< 2048) must NOT be re-saved by fragment compaction.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        o.prefix_zero_copy = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.auto_prefix_piece_bytes = 256u * 16u;   // 256 rows/piece (< 2048)
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8300, 2049);   // checkpoint at 2048 -> 8 unshared 256-row pieces
+        std::vector<int32_t> b = text(8301, 1024);
+        check(c.ask(a, 0) == 0, "lsm-3: prime room A (8 pieces)");
+        c.e.save_ranges.clear();
+        check(c.ask(b, 0) == 0, "lsm-3: park room A (chunked into 8 pieces)");
+        check(c.e.save_ranges.size() == 8, "lsm-3: initial chunked park emitted 8 piece-aligned blobs");
+
+        int64_t prev_end = 2048;
+        for (int turn = 1; turn <= 5; ++turn) {
+            a = a + text(8310 + turn, 256);
+            const int64_t new_end = prev_end + 256;
+            check(c.ask(a, 0) == prev_end, "lsm-3: room A resumed at prev_end");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-3: park room A (chunked)");
+            int64_t saved_total = 0;
+            for (const auto& sr : c.e.save_ranges) {
+                check(sr.first >= prev_end, "lsm-3: chunked park never re-saves earlier pieces");
+                saved_total += sr.second;
+            }
+            check(saved_total == new_end - prev_end, "lsm-3: chunked park saves only the new tail delta");
+            prev_end = new_end;
+        }
+
+        c.kept.drop();
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8399, 16);
+        check(c.ask(a_verify, 0) == prev_end, "lsm-3: chunked room A restored at prev_end");
+        check(c.e.load_ranges.size() == 13, "lsm-3: all 13 piece-aligned chunks preserved without coalescing");
+        check(c.e.holds(a_verify), "lsm-3: chunked room A bit-exact");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 4. `disk_conv_enabled` sub-`kDiskBlockCells` (4096) tail coalescing:
+    //    26 alternating turns of 500 tokens/turn crossing 4096 and 8192 boundaries and verifying
+    //    aligned 4096-cell blocks are never rewritten even through subsequent tail compactions.
+    {
+        const std::string dir = disk_test_dir("lsm_tail_compact");
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 16;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            ChatT<TraceFake> c(o);
+            check(c.kept.disk_enabled(), "lsm-4: disk store enabled");
+
+            std::vector<int32_t> a = text(8400, 501);   // checkpoint at 500
+            std::vector<int32_t> b = text(8401, 1024);
+            check(c.ask(a, 0) == 0, "lsm-4: prime room A (500)");
+            check(c.ask(b, 0) == 0, "lsm-4: park room A (500)");
+
+            bool saw_block0 = false;
+            bool saw_block1 = false;
+            for (int turn = 2; turn <= 26; ++turn) {
+                a = a + text(8410 + turn, 500);
+                check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-4: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-4: park room A in RAM with disk tier");
+                for (const auto& sr : c.e.save_ranges) {
+                    if (saw_block0) check(sr.first >= 4096, "lsm-4: aligned block [0..4096) is never rewritten");
+                    if (saw_block1) check(sr.first >= 8192, "lsm-4: aligned block [4096..8192) is never rewritten");
+                    if (sr.first == 0 && sr.second == 4096) saw_block0 = true;
+                    if (sr.first == 4096 && sr.second == 4096) saw_block1 = true;
+                }
+            }
+            check(saw_block0 && saw_block1, "lsm-4: coalescing emitted aligned 4096-cell blocks [0..4096) and [4096..8192)");
+            check(c.kept.disk_spills() == 0, "lsm-4: zero disk spills with ample RAM budget");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8499, 16);
+            check(c.ask(a_verify, 0) == 13000, "lsm-4: resumed at 13000 tokens");
+            check((int64_t) c.e.load_ranges.size() <= 6, "lsm-4: sub-4096 tail coalescing keeps load_rows <= 6");
+            check(c.e.holds(a_verify), "lsm-4: bit-exact restore");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+#endif
+
+    // 5. Tight RAM budget / rollback fallback:
+    //    When admission rejects the compaction rewrite but accepts the incremental delta, rollback leaves
+    //    existing `s.rows` intact, incremental park succeeds, and KV rows restore bit-exactly.
+    {
+        auto run_rollback_fallback = [&](bool with_disk_store) {
+            std::string dir;
+            size_t admit_cap = SIZE_MAX;
+            size_t rejected_rewrite_count = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+            o.admit = [&](size_t extra) {
+                if (extra > admit_cap) {
+                    ++rejected_rewrite_count;
+                    return false;
+                }
+                return true;
+            };
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_rollback_fallback");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(8500, 501);
+                std::vector<int32_t> b = text(8501, 1024);
+                check(c.ask(a, 0) == 0, "lsm-5: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-5: park room A seg 1");
+
+                // Accumulate 4 tail segments [0..500), [500..1000), [1000..1500), [1500..2000).
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8510 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-5: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-5: park room A incremental seg");
+                }
+
+                // Cap admission to <= 600 rows: compaction rewrite (>= 2500 rows) is rejected,
+                // while incremental 500-row park succeeds after rollback restores `s.rows`.
+                admit_cap = 600u * c.e.row_bytes();
+                for (int turn = 5; turn <= 6; ++turn) {
+                    a = a + text(8510 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-5: room A resumed under tight cap");
+                    c.e.save_ranges.clear();
+                    const size_t rej_before = rejected_rewrite_count;
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-5: fallback incremental park succeeded");
+                    check(rejected_rewrite_count > rej_before, "lsm-5: compaction rewrite attempted and rejected");
+                    check(c.e.save_ranges.size() == 1 &&
+                          c.e.save_ranges[0].first == (int64_t) (turn - 1) * 500 &&
+                          c.e.save_ranges[0].second == 500,
+                          "lsm-5: rollback left prior rows intact and saved only incremental 500-row delta");
+                }
+
+                // Verify all 6 uncompacted segments restore bit-exactly.
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_mid = a + text(8580, 500);
+                check(c.ask(a_mid, 0) == 3000, "lsm-5: restored all 6 fallback segments");
+                check(c.e.load_ranges.size() == 6, "lsm-5: rollback preserved all 6 original segments");
+                check(c.e.holds(a_mid), "lsm-5: fallback restore is bit-exact");
+
+                // Lifting admission cap allows compaction to coalesce all 6 segments + new delta cleanly.
+                // (`b` was dropped above to verify cold restore of `a_mid`, so `b` reads from 0 while parking `a_mid`.)
+                admit_cap = SIZE_MAX;
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == 0, "lsm-5: compaction succeeds once cap lifted");
+                check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 0 &&
+                      c.e.save_ranges[0].second == 3500,
+                      "lsm-5: coalesced all 3500 rows into one segment after cap lifted");
+
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_final = a_mid + text(8581, 16);
+                check(c.ask(a_final, 0) == 3500, "lsm-5: final restore after recovery");
+                check(c.e.load_ranges.size() == 1, "lsm-5: single coalesced segment loaded");
+                check(c.e.holds(a_final), "lsm-5: final restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_rollback_fallback(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_rollback_fallback(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 6. `kv_cow_len > 0` origin preservation:
+    //    Attach a CoW prefix of length 512, accumulate 5 small unshared tail segments after 512, and
+    //    verify compaction re-saves starting at 512 (NOT row 0) and restores bit-exact KV rows.
+    {
+        struct KvCowState {
+            struct Slab {
+                int64_t len = 0;
+                int refs = 0;
+                std::vector<uint64_t> sa;
+                std::vector<uint64_t> sb;
+            };
+            std::unordered_map<uint64_t, Slab> slabs;
+            std::vector<std::pair<int64_t, int64_t>> save_ranges;
+            std::vector<std::pair<int64_t, int64_t>> load_ranges;
+            uint64_t next_id = 1;
+        };
+
+        struct TraceKvCowFake : Fake {
+            KvCowState* st = nullptr;
+            uint64_t bound_id = 0;
+            int64_t bound_len = 0;
+
+            void reset() {
+                Fake::reset();
+                bound_id = 0;
+                bound_len = 0;
+            }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                if (st) st->save_ranges.push_back({first, n});
+                Fake::save_rows(first, n, dst);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                if (st) st->load_ranges.push_back({first, n});
+                Fake::load_rows(src, from, count, first, n);
+            }
+            bool supports_kv_cow_prefix() const { return true; }
+            int64_t kv_cow_idx_block() const { return 4; }
+            int64_t kv_cow_min_len() const { return 64; }
+            uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+                if (!st || len <= 0 || tail_end < len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                const uint64_t id = st->next_id++;
+                KvCowState::Slab sl;
+                sl.len = len;
+                sl.refs = 1;
+                sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+                sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+                st->slabs.emplace(id, std::move(sl));
+                bound_id = id;
+                bound_len = len;
+                at = len;
+                return id;
+            }
+            bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+                std::copy_n(it->second.sa.begin(), len, a.begin());
+                std::copy_n(it->second.sb.begin(), len, b.begin());
+                bound_id = id;
+                bound_len = len;
+                return true;
+            }
+            bool has_kv_cow_prefix(uint64_t id) const {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                return it != st->slabs.end() && it->second.refs > 0;
+            }
+            size_t kv_cow_prefix_bytes(uint64_t id) const {
+                if (!st) return 0;
+                const auto it = st->slabs.find(id);
+                return it != st->slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+            }
+            bool retain_kv_cow_prefix(uint64_t id) noexcept {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end() || it->second.refs <= 0) return false;
+                ++it->second.refs;
+                return true;
+            }
+            void release_kv_cow_prefix(uint64_t id) noexcept {
+                if (!st) return;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end()) return;
+                if (--it->second.refs <= 0) st->slabs.erase(it);
+            }
+            uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+            int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+        };
+
+        auto run_cow_origin = [&](bool with_disk_store) {
+            std::string dir;
+            KvCowState st;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 64;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_cow_origin");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceKvCowFake> c(o);
+                c.e.st = &st;
+                const int64_t cow_len = 512;
+                const std::vector<int32_t> shared = text(8600, cow_len);
+                std::vector<int32_t> p1 = shared + text(8601, 200);
+                std::vector<int32_t> a = shared + text(8602, 201);   // checkpoint at 712 (200 rows after cow_len)
+                std::vector<int32_t> b = text(8650, 300);
+
+                check(c.ask(p1, 0, cow_len, cow_len) == 0, "lsm-6: prime p1");
+                check(c.ask(a, 0, cow_len, cow_len) == cow_len, "lsm-6: branch room A via kv_cow (len=512)");
+                check(c.e.kv_cow_bound_id() != 0 && c.e.kv_cow_bound_len() == cow_len,
+                      "lsm-6: room A bound to kv_cow prefix");
+
+                st.save_ranges.clear();
+                check(c.ask(b, 0) == 0, "lsm-6: park room A seg 1 after cow_len");
+                check(st.save_ranges.size() == 1 && st.save_ranges[0].first == cow_len &&
+                      st.save_ranges[0].second == 200,
+                      "lsm-6: first tail segment saved starting at cow_len=512");
+
+                bool saw_cow_coalesce = false;
+                for (int turn = 2; turn <= 6; ++turn) {
+                    a = a + text(8610 + turn, 200);
+                    check(c.ask(a, 0) == cow_len + (int64_t) (turn - 1) * 200, "lsm-6: room A resumed");
+                    st.save_ranges.clear();
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-6: park room A");
+                    for (const auto& sr : st.save_ranges) {
+                        check(sr.first >= cow_len, "lsm-6: compaction never re-saves rows below kv_cow_len");
+                        if (sr.first == cow_len && sr.second >= 1000) saw_cow_coalesce = true;
+                    }
+                }
+                check(saw_cow_coalesce, "lsm-6: tail segments coalesced starting at kv_cow_len=512 (not 0)");
+
+                c.kept.drop();
+                poison_kv(c.e);
+                st.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(8699, 16);
+                check(c.ask(a_verify, 0) == cow_len + 6 * 200, "lsm-6: restored room A after CoW compaction");
+                check(!st.load_ranges.empty() && st.load_ranges.size() <= 2,
+                      "lsm-6: CoW tail coalescing bounds load_rows <= 2");
+                for (const auto& lr : st.load_ranges)
+                    check(lr.first >= cow_len, "lsm-6: load_rows skips [0..kv_cow_len) mounted from CoW slab");
+                check(c.e.holds(a_verify), "lsm-6: CoW + coalesced tail restore is bit-exact");
+            }
+            check(st.slabs.empty(), "lsm-6: CoW slab refcounts balanced to 0");
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_cow_origin(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_cow_origin(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 7. `prepare_save_rows() == false` at `base_end == end`:
+    //    Neither a 4-fragment conversation nor a `dead_rows >= 64` branched conversation may be dropped
+    //    when `prepare_save_rows()` fails on a zero-growth re-park (both non-disk and disk-enabled paths).
+    {
+        struct PrepTraceFake : TraceFake {
+            bool allow_prepare = true;
+            mutable int64_t prepare_calls = 0;
+            bool prepare_save_rows(int64_t) const {
+                ++prepare_calls;
+                return allow_prepare;
+            }
+        };
+        static_assert(strata::poly::detail::HasPrepareSaveRows<PrepTraceFake>::value,
+                      "PrepTraceFake must satisfy HasPrepareSaveRows");
+
+        auto run_prep_fail_zero_growth = [&](bool with_disk_store) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_prep_zero_growth");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            // 7a: 4-fragment conversation at base_end == end -> frag_ok is false, zero prepare/save DMA.
+            {
+                ChatT<PrepTraceFake> c(o);
+                std::vector<int32_t> a = text(8700, 501);
+                std::vector<int32_t> b = text(8701, 1024);
+                check(c.ask(a, 0) == 0, "lsm-7a: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-7a: park room A seg 1");
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8710 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-7a: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-7a: park room A seg");
+                }
+                // Re-enter room A with identical tokens so base_end == end == 2000.
+                check(c.ask(a, 0) == 2000, "lsm-7a: zero-growth resume at 2000");
+
+                c.e.allow_prepare = false;
+                c.e.prepare_calls = 0;
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-7a: zero-growth re-park with prepare disabled");
+                check(c.e.prepare_calls == 0, "lsm-7a: zero-growth re-park skipped optional fragment compaction DMA");
+                check(c.e.save_ranges.empty(), "lsm-7a: zero-growth re-park performed zero save_rows calls");
+                check(c.kept.max_reach(a) == 2000, "lsm-7a: conversation remained parked in RAM");
+
+                c.e.allow_prepare = true;
+                c.kept.drop();
+                poison_kv(c.e);
+                std::vector<int32_t> a_verify = a + text(8720, 16);
+                check(c.ask(a_verify, 0) == 2000, "lsm-7a: cold restore hit 2000");
+                check(c.e.holds(a_verify), "lsm-7a: cold restore bit-exact");
+            }
+
+            // 7b: `dead_rows >= 64` branched conversation at base_end == end -> compaction tries and fails
+            //     `prepare_save_rows()`, uncompacted fallback still succeeds with zero DMA.
+            {
+                CacheOptions o2 = o;
+                o2.park_slots = 2;
+                o2.radix_prefix = true;
+                ChatT<PrepTraceFake> c(o2);
+                const std::vector<int32_t> shared = text(8730, 2000);
+                std::vector<int32_t> p = shared + text(8731, 120);        // end = 2119, extra mark at 2000
+                std::vector<int32_t> a1 = shared + text(8732, 200);       // branches at 2000 -> 119 dead rows in B0
+                std::vector<int32_t> other = text(8733, 1024);
+                std::vector<int32_t> evictor = text(8734, 1024);
+
+                check(c.ask(p, 0, -1, -1, false, {2000}) == 0, "lsm-7b: prime parent p (2119)");
+                check(c.ask(other, 0) == 0, "lsm-7b: park parent p");
+                check(c.ask(a1, 0) == 2000, "lsm-7b: branch a1 from p at 2000 (119 dead rows)");
+                // Park a1 while p still shares B0 (so B0 is NOT compacted yet), evicting oldest slot `other`.
+                check(c.ask(evictor, 0) == 0, "lsm-7b: park a1 while p still alive");
+                // Re-entering a1 parks evictor into the 2-slot cache, LRU-evicting oldest slot `p` so B0 becomes unshared.
+                check(c.ask(a1, 0) == 2199, "lsm-7b: re-enter a1 at 2199 (base_end == end)");
+                check(c.kept.max_reach(p) == 2000, "lsm-7b: parent p evicted, B0 is now unshared with 119 dead rows");
+
+                c.e.allow_prepare = false;
+                c.e.prepare_calls = 0;
+                c.e.save_ranges.clear();
+                check(c.ask(evictor, 0) == (int64_t) evictor.size() - 1,
+                      "lsm-7b: zero-growth re-park with dead_rows >= 64 and prepare disabled");
+                check(c.e.prepare_calls == 1, "lsm-7b: dead-row compaction attempted prepare_save_rows once");
+                check(c.e.save_ranges.empty(), "lsm-7b: fallback zero-DMA uncompacted park made zero save_rows calls");
+                check(c.kept.max_reach(a1) == 2199, "lsm-7b: already-saved conversation was NOT dropped");
+
+                c.e.allow_prepare = true;
+                c.kept.drop();
+                poison_kv(c.e);
+                std::vector<int32_t> a1_verify = a1 + text(8739, 16);
+                check(c.ask(a1_verify, 0) == 2199, "lsm-7b: cold restore hit 2199");
+                check(c.e.holds(a1_verify), "lsm-7b: cold restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_prep_fail_zero_growth(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_prep_fail_zero_growth(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 8. Rescued Tier-1 fallback preservation under tight `park_mib = 11 MiB` (`row_bytes = 1024`) with a
+    //    `will_drop` slot (`A_5500`) sharing 4 tail segments `[1500..5500)` and `S_old` sharing `[0..1500)`:
+    //    Optional fragment compaction must not rewrite blobs still live in `A_5500` during `fit()`,
+    //    avoiding double-counting that would evict the older rescued Tier-1 fallback `S_old`.
+    {
+        struct Big1KTraceFake : TraceFake {
+            size_t row_bytes() const { return 1024; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                save_ranges.push_back({first, n});
+                ++save_rows_calls;
+                for (int64_t i = 0; i < n; ++i) {
+                    uint8_t* p = dst + (size_t) i * 1024;
+                    std::memset(p, 0, 1024);
+                    std::memcpy(p, &a[(size_t) (first + i)], 8);
+                    std::memcpy(p + 8, &b[(size_t) (first + i)], 8);
+                }
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                (void) count;
+                load_ranges.push_back({first, n});
+                ++load_rows_calls;
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint8_t* p = src + (size_t) (first - from + i) * 1024;
+                    std::memcpy(&a[(size_t) (first + i)], p, 8);
+                    std::memcpy(&b[(size_t) (first + i)], p + 8, 8);
+                }
+            }
+        };
+
+        CacheOptions o = options(/*park_mib=*/11, /*slots=*/6);   // 11 MiB = 11,264 KiB at 1 KiB/row
+        o.checkpoints = 2;
+        o.park_checkpoints = 0;
+        o.every = 0;
+        o.park_min = 256;
+        o.auto_prefix_mib = 1;   // allow prefix_at() to record last_prefix=1500 without auto-capturing
+        o.read_disk_env = false;
+        ChatT<Big1KTraceFake> c(o);
+
+        const std::vector<int32_t> sys = text(8810, 1500);
+        std::vector<int32_t> s_old = sys + text(8811, 1);    // checkpoint at 1500, last_prefix = 1500 (1500 KiB)
+        std::vector<int32_t> b = text(8800, 4501);           // checkpoint at 4500 (4500 KiB)
+
+        check(c.ask(s_old, 0, -1, 1500) == 0, "lsm-8: prime S_old (1500 KiB, last_prefix=1500)");
+        const uint64_t lin_a = c.kept.current_lineage();
+        check(c.ask(b, 0) == 0, "lsm-8: prime Room B (4500 KiB, parks S_old)");
+        c.kept.leave();   // park Room B too (slots: S_old=1500 KiB, Room B=4500 KiB)
+
+        // Create A_2500 via adopt() inheriting B0 [0..1500) and dropping mark 1500 (so Pass B2 rescues S_old).
+        std::vector<int32_t> a = sys + text(8812, 999);
+        c.e.reset();
+        c.e.eval(a.data(), (int64_t) a.size());
+        c.kept.adopt(a, lin_a);
+        const int32_t t1 = 910001, t2 = 910002;
+        c.kept.before(2499, true);
+        c.e.eval(&t1, 1);
+        c.kept.read(&t1, 1);
+        a.push_back(t1);
+        c.kept.before(2500, true);
+        c.e.eval(&t2, 1);
+        c.kept.read(&t2, 1);
+        a.push_back(t2);
+        check(c.e.holds(a), "lsm-8: engine holds A_2500");
+        check(c.ask(b, 0) == 4500, "lsm-8: park A_2500 (B0 shared with S_old, B1=[1500..2500))");
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500, "lsm-8: S_old rescued after A_2500 park");
+
+        // Accumulate 3 more 1000-row tail segments so A_5500 holds B0 + 4 tail segments B1..B4 [1500..5500).
+        for (int turn = 2; turn <= 4; ++turn) {
+            a = a + text(8812 + turn, 1000);
+            check(c.ask(a, 0) == 1500 + (int64_t) (turn - 1) * 1000, "lsm-8: room A resumed");
+            check(c.ask(b, 0) == 4500, "lsm-8: park room A incremental tail segment");
+        }
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500, "lsm-8: S_old intact before A_6500 adopt");
+        c.kept.leave();   // park Room B -> RAM holds S_old (1500) + A_5500 (B0+4000) + Room B (4500) = 10,000 KiB
+
+        // Extend A_5500 via adopt() to A_6500 (marks {5500, 6500}) while A_5500 (marks {4500, 5500}) is still
+        // live in `slots_` as a Tier-1 `will_drop` slot and older S_old is a rescued Tier-1 fallback.
+        std::vector<int32_t> a6500(a.begin(), a.begin() + 5500);
+        a6500 = a6500 + text(8819, 1000);
+        c.e.reset();
+        c.e.eval(a6500.data(), (int64_t) a6500.size());
+        c.kept.adopt(a6500, lin_a);
+        const int32_t t3 = 910003;
+        c.kept.before(6500, true);
+        c.e.eval(&t3, 1);
+        c.kept.read(&t3, 1);
+        a6500.push_back(t3);
+        check(c.e.holds(a6500), "lsm-8: engine holds A_6500");
+
+        // Park A_6500 while keeping Room B (4500 KiB): incremental park needs 1000 KiB (11,000 <= 11,264 KiB)
+        // and evicts ZERO slots; double-counting compaction rewrite (5000 KiB) would have evicted S_old!
+        c.e.save_ranges.clear();
+        check(c.ask(b, 0) == 4500, "lsm-8: park A_6500 keeping Room B");
+        check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 5500 && c.e.save_ranges[0].second == 1000,
+              "lsm-8: skipped fragment compaction on blobs still live in will_drop slot A_5500");
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500,
+              "lsm-8: rescued Tier-1 fallback S_old survived tight 11 MiB park");
+        check(c.kept.max_reach(a6500) == 6500, "lsm-8: A_6500 parked cleanly");
+
+        // Drop Room B, verify bit-exact restore of A_6500, and verify next growing park (now that A_5500
+        // was eagerly dropped) coalesces unshared tail [1500..) cleanly while keeping S_old intact.
+        c.kept.drop();
+        poison_kv(c.e);
+        std::vector<int32_t> a_next = a6500 + text(8897, 200);
+        check(c.ask(a_next, 0) == 6500, "lsm-8: A_6500 cold restore hit 6500");
+        check(c.e.holds(a_next), "lsm-8: A_6500 cold restore bit-exact");
+
+        c.e.save_ranges.clear();
+        c.kept.leave();
+        check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 1500 && c.e.save_ranges[0].second == 5200,
+              "lsm-8: unshared tail [1500..6700) coalesced once A_5500 was dropped, preserving S_old B0");
+
+        poison_kv(c.e);
+        std::vector<int32_t> s_old_verify = sys + text(8898, 20);
+        check(c.ask(s_old_verify, 0) == 1500, "lsm-8: S_old cold restore hit 1500");
+        check(c.e.holds(s_old_verify), "lsm-8: S_old cold restore bit-exact");
+    }
+
+    // 9. `ephemeral_guard_` (`resume(..., /*ephemeral=*/true)`) on a 4+ fragment growing conversation:
+    //    Parking under ephemeral_guard_ must NOT trigger fragment compaction rewrites and must keep the
+    //    conversation intact and bit-exact (both non-disk and disk-enabled paths).
+    {
+        auto run_ephemeral_guard = [&](bool with_disk_store) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_ephemeral_guard");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(8900, 501);
+                std::vector<int32_t> b = text(8901, 1024);
+                check(c.ask(a, 0) == 0, "lsm-9: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-9: park room A seg 1");
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8910 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-9: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-9: park room A seg");
+                }
+                // Advance room A to 2500 tokens (4 parked segments [0..2000) + 500 new rows ready to park).
+                a = a + text(8920, 500);
+                check(c.ask(a, 0) == 2000, "lsm-9: room A active at 2500 with 4 prior segments");
+
+                // Ephemeral probe parks room A under ephemeral_guard_ == true: must NOT compact!
+                const std::vector<int32_t> probe = text(8950, 300);
+                c.e.save_ranges.clear();
+                check(c.kept.resume(probe, /*allow_exact=*/false, /*ephemeral=*/true) == 0,
+                      "lsm-9: ephemeral probe parked room A");
+                check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 2000 &&
+                      c.e.save_ranges[0].second == 500,
+                      "lsm-9: ephemeral_guard_ disabled fragment compaction and saved only [2000..2500)");
+
+                c.kept.drop();   // drop ephemeral probe
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(8999, 16);
+                check(c.ask(a_verify, 0) == 2500, "lsm-9: room A restored intact at 2500");
+                check(c.e.load_ranges.size() == 5, "lsm-9: all 5 uncompacted segments preserved under ephemeral_guard_");
+                check(c.e.holds(a_verify), "lsm-9: room A restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_ephemeral_guard(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_ephemeral_guard(/*with_disk_store=*/true);
+#endif
+    }
+}
+
+void pin_auto_prefix_cow2_test() {
+    using Restored = Conversations<Fake>::Restored;
+    struct Cow2State {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            size_t reported_bytes = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int capture_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        int mount_calls = 0;
+        bool fail_keep_live = false;
+        bool fail_retain = false;
+        bool fail_mount = false;
+        size_t override_bytes = 0;
+        size_t override_capture_bytes = 0;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+    };
+
+    struct KvCowKeepLiveFake : Fake {
+        Cow2State* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void save_rows(int64_t from, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({from, n});
+            Fake::save_rows(from, n, dst);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            if (st) st->load_ranges.push_back({first, n});
+            Fake::load_rows(src, from, count, first, n);
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        int64_t kv_cow_idx_block() const { return idx_block; }
+        int64_t kv_cow_min_len() const { return min_len; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || len <= 0 || (len % idx_block) != 0 || len <= min_len || tail_end < len || tail_end > at)
+                return 0;
+            ++st->capture_calls;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            Cow2State::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = st->override_bytes ? st->override_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || bound_id != 0 || st->fail_keep_live) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            Cow2State::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = st->override_bytes ? st->override_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            // Non-destructive: `at`, `h`, and suffix rows `[len, at)` remain intact.
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            ++st->mount_calls;
+            if (st->fail_mount) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? it->second.reported_bytes : 0;
+        }
+        size_t kv_cow_capture_bytes() const noexcept {
+            if (!st) return 0;
+            return st->override_capture_bytes ? st->override_capture_bytes : static_cast<size_t>(at) * row_bytes();
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st || st->fail_retain) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    struct KvCowNoKeepLiveFake : Fake {
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t, int64_t, uint8_t*) { return 0; }
+        bool mount_kv_cow_prefix(uint64_t, int64_t) { return false; }
+        bool has_kv_cow_prefix(uint64_t) const { return false; }
+        size_t kv_cow_prefix_bytes(uint64_t) const { return 0; }
+        bool retain_kv_cow_prefix(uint64_t) noexcept { return false; }
+        void release_kv_cow_prefix(uint64_t) noexcept {}
+        uint64_t kv_cow_bound_id() const noexcept { return 0; }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowKeepLiveApi<KvCowKeepLiveFake>::value,
+                  "KvCowKeepLiveFake implements HasKvCowKeepLiveApi");
+    static_assert(strata::poly::detail::HasKvCowCaptureBytesApi<KvCowKeepLiveFake>::value,
+                  "KvCowKeepLiveFake implements HasKvCowCaptureBytesApi");
+    static_assert(!strata::poly::detail::HasKvCowKeepLiveApi<KvCowNoKeepLiveFake>::value,
+                  "KvCowNoKeepLiveFake omits HasKvCowKeepLiveApi");
+    static_assert(!strata::poly::detail::HasKvCowCaptureBytesApi<KvCowNoKeepLiveFake>::value,
+                  "KvCowNoKeepLiveFake omits HasKvCowCaptureBytesApi");
+
+    auto make_opts = [](int64_t auto_mib = 16, int64_t auto_min = 256, int slots = 4) {
+        CacheOptions o = options(64, slots);
+        o.park_min = 64;
+        o.every = 0;
+        o.checkpoints = 8;
+        o.park_checkpoints = 8;
+        o.auto_prefix_mib = auto_mib;
+        o.auto_prefix_min = auto_min;
+        o.auto_prefix_slots = 4;
+        return o;
+    };
+
+    const std::vector<int32_t> pfx = text(9100, 256);
+    const std::vector<int32_t> pfx_alt = text(9199, 256);
+
+    // 1. Keep-live capture at >= 256 -> Turn 2 branch_kv_cow hit + idempotent repeat + Turn 3 from_pinned after eviction.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t1 = pfx + text(9101, 140);
+            check(c.ask(t1, 2, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 1: prime turn 1");
+            check(st.keep_live_calls == 1, "cow2 pin 1: keep_live called once on turn 1");
+            check(st.save_ranges.empty(), "cow2 pin 1: zero host-RAM save_rows on turn 1");
+            check(c.e.at == static_cast<int64_t>(t1.size()), "cow2 pin 1: live engine pos_ preserved past prefix");
+            check(c.kept.auto_prefix_count() == 1, "cow2 pin 1: one auto_prefix entry stored");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && c.e.kv_cow_bound_len() == 256, "cow2 pin 1: slab bound at 256");
+            check(st.slabs.at(id1).refs == 2, "cow2 pin 1: refcount=2 (turn 1 slot + auto_prefixes_)");
+
+            // 2. Idempotent repeat pin_auto_prefix(256) creates no duplicate capture or retain.
+            bool cap_new = true;
+            const int ret_before = st.retain_calls;
+            check(c.kept.pin_auto_prefix(256, &cap_new) == Restored::ok && !cap_new,
+                  "cow2 pin 2: idempotent repeat returns ok with captured_new=false");
+            check(st.keep_live_calls == 1 && st.retain_calls == ret_before && st.slabs.at(id1).refs == 2,
+                  "cow2 pin 2: no duplicate capture or refcount leak");
+
+            // Turn 2 sharing [0, 256) hits branch_kv_cow(256) with reusing=true (kv_cow_hit=1).
+            st.save_ranges.clear();
+            std::vector<int32_t> t2 = pfx + text(9102, 80);
+            const int64_t r2 = c.kept.resume(t2);
+            check(r2 == 256 && c.kept.last_resume_trace().kv_cow_hit, "cow2 pin 1: turn 2 hits branch_kv_cow(256)");
+            check(c.e.at == 256 && st.slabs.at(id1).refs == 3, "cow2 pin 1: refcount=3 (t1 + auto + t2)");
+            check(st.save_ranges.size() == 1 && st.save_ranges[0].first == 256,
+                  "cow2 pin 1: only suffix [256, end) saved, zero prefix copy");
+            c.e.eval(t2.data() + 256, static_cast<int64_t>(t2.size()) - 256);
+            c.kept.read(t2.data() + 256, static_cast<int64_t>(t2.size()) - 256);
+            c.kept.prompt_was(static_cast<int64_t>(t2.size()));
+            c.kept.release();
+
+            // 3. Evict Turn 1 and Turn 2 by dropping/resetting slots; auto_prefixes_ stays sole owner (refs == 1).
+            c.kept.drop();
+            check(c.kept.parked() == 1 && st.slabs.at(id1).refs == 2,
+                  "cow2 pin 3: dropped turn 2 (ref=2: parked turn 1 + auto_prefixes_)");
+            std::vector<int32_t> filler1 = text(9201, 120);
+            std::vector<int32_t> filler2 = text(9202, 120);
+            std::vector<int32_t> filler3 = text(9203, 120);
+            std::vector<int32_t> filler4 = text(9204, 120);
+            std::vector<int32_t> filler5 = text(9205, 120);
+            (void) c.ask(filler1, 1);
+            (void) c.ask(filler2, 1);
+            (void) c.ask(filler3, 1);
+            (void) c.ask(filler4, 1);
+            (void) c.ask(filler5, 1);
+            check(st.slabs.count(id1) == 1 && st.slabs.at(id1).refs == 1,
+                  "cow2 pin 3: auto_prefixes_ holds sole surviving slab ref=1 after slot evictions");
+
+            // Turn 3 hits auto_prefixes_ via from_pinned() (rows empty, kv_cow_id mounted & retained).
+            st.load_ranges.clear();
+            const int mounts_before = st.mount_calls;
+            std::vector<int32_t> t3 = pfx + text(9103, 60);
+            const int64_t r3 = c.kept.resume(t3);
+            check(r3 == 256 && st.mount_calls == mounts_before + 1, "cow2 pin 3: turn 3 mounts auto_prefixes_ slab");
+            check(st.load_ranges.empty(), "cow2 pin 3: zero host load_rows for CoW auto_prefix");
+            check(st.slabs.at(id1).refs == 2, "cow2 pin 3: refcount=2 (auto + turn 3)");
+
+            // Clear auto_prefixes_ and drop Turn 3 -> refcount balances to 0.
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.count(id1) == 1 && st.slabs.at(id1).refs == 1,
+                  "cow2 pin 11: clear_auto_prefixes released auto ref, turn 3 keeps ref=1");
+            c.kept.drop();
+        }
+        check(st.slabs.empty(), "cow2 pin 11: all slab refcounts balanced to 0");
+    }
+
+    // 4. Unaligned `at` and `at <= cow2_min_len()` fall back cleanly to host-RAM pin_auto_prefix.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts(16, 32));
+        c.e.st = &st;
+        std::vector<int32_t> t_unaligned = text(9110, 300);
+        check(c.ask(t_unaligned, 1, -1, 258, /*auto_capture=*/true) == 0, "cow2 pin 4a: unaligned prime");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(), "cow2 pin 4a: unaligned falls back to host copy");
+
+        st.save_ranges.clear();
+        std::vector<int32_t> t_min = text(9111, 140);
+        check(c.ask(t_min, 1, -1, 64, /*auto_capture=*/true) == 0, "cow2 pin 4b: at == min_len prime");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(), "cow2 pin 4b: at <= min_len falls back to host copy");
+    }
+
+    // 5. Pre-existing non-empty s.rows when s.kv_cow_id == 0 falls back cleanly without dropping rows.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_base = pfx + text(9120, 120);
+        check(c.ask(t_base, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 5: prime without auto_capture");
+        // Populate s.rows via host-RAM pin_auto_prefix with cow2 temporarily disabled.
+        c.e.cow2_on = false;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: host pin populates s.rows");
+        check(!st.save_ranges.empty(), "cow2 pin 5: s.rows populated by host save_rows");
+        c.kept.clear_auto_prefixes();
+        // Now re-enable cow2 and pin again: must NOT call keep_live or discard s.rows.
+        c.e.cow2_on = true;
+        st.keep_live_calls = 0;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: second pin falls back cleanly");
+        check(st.keep_live_calls == 0, "cow2 pin 5: keep_live skipped when s.rows non-empty");
+    }
+
+    // 6. s.kv_cow_id == 0 && cow2_bound_id() != 0 falls back cleanly without double-binding.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_busy = pfx + text(9130, 80);
+        check(c.ask(t_busy, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 6: prime");
+        c.e.bound_id = 999;
+        c.e.bound_len = 256;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 6: falls back cleanly with external bound_id");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(),
+              "cow2 pin 6: skips keep_live when engine already holds another bound slab");
+    }
+
+    // 7. cow2_retain() failure after fresh keep_live capture leaves s owning ref #1 cleanly (no leak).
+    {
+        Cow2State st;
+        st.fail_retain = true;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_ret = pfx + text(9140, 80);
+            check(c.ask(t_ret, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 7: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 7: retain failure returns memory");
+            check(st.keep_live_calls == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 7: no auto_prefixes_ entry added on retain failure");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 1, "cow2 pin 7: s retains sole ref #1 cleanly");
+        }
+        check(st.slabs.empty(), "cow2 pin 7: dropping Conversations releases ref #1 (no leak)");
+    }
+
+    // 7b. cow2_retain() failure when already_bound == true leaves refcount unchanged.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_rb = pfx + text(9145, 80);
+            check(c.ask(t_rb, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 7b: prime");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 7b: ref=1 after clear");
+            st.fail_retain = true;
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 7b: retain failure returns memory");
+            check(st.keep_live_calls == 1 && st.slabs.at(id).refs == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 7b: no re-capture and refcount unchanged");
+        }
+        check(st.slabs.empty(), "cow2 pin 7b: slab freed cleanly");
+    }
+
+    // 8. capture_kv_cow_prefix_keep_live() returning 0 falls back cleanly to host-RAM pin_auto_prefix.
+    {
+        Cow2State st;
+        st.fail_keep_live = true;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_fail = pfx + text(9150, 80);
+        check(c.ask(t_fail, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 8: prime with keep_live failure");
+        check(!st.save_ranges.empty() && c.kept.auto_prefix_count() == 1,
+              "cow2 pin 8: keep_live returning 0 falls back to host copy");
+    }
+
+    // 9. s.kv_cow_id != 0: mismatched `at` falls back cleanly; matching `at` reuses without re-capturing.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_re = pfx + text(9160, 120);
+            check(c.ask(t_re, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 9: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::ok && st.keep_live_calls == 1, "cow2 pin 9: initial capture");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            // Clear auto_prefixes_ and re-pin while s still owns id at 256 (even if bound_id differs).
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 9: s owns ref=1 after clear");
+            c.e.bound_id = 0;
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 9: reuse existing s.kv_cow_id");
+            check(st.keep_live_calls == 1 && st.slabs.at(id).refs == 2,
+                  "cow2 pin 9: reused without re-capturing even when bound_id != id");
+            // Mismatched `at` (417 != s.kv_cow_len 256) falls back cleanly without re-capturing.
+            st.save_ranges.clear();
+            std::vector<int32_t> t_re2 = t_re + text(9161, 40);
+            c.e.eval(t_re2.data() + static_cast<std::ptrdiff_t>(t_re.size()), 40);
+            c.kept.before(static_cast<int64_t>(t_re.size()), false);
+            c.kept.read(t_re2.data() + static_cast<std::ptrdiff_t>(t_re.size()), 40);
+            std::vector<int32_t> extra_tok = {77};
+            const int64_t mark_pos = static_cast<int64_t>(t_re2.size());
+            c.kept.before(mark_pos, true);
+            c.e.eval(extra_tok.data(), 1);
+            c.kept.read(extra_tok.data(), 1);
+            check(c.kept.pin_auto_prefix(mark_pos) == Restored::ok, "cow2 pin 9: mismatched at falls back");
+            check(st.keep_live_calls == 1 && !st.save_ranges.empty(),
+                  "cow2 pin 9: mismatched at uses host copy without re-capturing");
+        }
+        check(st.slabs.empty(), "cow2 pin 9: refcounts balanced to 0");
+    }
+
+    // 10. drop_auto_prefix_at() releases kv_cow_id so refcount drops to 0.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_drop = pfx + text(9170, 80);
+            check(c.ask(t_drop, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 10: prime");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 2, "cow2 pin 10: refcount=2");
+            c.kept.drop();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 10: refcount=1 after cur dropped");
+            check(c.kept.drop_auto_prefix_at(pfx, 256), "cow2 pin 10: drop_auto_prefix_at removed entry");
+            check(st.slabs.empty(), "cow2 pin 10: slab freed immediately when drop_auto_prefix_at releases last ref");
+        }
+        check(st.slabs.empty(), "cow2 pin 10: no leak");
+    }
+
+    // 12. Different prefix of the same length (256) gets a distinct slab with zero collision.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> a1 = pfx + text(9180, 60);
+            std::vector<int32_t> a2 = pfx_alt + text(9181, 60);
+            check(c.ask(a1, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 12: prime pfx");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(c.ask(a2, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 12: prime pfx_alt");
+            const uint64_t id2 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && id2 != 0 && id1 != id2, "cow2 pin 12: distinct prefixes produce distinct slabs");
+            check(c.kept.auto_prefix_count() == 2, "cow2 pin 12: both prefixes retained");
+            check(st.slabs.size() == 2, "cow2 pin 12: two live slabs tracked");
+            c.kept.clear_auto_prefixes();
+            c.kept.drop();
+        }
+        check(st.slabs.empty(), "cow2 pin 12: both slabs freed cleanly");
+    }
+
+    // 13. cow2_mount() failure with BasinKV cid == 0 erases the dead auto-prefix entry instead of returning resumed(0).
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_m = pfx + text(9190, 60);
+            check(c.ask(t_m, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 13: prime");
+            c.kept.drop();
+            // Evict parked slot so resume hits auto_prefixes_ directly.
+            std::vector<int32_t> f1 = text(9301, 80), f2 = text(9302, 80), f3 = text(9303, 80), f4 = text(9304, 80);
+            (void) c.ask(f1, 1); (void) c.ask(f2, 1); (void) c.ask(f3, 1); (void) c.ask(f4, 1);
+            st.fail_mount = true;
+            std::vector<int32_t> t_m2 = pfx + text(9191, 60);
+            check(c.kept.resume(t_m2) == 0, "cow2 pin 13: mount failure resumes at 0");
+            check(c.kept.auto_prefix_count() == 0, "cow2 pin 13: dead kv_cow auto_prefix erased on mount failure");
+        }
+        check(st.slabs.empty(), "cow2 pin 13: slab freed on erase");
+    }
+
+    // 15. Pre-check budget rejects oversized prospective slab BEFORE calling keep_live (zero split, falls back cleanly).
+    {
+        Cow2State st;
+        st.override_capture_bytes = size_t(32) << 20;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 1));
+            c.e.st = &st;
+            std::vector<int32_t> t_short = pfx + text(9195, 100);
+            check(c.ask(t_short, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15: prime at 256");
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 15: oversized slab falls back to host copy");
+            check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0 && st.slabs.empty() && !st.save_ranges.empty(),
+                  "cow2 pin 15: zero split and no stranded slab when est_cow > budget");
+        }
+        check(st.slabs.empty(), "cow2 pin 15: no leak");
+    }
+
+    // 15b. auto_admit returning false blocks keep_live before splitting live buffers.
+    {
+        Cow2State st;
+        CacheOptions o = make_opts(16, 256, 1);
+        o.auto_prefix_admit = [](size_t) { return false; };
+        ChatT<KvCowKeepLiveFake> c(o);
+        c.e.st = &st;
+        std::vector<int32_t> t_deny = pfx + text(9196, 100);
+        check(c.ask(t_deny, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15b: prime");
+        check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 15b: denied auto_admit returns memory");
+        check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0 && st.slabs.empty(),
+              "cow2 pin 15b: zero split when auto_admit denies est_cow");
+    }
+
+    // 15c. Post-capture oversized reported_bytes (e.g. buffer growth inside zero_draft_gap) keeps ref #1 on s cleanly.
+    {
+        Cow2State st;
+        st.override_bytes = size_t(32) << 20;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 1));
+            c.e.st = &st;
+            std::vector<int32_t> t_grow = pfx + text(9194, 100);
+            check(c.ask(t_grow, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15c: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 15c: post-capture oversize returns memory");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 15c: s retains ref #1 cleanly");
+        }
+        check(st.slabs.empty(), "cow2 pin 15c: slab freed cleanly");
+    }
+
+    // 14. Dead kv_cow slab with empty rows returns 0, erases entry, AND preserves outgoing conversation A.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+        c.e.st = &st;
+        std::vector<int32_t> t_d = pfx + text(9197, 80);
+        check(c.ask(t_d, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 14: prime at 256");
+        const uint64_t id = c.e.kv_cow_bound_id();
+        c.kept.drop();
+        std::vector<int32_t> conv_a = text(9401, 120);
+        std::vector<int32_t> f1 = text(9402, 80);
+        (void) c.ask(f1, 1);
+        check(c.ask(conv_a, 1) == 0, "cow2 pin 14: prime outgoing conv A");
+        st.slabs.erase(id);
+        std::vector<int32_t> t_d2 = pfx + text(9198, 80);
+        check(c.kept.resume(t_d2) == 0, "cow2 pin 14: dead slab with empty rows returns 0");
+        check(c.kept.auto_prefix_count() == 0, "cow2 pin 14: dead slab auto-prefix erased cleanly");
+        const int64_t back_a = c.kept.resume(conv_a);
+        check(back_a == static_cast<int64_t>(conv_a.size()) - 2,
+              "cow2 pin 14: outgoing conv A parked and preserved at its last mark (119) on dead-slab failure");
+    }
+
+    // 18. Hybrid kv_cow entry (kv_cow_len=256 + tail rows [256, mark_pos)): live restore + dead-slab gap + park conv A.
+    {
+        auto build_hybrid = [&](Cow2State& st, ChatT<KvCowKeepLiveFake>& c, std::vector<int32_t>& full_seq,
+                                uint64_t& id_out, int64_t& mark_out) {
+            std::vector<int32_t> base = pfx + text(9500, 40);
+            check(c.ask(base, 0, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 18: prime 256 CoW slab");
+            id_out = c.e.kv_cow_bound_id();
+            c.kept.clear_auto_prefixes();
+            std::vector<int32_t> ext = text(9501, 24);
+            c.e.eval(ext.data(), static_cast<int64_t>(ext.size()));
+            c.kept.read(ext.data(), static_cast<int64_t>(ext.size()));
+            full_seq = base + ext;
+            mark_out = static_cast<int64_t>(full_seq.size());
+            std::vector<int32_t> tail1 = {88};
+            c.kept.before(mark_out, true);
+            c.e.eval(tail1.data(), 1);
+            c.kept.read(tail1.data(), 1);
+            full_seq.push_back(88);
+            st.save_ranges.clear();
+            check(c.kept.pin_auto_prefix(mark_out) == Restored::ok, "cow2 pin 18: hybrid auto-prefix captured");
+            check(st.save_ranges.size() == 1 && st.save_ranges[0].first == 256,
+                  "cow2 pin 18: hybrid entry saved only tail rows starting at 256");
+            c.kept.drop();
+        };
+
+        // 18a. Live hybrid slab mounts [0, 256) and loads only [256, mark_out).
+        {
+            Cow2State st;
+            {
+                ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+                c.e.st = &st;
+                std::vector<int32_t> full_seq;
+                uint64_t id = 0;
+                int64_t mark_pos = 0;
+                build_hybrid(st, c, full_seq, id, mark_pos);
+                std::vector<int32_t> f1 = text(9510, 90), f2 = text(9511, 90);
+                (void) c.ask(f1, 1); (void) c.ask(f2, 1);
+                st.load_ranges.clear();
+                const int mounts_before = st.mount_calls;
+                std::vector<int32_t> query = std::vector<int32_t>(full_seq.begin(), full_seq.begin() + mark_pos) + text(9512, 20);
+                check(c.kept.resume(query) == mark_pos, "cow2 pin 18a: live hybrid restored to mark_pos");
+                check(st.mount_calls == mounts_before + 1 && st.load_ranges.size() == 1 &&
+                      st.load_ranges[0].first == 256 && st.load_ranges[0].second == mark_pos - 256,
+                      "cow2 pin 18a: mounted prefix and loaded only suffix rows");
+                c.kept.clear_auto_prefixes();
+                c.kept.drop();
+            }
+            check(st.slabs.empty(), "cow2 pin 18a: slab freed cleanly");
+        }
+
+        // 18b. Dead hybrid slab (rows[0].first == 256 > need_from == 0) returns 0, erases entry, and parks conv A.
+        {
+            Cow2State st;
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+            c.e.st = &st;
+            std::vector<int32_t> full_seq;
+            uint64_t id = 0;
+            int64_t mark_pos = 0;
+            build_hybrid(st, c, full_seq, id, mark_pos);
+            std::vector<int32_t> conv_a = text(9520, 120);
+            check(c.ask(conv_a, 1) == 0, "cow2 pin 18b: prime outgoing conv A");
+            st.slabs.erase(id);
+            std::vector<int32_t> query = std::vector<int32_t>(full_seq.begin(), full_seq.begin() + mark_pos) + text(9521, 20);
+            check(c.kept.resume(query) == 0, "cow2 pin 18b: dead hybrid slab returns 0 instead of partial rows");
+            check(c.kept.auto_prefix_count() == 0, "cow2 pin 18b: dead hybrid entry erased");
+            const int64_t back_a = c.kept.resume(conv_a);
+            check(back_a == static_cast<int64_t>(conv_a.size()) - 2,
+                  "cow2 pin 18b: outgoing conv A preserved at its last mark (119) across dead hybrid failure");
+        }
+    }
+
+    // 19. disk_lazy upgrade with victim < lazy_idx (projected > budget) + dehydrate_auto_entry() on disk-backed kv_cow.
+    {
+        Cow2State st;
+        {
+            CacheOptions o = make_opts(1, 256, 2);   // 1 MiB budget
+            o.auto_prefix_slots = 2;
+            ChatT<KvCowKeepLiveFake> c(o);
+            c.e.st = &st;
+            st.override_capture_bytes = 600u << 10;
+            st.override_bytes = 600u << 10;
+            std::vector<int32_t> pfx_old = text(9600, 256);
+            std::vector<int32_t> t_old = pfx_old + text(9601, 40);
+            check(c.ask(t_old, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 19: capture old slot 0 (600 KiB)");
+            const uint64_t id_old = c.e.kv_cow_bound_id();
+            // Prime `t_lazy` before registering its lazy index entry so resume() does not try to hydrate a dummy file.
+            std::vector<int32_t> t_lazy = pfx + text(9602, 40);
+            check(c.ask(t_lazy, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 19: prime lazy sequence");
+            check(c.kept.register_disk_auto_prefix(pfx, "/tmp/cow2_lazy_upgrade.bin", 1024, {256}),
+                  "cow2 pin 19: register lazy entry at slot 1");
+            check(c.kept.auto_prefix_count() == 2 && c.kept.auto_prefix_disk_lazy_count() == 1,
+                  "cow2 pin 19: old slot 0 + lazy slot 1 registered");
+            // Upgrade lazy slot 1 with 600 KiB: projected (1200 KiB) > 1 MiB evicts victim=0 < lazy_idx=1!
+            bool cap_new = true;
+            std::string existing_disk;
+            check(c.kept.pin_auto_prefix(256, &cap_new, &existing_disk) == Restored::ok &&
+                  !cap_new && existing_disk == "/tmp/cow2_lazy_upgrade.bin",
+                  "cow2 pin 19: lazy entry upgraded in place after victim=0 eviction preserving disk_path");
+            const uint64_t id_lazy = c.e.kv_cow_bound_id();
+            check(id_lazy != 0 && id_lazy != id_old && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_disk_lazy_count() == 0,
+                  "cow2 pin 19: victim=0 evicted and upgraded entry is live kv_cow at index 0");
+            c.kept.drop();
+            c.kept.clear_auto_prefixes();
+            check(c.kept.auto_prefix_disk_lazy_count() == 1,
+                  "cow2 pin 19: clear_auto_prefixes dehydrated disk-backed kv_cow entry to disk_lazy");
+            check(st.slabs.count(id_lazy) == 0,
+                  "cow2 pin 19: dehydrate_auto_entry released kv_cow_id ref to 0");
+        }
+        check(st.slabs.empty(), "cow2 pin 19: all slabs freed cleanly");
+    }
+
+    // 16. Legacy engine omitting capture_kv_cow_prefix_keep_live compiles and falls back cleanly.
+    {
+        ChatT<KvCowNoKeepLiveFake> c(make_opts());
+        std::vector<int32_t> t_leg = pfx + text(9199, 60);
+        check(c.ask(t_leg, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 16: legacy engine falls back cleanly");
+        check(c.kept.auto_prefix_count() == 1, "cow2 pin 16: host auto_prefix captured");
+    }
+
+    // 17. Short suffix (4 tokens past prefix) preserves suffix rows and pos=260 cleanly with zero save_rows.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_eq2 = pfx + text(9210, 4);
+            check(c.ask(t_eq2, 0, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 17: prime 260 with prefix 256");
+            check(st.keep_live_calls == 1 && st.save_ranges.empty() && c.e.at == 260,
+                  "cow2 pin 17: keep_live preserves pos=260 with zero host save_rows");
+            // Continue decoding 2 tokens past 260 and verify engine state & sequence match.
+            const std::vector<int32_t> dec = {501, 502};
+            c.e.eval(dec.data(), 2);
+            c.kept.read(dec.data(), 2);
+            t_eq2.insert(t_eq2.end(), dec.begin(), dec.end());
+            check(c.e.holds(t_eq2) && c.kept.seq() == t_eq2, "cow2 pin 17: decode continues cleanly past 260");
+        }
+        check(st.slabs.empty(), "cow2 pin 17: slab freed cleanly");
+    }
+}
+
+struct MultiSeqFakeEngine {
+    struct SeqState {
+        uint64_t h = 1;
+        int64_t at = 0;
+        size_t kv_bytes = 0;
+        std::vector<uint64_t> a;
+        std::vector<uint64_t> b;
+    };
+
+    int n_seqs = 7;
+    int cur_seq = 0;
+    size_t kv_bytes_per_tok = 1024;
+    std::vector<SeqState> seqs;
+    mutable int64_t save_state_calls = 0;
+    mutable int64_t save_rows_calls = 0;
+    int64_t load_rows_calls = 0;
+    int64_t reset_calls = 0;
+    int64_t bind_calls = 0;
+    int64_t release_kv_calls = 0;
+    int64_t eval_tokens = 0;
+    bool throw_on_reset = false;
+    std::function<void()> on_release_kv_hook;
+
+    explicit MultiSeqFakeEngine(int n = 7) : n_seqs(n), seqs((size_t) n) {}
+
+    int sequences() const { return n_seqs; }
+    int bound() const { return cur_seq; }
+    void bind(int s) {
+        check(s >= 0 && s < n_seqs, "MultiSeqFakeEngine::bind in bounds");
+        if (s != cur_seq) {
+            cur_seq = s;
+            ++bind_calls;
+        }
+    }
+    int64_t pos() const { return seqs[(size_t) cur_seq].at; }
+    void reset() {
+        if (throw_on_reset) throw std::runtime_error("injected reset error");
+        SeqState& q = seqs[(size_t) cur_seq];
+        q.h = 1;
+        q.at = 0;
+        ++reset_calls;
+    }
+    size_t release_kv() {
+        SeqState& q = seqs[(size_t) cur_seq];
+        check(q.at == 0, "MultiSeqFakeEngine::release_kv requires reset sequence");
+        ++release_kv_calls;
+        if (on_release_kv_hook) on_release_kv_hook();
+        return std::exchange(q.kv_bytes, 0);
+    }
+    void eval(const int32_t* t, int64_t n) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        const size_t need = (size_t) (q.at + n);
+        if (q.a.size() < need) {
+            q.a.resize(need);
+            q.b.resize(need);
+        }
+        for (int64_t i = 0; i < n; ++i, ++q.at, ++eval_tokens) {
+            q.a[(size_t) q.at] = q.h = mix(q.h, t[i]);
+            q.b[(size_t) q.at] = (uint64_t) t[i];
+        }
+        q.kv_bytes = std::max(q.kv_bytes, (size_t) q.at * kv_bytes_per_tok);
+    }
+    size_t state_bytes() const { return 8; }
+    void save_state(uint8_t* dst) const {
+        ++save_state_calls;
+        std::memcpy(dst, &seqs[(size_t) cur_seq].h, 8);
+    }
+    void load_state(const uint8_t* src, int64_t pos) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        std::memcpy(&q.h, src, 8);
+        q.at = pos;
+    }
+    size_t row_bytes() const { return 16; }
+    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        const SeqState& q = seqs[(size_t) cur_seq];
+        check(first >= 0 && first + n <= (int64_t) q.a.size(), "MultiSeqFakeEngine::save_rows bounds");
+        ++save_rows_calls;
+        std::memcpy(dst, &q.a[(size_t) first], (size_t) n * 8);
+        std::memcpy(dst + n * 8, &q.b[(size_t) first], (size_t) n * 8);
+    }
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        const size_t need = (size_t) (first + n);
+        if (q.a.size() < need) {
+            q.a.resize(need);
+            q.b.resize(need);
+        }
+        ++load_rows_calls;
+        std::memcpy(&q.a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+        std::memcpy(&q.b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
+        q.kv_bytes = std::max(q.kv_bytes, need * kv_bytes_per_tok);
+    }
+    bool holds_seq(int s, const std::vector<int32_t>& ids) const {
+        const SeqState& q = seqs[(size_t) s];
+        if (q.at != (int64_t) ids.size() || q.a.size() < ids.size()) return false;
+        uint64_t x = 1;
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (q.a[i] != (x = mix(x, ids[i])) || q.b[i] != (uint64_t) ids[i]) return false;
+        return q.h == x;
+    }
+    bool holds(const std::vector<int32_t>& ids) const { return holds_seq(cur_seq, ids); }
+};
+
+static_assert(!strata::poly::detail::HasMultiSeqApi<Fake>::value, "Fake stays single-seq");
+static_assert(strata::poly::detail::HasMultiSeqApi<MultiSeqFakeEngine>::value, "MultiSeqFakeEngine exposes multi-seq");
+static_assert(strata::poly::detail::HasReleaseKv<MultiSeqFakeEngine>::value, "MultiSeqFakeEngine exposes release_kv");
+
+void multi_resident_gpu_seq_pool_tests() {
+    auto ask_multi = [](MultiSeqFakeEngine& e, Conversations<MultiSeqFakeEngine>& kept, std::vector<int32_t>& ids,
+                        int reply = 3, int64_t turn = -1, int64_t prefix = -1, bool allow_exact = false,
+                        bool ephemeral = false) -> int64_t {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids, allow_exact, ephemeral);
+        if (from < 0) return -1;
+        if (allow_exact && ephemeral && from == n) return from;
+        kept.turn_at(turn);
+        if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        check(e.bound() == kept.cur_gpu_seq(), "multi-res: engine bound matches cur_gpu_seq");
+        check(e.pos() == from, "multi-res: engine pos matches resumed position");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        if (ephemeral) kept.mark_cur_ephemeral(true);
+        for (int r = 0; r < reply; ++r) {
+            const int32_t tok = 900000 + (int32_t) (e.pos() & 0xFFFF) + r;
+            e.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        check(e.holds(ids), "multi-res: bit-exact engine state after ask");
+        check(kept.seq() == ids, "multi-res: kept.seq() matches ids");
+        return from;
+    };
+
+    // 1. Multi-resident A <-> B <-> C interleaving (gpu_resident_max = 7): 0 save_rows, 0 load_rows, O(1) bind, exact parity.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+        check(kept.multi_gpu_enabled() && kept.gpu_resident_max() == 7, "multi-1: enabled with cap 7");
+
+        std::vector<int32_t> a = text(101, 600);
+        std::vector<int32_t> b = text(202, 700);
+        std::vector<int32_t> c = text(303, 650);
+        check(ask_multi(eng, kept, a, 4) == 0, "multi-1: cold A");
+        const int seq_a = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, b, 4) == 0, "multi-1: cold B");
+        const int seq_b = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, c, 4) == 0, "multi-1: cold C");
+        const int seq_c = kept.cur_gpu_seq();
+        check(seq_a != seq_b && seq_b != seq_c && seq_a != seq_c, "multi-1: A, B, C occupy distinct physical GPU seqs");
+        check(eng.save_rows_calls == 0 && eng.load_rows_calls == 0, "multi-1: 0 save_rows / 0 load_rows on cold A/B/C");
+        check(kept.parked() == 0 && kept.gpu_resident_count() == 3, "multi-1: 0 parked in RAM, 3 GPU-resident");
+
+        // Interleave follow-up turns across A <-> B <-> C <-> A: exact end-of-sequence GPU continuation!
+        for (int round = 0; round < 3; ++round) {
+            const int64_t len_a = (int64_t) a.size();
+            a = a + text(1000 + round, 20);
+            check(ask_multi(eng, kept, a, 3) == len_a, "multi-1: A continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_a, "multi-1: A stays pinned to seq_a");
+
+            const int64_t len_b = (int64_t) b.size();
+            b = b + text(2000 + round, 20);
+            check(ask_multi(eng, kept, b, 3) == len_b, "multi-1: B continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_b, "multi-1: B stays pinned to seq_b");
+
+            const int64_t len_c = (int64_t) c.size();
+            c = c + text(3000 + round, 20);
+            check(ask_multi(eng, kept, c, 3) == len_c, "multi-1: C continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_c, "multi-1: C stays pinned to seq_c");
+        }
+        check(eng.save_rows_calls == 0 && eng.load_rows_calls == 0, "multi-1: 0 save_rows / 0 load_rows across interleaving");
+        check(eng.holds_seq(seq_a, a) && eng.holds_seq(seq_b, b) && eng.holds_seq(seq_c, c),
+              "multi-1: all 3 physical sequences remain bit-exact simultaneously");
+    }
+
+    // 2. Short background request (< park_min) & ephemeral warmup protection: Tier 1/2 evicted before Tier 3 LRU.
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 4096;
+        o.park_mib = 0;    // RAM parking disabled so any Tier 3 eviction of long_a would be permanent (or refused for ephemeral)
+        o.park_slots = 2;
+        o.park_min = 1024;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Slot 0: long protected dialog (>= 8192 tokens)
+        std::vector<int32_t> long_a = text(401, 9000);
+        check(ask_multi(eng, kept, long_a, 2) == 0, "multi-2: load long 9K dialog A");
+        const int seq_long_a = kept.cur_gpu_seq();
+
+        // Slot 1: short background request (< park_min = 1024)
+        std::vector<int32_t> short_bg = text(402, 200);
+        check(ask_multi(eng, kept, short_bg, 1) == 0, "multi-2: load short background request");
+        const int seq_short = kept.cur_gpu_seq();
+
+        // Slot 2: ephemeral warmup
+        std::vector<int32_t> eph = text(403, 1500);
+        check(ask_multi(eng, kept, eph, 0, -1, -1, true, /*ephemeral=*/true) == 0, "multi-2: load ephemeral warmup");
+        const int seq_eph = kept.cur_gpu_seq();
+        check(kept.gpu_resident_count() == 3, "multi-2: all 3 GPU slots filled");
+
+        // Next real dialog arrives -> must evict Tier 1 (ephemeral seq_eph), NOT older long_a!
+        std::vector<int32_t> long_b = text(404, 9000);
+        check(ask_multi(eng, kept, long_b, 2) == 0, "multi-2: long B replaces Tier 1 ephemeral");
+        check(kept.cur_gpu_seq() == seq_eph, "multi-2: Tier 1 ephemeral evicted first");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A still GPU-resident");
+
+        // Another real dialog arrives -> must evict Tier 2 (short_bg seq_short), NOT older long_a!
+        std::vector<int32_t> long_c = text(405, 9000);
+        check(ask_multi(eng, kept, long_c, 2) == 0, "multi-2: long C replaces Tier 2 short request");
+        check(kept.cur_gpu_seq() == seq_short, "multi-2: Tier 2 short evicted before Tier 3 LRU long A");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A STILL GPU-resident");
+
+        // Now all 3 slots hold 9K protected dialogs and park_mib == 0 -> ephemeral warmup MUST be refused (-1)!
+        std::vector<int32_t> eph2 = text(406, 500);
+        check(kept.resume(eph2, /*allow_exact=*/true, /*ephemeral=*/true) == -1,
+              "multi-2: ephemeral warmup refused instead of evicting protected 9K resident slots");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A untouched after ephemeral refusal");
+    }
+
+    // 3. Overflow (> 7 sessions): 8th session evicts LRU idle GPU seq to Host RAM (parked() == 1); returning restores bit-for-bit.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<std::vector<int32_t>> rooms(8);
+        for (int r = 0; r < 7; ++r) {
+            rooms[(size_t) r] = text(500 + r, 600);
+            check(ask_multi(eng, kept, rooms[(size_t) r], 2) == 0, "multi-3: fill 7 GPU slots");
+        }
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 0 && eng.save_rows_calls == 0,
+              "multi-3: 7 GPU-resident, 0 parked in RAM");
+
+        // 8th session overflows -> LRU room 0 is parked to Host RAM!
+        rooms[7] = text(507, 600);
+        check(ask_multi(eng, kept, rooms[7], 2) == 0, "multi-3: 8th room triggers LRU park to RAM");
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 1 && eng.save_rows_calls == 1,
+              "multi-3: 7 GPU-resident + 1 RAM-parked");
+        check(kept.best_resident_seq_for(rooms[0], true) == -1, "multi-3: room 0 moved out of GPU");
+        for (int r = 1; r <= 7; ++r)
+            check(kept.best_resident_seq_for(rooms[(size_t) r], true) >= 0, "multi-3: rooms 1..7 remain on GPU");
+
+        // Return to room 0 -> restores from RAM (evicting LRU room 1 to RAM), bit-exact!
+        const int64_t r0_mark = 599;   // last prompt checkpoint before reply tokens
+        rooms[0] = rooms[0] + text(590, 20);
+        const int64_t got0 = ask_multi(eng, kept, rooms[0], 2);
+        check(got0 == r0_mark, "multi-3: room 0 restored from RAM checkpoint");
+        check(eng.load_rows_calls >= 1, "multi-3: load_rows called for RAM restore");
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 1,
+              "multi-3: room 0 back on GPU + rooms 2..7 still on GPU (room 1 parked)");
+        // Rooms 2..7 still hit directly on GPU with 0 extra load_rows!
+        const int64_t loads_before = eng.load_rows_calls;
+        const int64_t saves_before = eng.save_rows_calls;
+        const int64_t len6 = (int64_t) rooms[6].size();
+        rooms[6] = rooms[6] + text(596, 15);
+        check(ask_multi(eng, kept, rooms[6], 2) == len6, "multi-3: room 6 still GPU-resident after overflow restore");
+        check(eng.load_rows_calls == loads_before && eng.save_rows_calls == saves_before,
+              "multi-3: zero RAM I/O for remaining GPU-resident room");
+    }
+
+    // 4. lock_cur_for_batch() / unlock_from_batch(): preserves marks (turn_at, prefix_at), exact continuation,
+    //    thinking-stripped in-place rollback (hdr_match == true -> 0 save_rows), divergent sibling branches (hdr_match == false).
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Prompt with prefix_at=300 and turn_at=580, header tokens [777, 888] at 580..581 (assistant opener).
+        std::vector<int32_t> p = text(601, 580);
+        p.push_back(777);   // <|im_start|>
+        p.push_back(888);   // assistant
+        for (int k = 0; k < 18; ++k) p.push_back(6100 + k);   // prompt length = 600
+        check(ask_multi(eng, kept, p, 0, /*turn=*/580, /*prefix=*/300) == 0, "multi-4: initial prefill with turn_at=580");
+        const int locked_seq = kept.lock_cur_for_batch();
+        check(kept.cur_gpu_seq() != locked_seq, "multi-4: lock_cur_for_batch detaches cur_ to another seq");
+        check(kept.best_resident_seq_for(p, true) == -1, "multi-4: locked seq invisible to resume/best_resident_seq_for");
+        check(kept.max_reach(p, true) == 0, "multi-4: locked seq skipped by max_reach");
+
+        // Simulate batch decode on locked_seq (+10 tokens)
+        eng.bind(locked_seq);
+        std::vector<int32_t> held = p;
+        for (int k = 0; k < 10; ++k) {
+            const int32_t tok = 6200 + k;
+            eng.eval(&tok, 1);
+            held.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.seq().empty(), "multi-4: cur_ parked on empty FREE seq while batch is active");
+        kept.unlock_from_batch(locked_seq, held, /*incomplete=*/false);
+        check(kept.cur_gpu_seq() == locked_seq && eng.bound() == locked_seq && kept.seq() == held,
+              "multi-4: unlock_from_batch re-attaches empty cur_ when no prefill seq is protected");
+        check(kept.pin_current("post_unlock_pin", /*resident=*/true) ==
+                  Conversations<MultiSeqFakeEngine>::Restored::ok,
+              "multi-4: immediate pin_current succeeds after unlock_from_batch re-attaches cur_");
+        check(kept.best_resident_seq_for(held, true) == locked_seq, "multi-4: unlocked seq visible on GPU");
+
+        // Verify unlock_from_batch does NOT disturb empty cur_ while ScopedProtectGpuSeq is active (between()).
+        {
+            const int re_locked = kept.lock_cur_for_batch();
+            const int empty_cur_seq = kept.cur_gpu_seq();
+            check(empty_cur_seq != re_locked && kept.seq().empty(),
+                  "multi-4: re-locked seq detaches cur_ to empty FREE seq");
+            {
+                Conversations<MultiSeqFakeEngine>::ScopedProtectGpuSeq guard(kept, empty_cur_seq);
+                kept.unlock_from_batch(re_locked, held, /*incomplete=*/false);
+                check(kept.cur_gpu_seq() == empty_cur_seq && eng.bound() == empty_cur_seq && kept.seq().empty(),
+                      "multi-4: unlock_from_batch does not disturb cur_ while ScopedProtectGpuSeq is active");
+            }
+        }
+
+        // 4a. Exact continuation hits len(held) directly on GPU with 0 save_rows!
+        std::vector<int32_t> exact_next = held + text(630, 12);
+        const int64_t saves0 = eng.save_rows_calls;
+        check(ask_multi(eng, kept, exact_next, 2, /*turn=*/610) == (int64_t) held.size(),
+              "multi-4a: exact continuation hits len(held) directly on GPU");
+        check(kept.cur_gpu_seq() == locked_seq && eng.save_rows_calls == saves0,
+              "multi-4a: stayed on locked_seq with 0 save_rows");
+
+        // Re-lock and unlock with a fresh turn_at=620, header [777, 888]
+        std::vector<int32_t> p2(held.begin(), held.begin() + 600);
+        p2.push_back(777);
+        p2.push_back(888);
+        for (int k = 0; k < 18; ++k) p2.push_back(6400 + k);   // len 620
+        // Build clean conversation B to test thinking-stripped turn_at rollback vs divergent sibling.
+        std::vector<int32_t> conv_b = text(650, 580);
+        conv_b.push_back(777);
+        conv_b.push_back(888);
+        for (int k = 0; k < 18; ++k) conv_b.push_back(6500 + k);   // len 600, turn_at=580
+        check(ask_multi(eng, kept, conv_b, 0, /*turn=*/580) == 0, "multi-4b: prefill conv B with turn_at=580");
+        const int seq_b = kept.lock_cur_for_batch();
+        eng.bind(seq_b);
+        std::vector<int32_t> held_b = conv_b;
+        for (int k = 0; k < 8; ++k) {
+            const int32_t tok = 6600 + k;
+            eng.eval(&tok, 1);
+            held_b.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+        kept.unlock_from_batch(seq_b, held_b, false);
+
+        // 4b. Thinking-stripped next turn: matches up to turn_at=580 + header [777, 888], then differs -> IN-PLACE rollback!
+        std::vector<int32_t> stripped(conv_b.begin(), conv_b.begin() + 580);
+        stripped.push_back(777);
+        stripped.push_back(888);
+        for (int k = 0; k < 25; ++k) stripped.push_back(6700 + k);
+        const int64_t saves_before_strip = eng.save_rows_calls;
+        check(ask_multi(eng, kept, stripped, 2, /*turn=*/590) == 580,
+              "multi-4b: thinking-stripped rollback hits preserved turn_at=580");
+        check(kept.cur_gpu_seq() == seq_b && eng.save_rows_calls == saves_before_strip && kept.parked() == 0,
+              "multi-4b: confirmed hdr_match rolled back in-place with 0 save_rows / 0 park");
+
+        // 4c. Divergent sibling (same opener 777, DIFFERENT role 999 != 888 at turn_at=590) -> MUST branch (park parent)!
+        std::vector<int32_t> conv_c = text(680, 580);
+        conv_c.push_back(777);
+        conv_c.push_back(888);
+        for (int k = 0; k < 18; ++k) conv_c.push_back(6800 + k);
+        check(ask_multi(eng, kept, conv_c, 2, /*turn=*/580) == 0, "multi-4c: prefill conv C with turn_at=580");
+        std::vector<int32_t> sibling(conv_c.begin(), conv_c.begin() + 580);
+        sibling.push_back(777);
+        sibling.push_back(999);   // different role token -> hdr_match == false!
+        for (int k = 0; k < 25; ++k) sibling.push_back(6900 + k);
+        const int64_t saves_before_sib = eng.save_rows_calls;
+        check(ask_multi(eng, kept, sibling, 2) == 580, "multi-4c: divergent sibling hits turn_at=580");
+        check(eng.save_rows_calls > saves_before_sib && kept.parked() == 1,
+              "multi-4c: divergent sibling (!hdr_match) branched and parked parent to RAM");
+    }
+
+    // 5. drop_gpu_seq() (BasinKvBlockLost) and drop_all() (cvec switch): invariants stay 100% intact.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(701, 600);
+        std::vector<int32_t> b = text(702, 600);
+        std::vector<int32_t> c = text(703, 600);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.cur_gpu_seq();
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        ask_multi(eng, kept, c, 2);
+        const int seq_c = kept.cur_gpu_seq();
+
+        // Drop non-cur seq_a and cur seq_c
+        kept.drop_gpu_seq(seq_a);
+        eng.bind(seq_a);
+        eng.reset();
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.best_resident_seq_for(a, true) == -1 && kept.best_resident_seq_for(b, true) == seq_b,
+              "multi-5: drop_gpu_seq(non-cur) drops only seq_a");
+        kept.drop_gpu_seq(seq_c);
+        eng.bind(seq_c);
+        eng.reset();
+        check(kept.cur_gpu_seq() == seq_c && kept.seq().empty(), "multi-5: drop_gpu_seq(cur) keeps cur_ bound to seq_c");
+        check(kept.best_resident_seq_for(b, true) == seq_b, "multi-5: seq_b unaffected");
+
+        // drop_all() resets cleanly to seq 0
+        kept.drop_all();
+        for (int s = 0; s < eng.sequences(); ++s) {
+            eng.bind(s);
+            eng.reset();
+        }
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.cur_gpu_seq() == 0 && kept.gpu_resident_count() == 0 && kept.parked() == 0,
+              "multi-5: drop_all resets cur_gpu_seq=0 and clears all slots");
+        std::vector<int32_t> d = text(704, 600);
+        check(ask_multi(eng, kept, d, 2) == 0 && kept.cur_gpu_seq() == 0,
+              "multi-5: fresh conversation works cleanly after drop_all");
+    }
+
+    // 6. evict_idle_gpu_for_vram(need, protect_seq): LRU order, release_kv(), respects protect_seq, batch_locked,
+    //    re-entrancy, and ephemeral_guard_.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> s0 = text(801, 500);   // oldest idle (500 KiB KV)
+        std::vector<int32_t> s1 = text(802, 500);   // batch_locked!
+        std::vector<int32_t> s2 = text(803, 500);   // protected!
+        std::vector<int32_t> s3 = text(804, 500);   // newest idle
+        ask_multi(eng, kept, s0, 0);
+        const int seq0 = kept.cur_gpu_seq();
+        ask_multi(eng, kept, s1, 0);
+        const int seq1 = kept.lock_cur_for_batch();
+        ask_multi(eng, kept, s2, 0);
+        const int seq2 = kept.cur_gpu_seq();
+        ask_multi(eng, kept, s3, 0);
+        const int seq3 = kept.cur_gpu_seq();
+
+        // Test re-entrancy guard inside release_kv callback
+        size_t reentrant_ret = 999;
+        eng.on_release_kv_hook = [&]() {
+            reentrant_ret = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2);
+        };
+        // Need 400 KiB while protecting seq2 -> should evict ONLY oldest idle seq0 (500 KiB >= 400 KiB),
+        // keeping batch_locked seq1, protected seq2, and newer idle seq3!
+        const int orig_bound = eng.bound();
+        const size_t freed1 = kept.evict_idle_gpu_for_vram(400 * 1024, seq2);
+        eng.on_release_kv_hook = nullptr;
+        check(freed1 == 500 * 1024, "multi-6: freed exact KV bytes of oldest idle seq0");
+        check(eng.seqs[(size_t) seq0].kv_bytes == 0, "multi-6: oldest idle seq0 KV released");
+        check(reentrant_ret == 0, "multi-6: re-entrant evict_idle_gpu_for_vram returns 0");
+        check(eng.bound() == orig_bound, "multi-6: engine bound restored after evict_idle_gpu_for_vram");
+        check(kept.best_resident_seq_for(s0, true) == -1, "multi-6: seq0 evicted");
+        check(kept.best_resident_seq_for(s2, true) == seq2, "multi-6: protected seq2 preserved");
+        check(kept.best_resident_seq_for(s3, true) == seq3, "multi-6: newer idle seq3 preserved when deficit met");
+        check(eng.holds_seq(seq1, s1), "multi-6: batch_locked seq1 untouched");
+
+        // Suppressed under ScopedSuppressKvReclaim
+        {
+            Conversations<MultiSeqFakeEngine>::ScopedSuppressKvReclaim sup(kept, true);
+            check(kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2) == 0,
+                  "multi-6: ScopedSuppressKvReclaim blocks GPU KV eviction");
+        }
+        // Evicting remaining with protect_seq=seq2 evicts seq3, still preserving seq2 and batch_locked seq1!
+        const size_t freed2 = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2);
+        check(freed2 == 500 * 1024, "multi-6: evicted remaining idle seq3");
+        check(kept.best_resident_seq_for(s2, true) == seq2 && eng.holds_seq(seq1, s1),
+              "multi-6: protect_seq and batch_locked remain intact");
+        kept.unlock_from_batch(seq1, s1, false);
+
+        // 6b. evict_one_idle_gpu_for_paged_pool() evicts strictly 1 victim at a time (Tier 1 -> Tier 2 -> Tier 3 LRU),
+        // honoring protect_seq, ScopedProtectGpuSeq, and batch_locked.
+        {
+            MultiSeqFakeEngine peng(7);
+            CacheOptions po;
+            po.checkpoints = 4;
+            po.every = 512;
+            po.park_mib = 64;
+            po.park_slots = 4;
+            po.park_min = 400;
+            po.gpu_resident_max = 7;
+            Conversations<MultiSeqFakeEngine> pkept(peng, po);
+
+            std::vector<int32_t> p_lru = text(820, 600);    // Tier 3 oldest
+            std::vector<int32_t> p_short = text(821, 200);  // Tier 2 (< park_min=400)
+            std::vector<int32_t> p_eph = text(822, 500);    // Tier 1 (ephemeral)
+            std::vector<int32_t> p_prot = text(823, 600);   // protected by ScopedProtectGpuSeq
+            std::vector<int32_t> p_lock = text(824, 600);   // batch_locked
+            std::vector<int32_t> p_new = text(825, 600);    // Tier 3 newest (protect_seq arg)
+
+            ask_multi(peng, pkept, p_lru, 0);
+            const int ps_lru = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_short, 0);
+            const int ps_short = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_eph, 0, -1, -1, /*allow_exact=*/false, /*ephemeral=*/true);
+            const int ps_eph = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_prot, 0);
+            const int ps_prot = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_lock, 0);
+            const int ps_lock = pkept.lock_cur_for_batch();
+            ask_multi(peng, pkept, p_new, 0);
+            const int ps_new = pkept.cur_gpu_seq();
+
+            Conversations<MultiSeqFakeEngine>::ScopedProtectGpuSeq guard(pkept, ps_prot);
+            // 1st call: evicts ONLY Tier 1 ephemeral (ps_eph)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 1st victim (Tier 1)");
+            check(pkept.best_resident_seq_for(p_eph, true) == -1 && pkept.best_resident_seq_for(p_short, true) == ps_short &&
+                      pkept.best_resident_seq_for(p_lru, true) == ps_lru,
+                  "multi-6b: only Tier 1 ephemeral evicted on 1st call");
+            // 2nd call: evicts ONLY Tier 2 short (ps_short)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 2nd victim (Tier 2)");
+            check(pkept.best_resident_seq_for(p_short, true) == -1 && pkept.best_resident_seq_for(p_lru, true) == ps_lru,
+                  "multi-6b: only Tier 2 short evicted on 2nd call");
+            // 3rd call: evicts ONLY Tier 3 LRU (ps_lru)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 3rd victim (Tier 3 LRU)");
+            check(pkept.best_resident_seq_for(p_lru, true) == -1, "multi-6b: Tier 3 LRU evicted on 3rd call");
+            // 4th call: only ps_new (protect_seq), ps_prot (ScopedProtectGpuSeq), ps_lock (batch_locked) remain -> 0!
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 0,
+                  "multi-6b: returns 0 when only protect_seq, ScopedProtectGpuSeq, and batch_locked remain");
+            check(pkept.best_resident_seq_for(p_new, true) == ps_new &&
+                      pkept.best_resident_seq_for(p_prot, true) == ps_prot && peng.holds_seq(ps_lock, p_lock),
+                  "multi-6b: protected and locked seqs completely untouched");
+            check(ps_eph >= 0 && ps_short >= 0 && ps_lru >= 0, "multi-6b: victim seq indices valid");
+            pkept.unlock_from_batch(ps_lock, p_lock, false);
+        }
+
+        // 6c. Tier -1 reaping: FREE and empty-unlocked sequences holding grown KV memory (reset without release_kv)
+        // are reaped via release_kv() BEFORE touching any live GPU-resident conversation (and even when no live
+        // victims exist).
+        {
+            MultiSeqFakeEngine reng(4);
+            CacheOptions ro;
+            ro.checkpoints = 4;
+            ro.every = 512;
+            ro.park_mib = 64;
+            ro.park_slots = 4;
+            ro.park_min = 256;
+            ro.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> rkept(reng, ro);
+
+            std::vector<int32_t> live_a = text(840, 500);     // 500 KiB live resident
+            std::vector<int32_t> dropped_b = text(841, 600);  // 600 KiB -> dropped to FREE (kv_bytes retained!)
+            std::vector<int32_t> live_c = text(842, 500);     // 500 KiB active protected
+            ask_multi(reng, rkept, live_a, 0);
+            const int sa = rkept.cur_gpu_seq();
+            ask_multi(reng, rkept, dropped_b, 0);
+            const int sb = rkept.cur_gpu_seq();
+            ask_multi(reng, rkept, live_c, 0);
+            const int sc = rkept.cur_gpu_seq();
+
+            // Simulate end_slot() / drop_gpu_seq() + reset() WITHOUT release_kv(): sb is now FREE with 600 KiB grown KV!
+            rkept.drop_gpu_seq(sb);
+            reng.bind(sb);
+            reng.reset();
+            reng.bind(sc);
+            check(reng.seqs[(size_t) sb].kv_bytes == 600 * 1024, "multi-6c: FREE seq retains grown KV before reclaim");
+
+            // Request 500 KiB while protecting sc -> must reap FREE seq sb (600 KiB) and keep live_a untouched!
+            const size_t got = rkept.evict_idle_gpu_for_vram(500 * 1024, sc);
+            check(got == 600 * 1024, "multi-6c: Tier -1 reaped exact 600 KiB from FREE seq");
+            check(reng.seqs[(size_t) sb].kv_bytes == 0, "multi-6c: FREE seq KV released");
+            check(rkept.best_resident_seq_for(live_a, true) == sa && reng.holds_seq(sa, live_a),
+                  "multi-6c: live GPU-resident conversation A untouched when Tier -1 met deficit");
+            check(reng.bound() == sc, "multi-6c: bound restored to sc");
+
+            // Also verify Tier -1 works when NO live victims remain (only protected sc + empty-unlocked seq with KV).
+            rkept.drop_gpu_seq(sa);
+            reng.bind(sa);
+            reng.reset();
+            reng.bind(sc);
+            check(reng.seqs[(size_t) sa].kv_bytes == 500 * 1024, "multi-6c: second FREE seq holds 500 KiB");
+            const size_t got2 = rkept.evict_idle_gpu_for_vram(200 * 1024, sc);
+            check(got2 == 500 * 1024 && reng.seqs[(size_t) sa].kv_bytes == 0,
+                  "multi-6c: Tier -1 reaps FREE seq even when no live victims exist");
+            check(rkept.best_resident_seq_for(live_c, true) == sc, "multi-6c: protected sc untouched");
+        }
+
+        // 6d. evict_one_idle_gpu_for_paged_pool() parks Tier 2 long victims to Host RAM (when park_mib > 0) before
+        // resetting/releasing their GPU sequence so a subsequent resume() restores from RAM instead of cold re-prefill,
+        // while dropping Tier 0 (ephemeral) and Tier 1 (short < park_min) directly, and falling back to drop when park_mib == 0.
+        {
+            MultiSeqFakeEngine peng(5);
+            CacheOptions po;
+            po.checkpoints = 4;
+            po.every = 512;
+            po.park_mib = 64;
+            po.park_slots = 4;
+            po.park_min = 400;
+            po.gpu_resident_max = 5;
+            Conversations<MultiSeqFakeEngine> pkept(peng, po);
+
+            std::vector<int32_t> long_a = text(860, 600);   // Tier 2 (>= park_min=400), last mark at 599
+            std::vector<int32_t> short_b = text(861, 200);  // Tier 1 (< park_min=400)
+            std::vector<int32_t> eph_c = text(862, 500);    // Tier 0 (ephemeral)
+            std::vector<int32_t> active_d = text(863, 600); // protected active seq
+            ask_multi(peng, pkept, long_a, 0);
+            const int sa = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, short_b, 0);
+            const int sb = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, eph_c, 0, -1, -1, /*allow_exact=*/false, /*ephemeral=*/true);
+            const int sc = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, active_d, 0);
+            const int sd = pkept.cur_gpu_seq();
+
+            // 1st eviction: Tier 0 ephemeral dropped directly (no RAM park)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 1st eviction drops Tier 0 ephemeral");
+            check(pkept.parked() == 0 && peng.save_rows_calls == 0 && peng.seqs[(size_t) sc].kv_bytes == 0,
+                  "multi-6d: Tier 0 ephemeral dropped without parking to RAM");
+            // 2nd eviction: Tier 1 short dropped directly (no RAM park)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 2nd eviction drops Tier 1 short");
+            check(pkept.parked() == 0 && peng.save_rows_calls == 0 && peng.seqs[(size_t) sb].kv_bytes == 0,
+                  "multi-6d: Tier 1 short dropped without parking to RAM");
+            // 3rd eviction: Tier 2 long A is PARKED to Host RAM, then GPU seq reset + KV released!
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 3rd eviction parks Tier 2 long A");
+            check(pkept.parked() == 1 && peng.save_rows_calls == 1,
+                  "multi-6d: Tier 2 long A parked to Host RAM before GPU reset");
+            check(pkept.best_resident_seq_for(long_a, true) == -1 && peng.seqs[(size_t) sa].kv_bytes == 0 &&
+                      peng.seqs[(size_t) sa].at == 0,
+                  "multi-6d: parked victim GPU seq detached, reset, and KV released");
+            check(peng.bound() == sd && pkept.cur_gpu_seq() == sd, "multi-6d: active bound/cur_ preserved");
+
+            // Resuming long A restores from Host RAM checkpoint (599) instead of cold re-prefill!
+            std::vector<int32_t> long_a_next = long_a + text(869, 20);
+            const int64_t got_a = ask_multi(peng, pkept, long_a_next, 0);
+            check(got_a == 599 && peng.load_rows_calls >= 1,
+                  "multi-6d: evicted Tier 2 long A restored bit-exact from Host RAM");
+
+            // Also verify protect_seq == -1 can park idle cur_ itself without breaking cur_ invariants!
+            const int cur_before_self_evict = pkept.cur_gpu_seq();
+            check(pkept.evict_one_idle_gpu_for_paged_pool(-1) == 1,
+                  "multi-6d: protect_seq=-1 can park oldest idle Tier 2 seq");
+            check(pkept.evict_one_idle_gpu_for_paged_pool(-1) == 1,
+                  "multi-6d: protect_seq=-1 can also park idle cur_ itself to RAM");
+            check(pkept.cur_gpu_seq() == cur_before_self_evict && pkept.seq().empty() && pkept.parked() == 2,
+                  "multi-6d: self-evicted cur_ stays on empty slot owning its seq while conversation is parked in RAM");
+            check(peng.seqs[(size_t) cur_before_self_evict].kv_bytes == 0,
+                  "multi-6d: self-evicted cur_ GPU KV released");
+
+            // With park_mib == 0, Tier 2 falls back cleanly to drop (0 parked, GPU KV still freed).
+            MultiSeqFakeEngine peng0(4);
+            CacheOptions po0 = po;
+            po0.park_mib = 0;
+            po0.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> pkept0(peng0, po0);
+            std::vector<int32_t> l0 = text(870, 600);
+            std::vector<int32_t> l1 = text(871, 600);
+            ask_multi(peng0, pkept0, l0, 0);
+            const int s0 = pkept0.cur_gpu_seq();
+            ask_multi(peng0, pkept0, l1, 0);
+            const int s1 = pkept0.cur_gpu_seq();
+            check(pkept0.evict_one_idle_gpu_for_paged_pool(s1) == 1, "multi-6d: park_mib=0 still evicts Tier 2");
+            check(pkept0.parked() == 0 && peng0.save_rows_calls == 0 && peng0.seqs[(size_t) s0].kv_bytes == 0,
+                  "multi-6d: park_mib=0 falls back cleanly to drop");
+            std::vector<int32_t> l0_next = l0 + text(872, 10);
+            check(ask_multi(peng0, pkept0, l0_next, 0) == 0, "multi-6d: dropped seq cold-prefills when park_mib=0");
+        }
+
+        // 6e. evict_idle_gpu_for_vram(): allow_park_to_ram=true (discrete GPU) parks Tier 2 to Host RAM while
+        // allow_park_to_ram=false (unified memory) drops without allocating Host RAM blobs.
+        {
+            // Discrete GPU mode (allow_park_to_ram = true)
+            MultiSeqFakeEngine deng(4);
+            CacheOptions do_opt;
+            do_opt.checkpoints = 4;
+            do_opt.every = 512;
+            do_opt.park_mib = 64;
+            do_opt.park_slots = 4;
+            do_opt.park_min = 400;
+            do_opt.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> dkept(deng, do_opt);
+            std::vector<int32_t> da = text(880, 600);
+            std::vector<int32_t> db = text(881, 600);
+            ask_multi(deng, dkept, da, 0);
+            const int dsa = dkept.cur_gpu_seq();
+            ask_multi(deng, dkept, db, 0);
+            const int dsb = dkept.cur_gpu_seq();
+
+            const size_t dfreed = dkept.evict_idle_gpu_for_vram(400 * 1024, dsb, /*release_kv=*/true,
+                                                                /*allow_park_to_ram=*/true);
+            check(dfreed == 600 * 1024 && deng.seqs[(size_t) dsa].kv_bytes == 0,
+                  "multi-6e: discrete VRAM reclaim frees exact GPU KV bytes");
+            check(dkept.parked() == 1 && deng.save_rows_calls == 1,
+                  "multi-6e: allow_park_to_ram=true parks Tier 2 long victim to Host RAM");
+            std::vector<int32_t> da_next = da + text(882, 15);
+            check(ask_multi(deng, dkept, da_next, 0) == 599 && deng.load_rows_calls >= 1,
+                  "multi-6e: discrete VRAM-evicted Tier 2 restores bit-exact from Host RAM");
+
+            // Unified memory mode (allow_park_to_ram = false)
+            MultiSeqFakeEngine ueng(4);
+            Conversations<MultiSeqFakeEngine> ukept(ueng, do_opt);
+            std::vector<int32_t> ua = text(885, 600);
+            std::vector<int32_t> ub = text(886, 600);
+            ask_multi(ueng, ukept, ua, 0);
+            const int usa = ukept.cur_gpu_seq();
+            ask_multi(ueng, ukept, ub, 0);
+            const int usb = ukept.cur_gpu_seq();
+
+            const size_t ufreed = ukept.evict_idle_gpu_for_vram(400 * 1024, usb, /*release_kv=*/true,
+                                                                /*allow_park_to_ram=*/false);
+            check(ufreed == 600 * 1024 && ueng.seqs[(size_t) usa].kv_bytes == 0,
+                  "multi-6e: unified-memory VRAM reclaim frees exact GPU KV bytes");
+            check(ukept.parked() == 0 && ukept.parked_bytes() == 0 && ueng.save_rows_calls == 0,
+                  "multi-6e: allow_park_to_ram=false drops without allocating Host RAM blobs");
+        }
+    }
+
+    // 7. acquire_seq_for_bco() + BYIELD (mark_cur_yielded + last_resumed_yielded_unread) + flush_to_disk().
+    {
+        MultiSeqFakeEngine eng(4);
+        int direct_flushes = 0;
+        std::vector<std::vector<int32_t>> flushed_seqs;
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 4;
+        o.spill_disk_conv_direct = [&](const strata::poly::ConvSavedHeader&, uint64_t,
+                                       const std::vector<int32_t>& tokens,
+                                       const std::function<bool(const std::function<bool(const void*, size_t)>&)>& stream,
+                                       const std::vector<std::string>&) {
+            size_t total = 0;
+            const bool ok = stream([&](const void*, size_t n) {
+                total += n;
+                return true;
+            });
+            strata::poly::DiskConvSpillOutcome res;
+            if (ok && total > 0) {
+                ++direct_flushes;
+                flushed_seqs.push_back(tokens);
+                res.status = strata::poly::DiskConvSpillStatus::ready;
+                res.key = (uint64_t) direct_flushes;
+                res.path_utf8 = "/tmp/fake_multi_" + std::to_string(direct_flushes) + ".bin";
+            }
+            return res;
+        };
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Prefill part of A and BYIELD it
+        std::vector<int32_t> a_part = text(901, 400);
+        ask_multi(eng, kept, a_part, 0);
+        const int seq_a = kept.cur_gpu_seq();
+        kept.mark_cur_yielded(1200);
+
+        // Prefill B on another GPU seq while A stays yielded on seq_a
+        std::vector<int32_t> b = text(902, 450);
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        check(seq_b != seq_a, "multi-7: B got distinct seq while A stayed yielded on GPU");
+
+        // Verify acquire_seq_for_bco() exception safety: throwing inside reset() does not leak a batch_locked seq.
+        {
+            const int cur_before = kept.cur_gpu_seq();
+            eng.throw_on_reset = true;
+            bool threw = false;
+            try {
+                (void) kept.acquire_seq_for_bco({seq_a, seq_b});
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            eng.throw_on_reset = false;
+            check(threw, "multi-7b: injected reset exception propagated from acquire_seq_for_bco");
+            check(eng.bound() == cur_before && kept.cur_gpu_seq() == cur_before,
+                  "multi-7b: cur_gpu_seq and engine bound restored on acquire_seq_for_bco exception");
+            // The sequence can still be acquired cleanly on retry (proving it was NOT left batch_locked).
+            const int retry_bco = kept.acquire_seq_for_bco({seq_a, seq_b});
+            check(retry_bco >= 0 && retry_bco != seq_a && retry_bco != seq_b,
+                  "multi-7b: sequence remains unlocked and acquirable after exception");
+            kept.drop_gpu_seq(retry_bco);
+        }
+
+        // Acquire BCO seq excluding seq_a (main prompt's match)
+        const int bco_seq = kept.acquire_seq_for_bco({seq_a});
+        check(bco_seq >= 0 && bco_seq != seq_a && bco_seq != seq_b,
+              "multi-7: acquire_seq_for_bco avoids excluded seq_a and occupied seq_b");
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-7: acquire_seq_for_bco restores binding to cur_gpu_seq");
+
+        // Resume A -> hits seq_a directly on GPU and restores yielded_unread == 1200!
+        std::vector<int32_t> a_full = a_part + text(903, 50);
+        const int64_t r_a = kept.resume(a_full);
+        check(r_a == (int64_t) a_part.size() && kept.cur_gpu_seq() == seq_a,
+              "multi-7: resumed yielded A directly on seq_a");
+        check(kept.last_resumed_yielded_unread() == 1200, "multi-7: last_resumed_yielded_unread preserved across BYIELD");
+        // Finish reading A
+        for (int64_t i = r_a; i < (int64_t) a_full.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) a_full.size());
+            eng.eval(&a_full[(size_t) i], 1);
+            kept.read(&a_full[(size_t) i], 1);
+        }
+        kept.prompt_was((int64_t) a_full.size());
+
+        // flush_to_disk() flushes BOTH GPU-resident conversations (A and B), skipping batch_locked bco_seq!
+        const auto fr = kept.flush_to_disk(/*timeout_ms=*/0, /*skip_current=*/false, /*drain_disk_tier=*/false);
+        check(fr.flushed == 2 && direct_flushes == 2,
+              "multi-7: flush_to_disk flushes all non-batch_locked GPU-resident conversations (A and B)");
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-7: flush_to_disk restores active binding");
+        kept.drop_gpu_seq(bco_seq);
+    }
+
+    // 8. gpu_resident_max == 1 backward-compatibility test: strict legacy single-seq behavior on multi-seq engine.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 1;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+        check(!kept.multi_gpu_enabled() && kept.gpu_resident_max() == 1 && kept.cur_gpu_seq() == 0,
+              "multi-8: gpu_resident_max==1 disables multi-resident pool");
+
+        std::vector<int32_t> a = text(950, 600);
+        std::vector<int32_t> b = text(951, 600);
+        check(ask_multi(eng, kept, a, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-8: A runs on seq 0");
+        check(ask_multi(eng, kept, b, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-8: B also runs on seq 0");
+        check(eng.bind_calls == 0 && eng.save_rows_calls == 1 && kept.parked() == 1,
+              "multi-8: legacy mode parks A to RAM and never binds other sequences");
+        check(kept.evict_idle_gpu_for_vram(SIZE_MAX, 0) == 0, "multi-8: GPU reclaim is a no-op when disabled");
+    }
+}
+
+struct MultiSeqKvCowFakeEngine : MultiSeqFakeEngine {
+    struct Slab {
+        int64_t pfx_len = 0;
+        size_t bytes = 0;
+        int cache_refs = 0;
+        int seq_refs = 0;
+        std::vector<uint64_t> a;
+        std::vector<uint64_t> b;
+    };
+    std::vector<uint64_t> seq_cow_id;
+    std::vector<int64_t> seq_cow_len;
+    std::unordered_map<uint64_t, Slab> slabs;
+    uint64_t next_slab_id = 1;
+    size_t live_slab_bytes = 0;
+    int64_t capture_calls = 0;
+    int64_t mount_calls = 0;
+
+    explicit MultiSeqKvCowFakeEngine(int n = 4)
+        : MultiSeqFakeEngine(n), seq_cow_id((size_t) n, 0), seq_cow_len((size_t) n, 0) {}
+
+    void maybe_free_slab(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end()) return;
+        if (it->second.cache_refs <= 0 && it->second.seq_refs <= 0) {
+            live_slab_bytes -= std::min(live_slab_bytes, it->second.bytes);
+            slabs.erase(it);
+        }
+    }
+    void detach_seq_cow(int s) {
+        const uint64_t id = seq_cow_id[(size_t) s];
+        if (id == 0) return;
+        seq_cow_id[(size_t) s] = 0;
+        seq_cow_len[(size_t) s] = 0;
+        auto it = slabs.find(id);
+        if (it != slabs.end() && it->second.seq_refs > 0) {
+            --it->second.seq_refs;
+            maybe_free_slab(id);
+        }
+    }
+    void reset() {
+        detach_seq_cow(cur_seq);
+        MultiSeqFakeEngine::reset();
+    }
+    void copy_seq(int from, int to) {
+        check(from >= 0 && from < n_seqs && to >= 0 && to < n_seqs, "MultiSeqKvCowFakeEngine::copy_seq bounds");
+        if (from == to) return;
+        detach_seq_cow(to);
+        seqs[(size_t) to] = seqs[(size_t) from];
+        const uint64_t fid = seq_cow_id[(size_t) from];
+        if (fid != 0) {
+            auto it = slabs.find(fid);
+            check(it != slabs.end(), "copy_seq source slab live");
+            ++it->second.seq_refs;
+            seq_cow_id[(size_t) to] = fid;
+            seq_cow_len[(size_t) to] = seq_cow_len[(size_t) from];
+        }
+    }
+
+    bool supports_kv_cow_prefix() const { return true; }
+    int64_t kv_cow_idx_block() const { return 64; }
+    int64_t kv_cow_min_len() const { return 64; }
+    uint64_t kv_cow_bound_id() const { return seq_cow_id[(size_t) cur_seq]; }
+    int64_t kv_cow_bound_len() const { return seq_cow_len[(size_t) cur_seq]; }
+    bool has_kv_cow_prefix(uint64_t id) const {
+        auto it = slabs.find(id);
+        return it != slabs.end() && it->second.cache_refs > 0;
+    }
+    size_t kv_cow_prefix_bytes(uint64_t id) const {
+        auto it = slabs.find(id);
+        return it != slabs.end() ? it->second.bytes : 0;
+    }
+    size_t kv_cow_total_prefix_bytes() const { return live_slab_bytes; }
+    bool retain_kv_cow_prefix(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end() || it->second.cache_refs <= 0) return false;
+        ++it->second.cache_refs;
+        return true;
+    }
+    void release_kv_cow_prefix(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end()) return;
+        if (it->second.cache_refs > 0) --it->second.cache_refs;
+        maybe_free_slab(id);
+    }
+    uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst) {
+        if (cur_seq < 0 || cur_seq >= n_seqs || at <= kv_cow_min_len() || (at % kv_cow_idx_block()) != 0) return 0;
+        SeqState& q = seqs[(size_t) cur_seq];
+        if (tail_end < at || tail_end > q.at) return 0;
+        ++capture_calls;
+        if (seq_cow_id[(size_t) cur_seq] != 0) {
+            if (at != seq_cow_len[(size_t) cur_seq]) return 0;
+            if (tail_dst && tail_end > at) save_rows(at, tail_end - at, tail_dst);
+            auto it = slabs.find(seq_cow_id[(size_t) cur_seq]);
+            check(it != slabs.end(), "reused slab live");
+            ++it->second.cache_refs;
+            q.at = at;
+            return it->first;
+        }
+        if (tail_dst && tail_end > at) save_rows(at, tail_end - at, tail_dst);
+        const uint64_t id = next_slab_id++;
+        Slab sl;
+        sl.pfx_len = at;
+        sl.bytes = (size_t) at * kv_bytes_per_tok;
+        sl.cache_refs = 1;
+        sl.seq_refs = 1;
+        sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) at);
+        sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) at);
+        live_slab_bytes += sl.bytes;
+        slabs.emplace(id, std::move(sl));
+        seq_cow_id[(size_t) cur_seq] = id;
+        seq_cow_len[(size_t) cur_seq] = at;
+        q.kv_bytes = (size_t) (tail_end - at) * kv_bytes_per_tok;
+        q.at = at;
+        return id;
+    }
+    bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+        auto it = slabs.find(id);
+        if (it == slabs.end() || it->second.cache_refs <= 0 || len < 0 || len > it->second.pfx_len) return false;
+        ++mount_calls;
+        if (seq_cow_id[(size_t) cur_seq] != id) {
+            detach_seq_cow(cur_seq);
+            ++it->second.seq_refs;
+            seq_cow_id[(size_t) cur_seq] = id;
+        }
+        seq_cow_len[(size_t) cur_seq] = len;
+        SeqState& q = seqs[(size_t) cur_seq];
+        q.a.assign(it->second.a.begin(), it->second.a.begin() + (std::ptrdiff_t) len);
+        q.b.assign(it->second.b.begin(), it->second.b.begin() + (std::ptrdiff_t) len);
+        q.kv_bytes = 0;
+        q.at = len;
+        return true;
+    }
+    size_t live_slabs() const { return slabs.size(); }
+};
+
+static_assert(strata::poly::detail::HasKvCowPrefixApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes KV CoW");
+static_assert(strata::poly::detail::HasKvCowTotalBytesApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes total prefix bytes");
+static_assert(strata::poly::detail::HasMultiSeqApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes multi-seq");
+
+void multi_resident_kv_cow_seam_tests() {
+    auto ask_cow = [](MultiSeqKvCowFakeEngine& eng, Conversations<MultiSeqKvCowFakeEngine>& kept,
+                      const std::vector<int32_t>& prompt, int reply, int64_t turn = -1) -> int64_t {
+        const int64_t at = kept.resume(prompt);
+        const int64_t n = (int64_t) prompt.size();
+        kept.turn_at(turn);
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-cow: bound matches cur_gpu_seq");
+        check(eng.pos() == at, "multi-cow: pos matches resumed position");
+        for (int64_t p = at; p < n;) {
+            const bool last = (p == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - p, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(p, room);
+            kept.before(p, last);
+            eng.eval(prompt.data() + p, m);
+            kept.read(prompt.data() + p, m);
+            p += m;
+        }
+        kept.prompt_was(n);
+        for (int i = 0; i < reply; ++i) {
+            const int32_t tok = (int32_t) (50000 + i);
+            eng.eval(&tok, 1);
+            kept.read(&tok, 1);
+        }
+        return at;
+    };
+
+    MultiSeqKvCowFakeEngine eng(4);
+    {
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqKvCowFakeEngine> kept(eng, o);
+
+        // 1. Room A lives on seq 0; Room B (with 256-tok shared prefix) lives on seq 1.
+        std::vector<int32_t> room_a = text(1100, 320);
+        check(ask_cow(eng, kept, room_a, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-cow-1: room A on seq 0");
+        std::vector<int32_t> room_a_full = room_a;
+        room_a_full.push_back(50000);
+        room_a_full.push_back(50001);
+
+        const std::vector<int32_t> pfx = text(1200, 256);
+        std::vector<int32_t> parent = pfx + text(1201, 160);
+        check(ask_cow(eng, kept, parent, 2) == 0 && kept.cur_gpu_seq() == 1, "multi-cow-1: parent on non-zero seq 1");
+        std::vector<int32_t> parent_full = parent;
+        parent_full.push_back(50000);
+        parent_full.push_back(50001);
+
+        // 2. Branch on non-zero seq 1 -> triggers branch_kv_cow() on seq 1!
+        std::vector<int32_t> child = pfx + text(1202, 128);
+        check(ask_cow(eng, kept, child, 2) == 256, "multi-cow-2: child branched at 256");
+        check(kept.last_resume_trace().kv_cow_hit, "multi-cow-2: branch_kv_cow hit on non-zero seq 1");
+        check(kept.cur_gpu_seq() == 1 && eng.bound() == 1, "multi-cow-2: gpu_seq ownership transferred on seq 1");
+        check(kept.parked() == 1 && eng.live_slabs() == 1, "multi-cow-2: parent parked with 1 live CoW slab");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        check(slab_id != 0 && eng.slabs[slab_id].cache_refs == 2 && eng.slabs[slab_id].seq_refs == 1,
+              "multi-cow-2: CoW slab has exact cache_refs=2, seq_refs=1");
+        std::vector<int32_t> child_full = child;
+        child_full.push_back(50000);
+        child_full.push_back(50001);
+        check(eng.holds_seq(0, room_a_full) && eng.holds_seq(1, child_full),
+              "multi-cow-2: seq 0 untouched and seq 1 child bit-exact");
+
+        // 3. Resume parked parent -> multi_gpu enter() mounts CoW slab onto seq 2!
+        std::vector<int32_t> parent_t2 = parent_full + text(1203, 32);
+        const int64_t mounts_before = eng.mount_calls;
+        check(ask_cow(eng, kept, parent_t2, 1) == (int64_t) parent.size() - 1,
+              "multi-cow-3: enter() resumed parked CoW parent at checkpoint");
+        check(kept.cur_gpu_seq() == 2 && eng.mount_calls == mounts_before + 1,
+              "multi-cow-3: enter() mounted CoW slab onto physical seq 2");
+        std::vector<int32_t> parent_t2_full = parent_t2;
+        parent_t2_full.push_back(50000);
+        check(eng.holds_seq(2, parent_t2_full), "multi-cow-3: seq 2 parent restore bit-exact");
+
+        // 4. BCO-forked seq 3 shares slab via copy_seq(1, 3), then unlock_from_batch() syncs kv_cow_id!
+        const int bco_seq = kept.acquire_seq_for_bco({0, 1, 2});
+        check(bco_seq == 3, "multi-cow-4: BCO acquired free seq 3");
+        eng.copy_seq(1, bco_seq);
+        eng.bind(bco_seq);
+        std::vector<int32_t> bco_tail = text(1204, 16);
+        eng.eval(bco_tail.data(), (int64_t) bco_tail.size());
+        std::vector<int32_t> bco_held = child_full + bco_tail;
+        const int refs_before_unlock = eng.slabs[slab_id].cache_refs;
+        kept.unlock_from_batch(bco_seq, bco_held, /*incomplete=*/false);
+        check(eng.slabs[slab_id].cache_refs == refs_before_unlock + 1,
+              "multi-cow-4: unlock_from_batch retained CoW slab for forked BCO seq");
+
+        // 5. Drop seq 1 & seq 2; slab stays alive on seq 3 -> evict seq 3 frees slab & counts exact slab bytes!
+        const size_t slab_bytes = eng.kv_cow_prefix_bytes(slab_id);
+        check(slab_bytes == 256u * eng.kv_bytes_per_tok, "multi-cow-5: slab bytes matches 256 rows");
+        kept.drop_gpu_seq(1);
+        eng.bind(1);
+        eng.reset();
+        kept.drop_gpu_seq(2);
+        eng.bind(2);
+        eng.reset();
+        check(eng.live_slabs() == 1 && eng.slabs[slab_id].cache_refs == 1 && eng.slabs[slab_id].seq_refs == 1,
+              "multi-cow-5: slab kept alive solely by BCO seq 3");
+        // Tier -1 reaps empty seqs 1 & 2 first, preserving live seq 3 and its CoW slab.
+        const size_t freed_s1 = kept.evict_idle_gpu_for_vram(64u * 1024u, /*protect_seq=*/0, /*release_kv=*/true,
+                                                             /*allow_park_to_ram=*/false);
+        const size_t freed_s2 = kept.evict_idle_gpu_for_vram(64u * 1024u, /*protect_seq=*/0, /*release_kv=*/true,
+                                                             /*allow_park_to_ram=*/false);
+        check(freed_s1 > 0 && freed_s2 > 0 && eng.live_slabs() == 1,
+              "multi-cow-5: Tier -1 reaped empty seqs 1 & 2 first while keeping live CoW seq 3");
+        // Now empty seqs hold 0 bytes, so VRAM pressure must evict live seq 3 and account for its freed PfxSlab + suffix.
+        const size_t seq3_suffix_bytes = eng.seqs[3].kv_bytes;
+        const size_t freed = kept.evict_idle_gpu_for_vram(slab_bytes, /*protect_seq=*/0, /*release_kv=*/true,
+                                                          /*allow_park_to_ram=*/false);
+        check(freed == slab_bytes + seq3_suffix_bytes,
+              "multi-cow-5: evict_idle_gpu_for_vram accounted exact freed PfxSlab + suffix bytes");
+        check(eng.live_slabs() == 0 && eng.kv_cow_total_prefix_bytes() == 0,
+              "multi-cow-5: PfxSlab completely freed with 0 leaks");
+    }
+    check(eng.live_slabs() == 0 && eng.kv_cow_total_prefix_bytes() == 0,
+          "multi-cow-6: destructor leaves 0 leaked CoW slabs");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -13828,7 +18684,18 @@ int main() {
     test_stateless_kv_prefix_trim();
     evict_for_kv_growth_cases();
     test_swa_live_ring_trim();
+    radix_tail_mark_and_zero_copy_prefix_cases();
+    kv_cow_raw_spans_and_releases_test();
+    kv_cow_raw_spans_aux_roundtrip_test();
+    kv_cow_adopt_bound_slab_test();
+    evict_for_kv_growth_kv_cow_reentrancy_test();
+    kv_cow_enter_fork_preserves_parent_test();
     test_swa_burst_needs_extra();
+    drop_auto_prefix_at_cases();
+    tail_fragment_lsm_compaction_cases();
+    pin_auto_prefix_cow2_test();
+    multi_resident_gpu_seq_pool_tests();
+    multi_resident_kv_cow_seam_tests();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

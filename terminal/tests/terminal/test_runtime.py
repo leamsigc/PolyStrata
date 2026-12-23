@@ -1064,6 +1064,21 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(runtime._pid_exists(old_child))
         self.assertFalse(orphan.exists())
 
+    def _advance_recovery_clock(self):
+        # These PIDs stay live for the whole test. Advance only the runtime's
+        # polling clock and keep the real PID, lock and ownership checks.
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = mock.patch.object(runtime, "time", wraps=time)
+        timer = clock.start()
+        self.addCleanup(clock.stop)
+        timer.monotonic.side_effect = lambda: time.monotonic() + elapsed
+        timer.sleep.side_effect = advance
+
     def test_recovery_refuses_a_still_present_child(self):
         state_path, socket_path, _ = runtime._paths("local")
         token = "a" * 64
@@ -1077,40 +1092,51 @@ class RuntimeTests(unittest.TestCase):
                                       "pid": os.getpid(),
                                       "ready": str(state_path.parent / "local-fake.ready.json")}), encoding="utf-8")
         marker.chmod(0o600)
+        self._advance_recovery_clock()
         with self.assertRaisesRegex(profiles.ProfileError, "still present"):
             runtime.start("local", wait=0, shutdown_timeout=2)
         self.assertTrue(state_path.exists())
+        state_path.unlink()  # synthetic owner, so teardown must not try to stop it
 
     # ---- round 0213 LIFECYCLE: the owner answers while it starts, leaves when its server is gone, and is recoverable at every point
 
-    def _slow_plan_owner(self, delay):
-        """An owner host in another process whose plan takes `delay` seconds (the slow imports, hardware questions and virus scans of #5177)."""
-        code = ("import time\n"
+    def _slow_plan_owner(self):
+        """Hold the real owner in planning until the test releases it, stops it or kills it."""
+        code = ("import sys, time\n"
+                "from pathlib import Path\n"
                 "from strata_control import runtime\n"
                 "original = runtime.Host._plan\n"
                 "def slow(self):\n"
-                f"    time.sleep({delay})\n"
+                "    gate = Path(sys.argv[1])\n"
+                "    gate.touch()\n"
+                "    deadline = time.monotonic() + 30\n"
+                "    while gate.exists():\n"
+                "        if time.monotonic() >= deadline:\n"
+                "            raise TimeoutError('plan not released')\n"
+                "        time.sleep(0.02)\n"
                 "    return original(self)\n"
                 "runtime.Host._plan = slow\n"
                 "raise SystemExit(runtime.Host('local', shutdown_timeout=2).serve())\n")
-        owner = subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
-                                 env=os.environ.copy(), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.plan_gate = self.root / "planning"
+        owner = subprocess.Popen([sys.executable, "-c", code, str(self.plan_gate)],
+                                 cwd=Path(__file__).resolve().parents[2], env=os.environ.copy(),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: owner.poll() is None and (owner.kill(), owner.wait(timeout=5)))
         deadline = time.monotonic() + 15
-        while runtime._read_state("local") is None and owner.poll() is None and time.monotonic() < deadline:
+        while not self.plan_gate.exists() and owner.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
+        self.assertTrue(self.plan_gate.exists(), "the owner did not start planning")
         self.assertIsNotNone(runtime._read_state("local"), "the owner did not publish its state")
         return owner
 
     def test_the_owner_answers_status_while_it_is_still_planning(self):                       # #5177
-        owner = self._slow_plan_owner(6)
+        self._slow_plan_owner()
         began = time.monotonic()
         for _ in range(3):
             answer = runtime._rpc("local", "status", timeout=2)           # the old owner did not accept before its plan was done: this timed out
             self.assertEqual((answer["state"], answer["phase"]), ("starting", "preparing"))
-            time.sleep(0.3)
         self.assertLess(time.monotonic() - began, 5, "the status answers waited for the plan")
+        self.plan_gate.unlink()
         deadline = time.monotonic() + 40
         answer = runtime._rpc("local", "status", timeout=2)
         while answer["state"] == "starting" and time.monotonic() < deadline:
@@ -1120,7 +1146,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsInstance(answer["child_pid"], int)
 
     def test_a_stop_while_the_owner_plans_starts_no_server(self):                                # #5177
-        owner = self._slow_plan_owner(4)
+        owner = self._slow_plan_owner()
         state = runtime._read_state("local")
         answer = self._send(state, state["token"], "stop")
         self.assertTrue(answer["ok"], answer)
@@ -1227,7 +1253,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual([host._die_with_gone() for _ in range(runtime.DIE_WITH_MISSES)], [False] * (runtime.DIE_WITH_MISSES - 1) + [True])
 
     def test_a_host_lost_before_it_launched_anything_is_recovered(self):                        # #4250: the PR's idea
-        owner = self._slow_plan_owner(120)
+        owner = self._slow_plan_owner()
         state = runtime._read_state("local")
         marker = runtime._child_marker("local", state["token"])
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"host_token": state["token"], "phase": "no_child"})
@@ -1327,12 +1353,14 @@ class RuntimeTests(unittest.TestCase):
         victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         try:
             state_path, marker = self._stale_host(victim.pid)
+            self._advance_recovery_clock()
             with self.assertRaisesRegex(profiles.ProfileError, "still present"):
                 runtime.start("local", wait=0, shutdown_timeout=2)
             with self.assertRaises(profiles.ProfileError):            # nothing answers on the recorded address
                 runtime.stop("local", timeout=2)
             self.assertIsNone(victim.poll(), "an unrelated process was stopped")
             self.assertTrue(state_path.exists() and marker.exists())
+            state_path.unlink()
         finally:
             victim.kill()
             victim.wait(timeout=10)

@@ -20,6 +20,7 @@
 #include "draft_head_q4.hpp"
 #include "poly_pdl.hpp"
 
+#include <atomic>
 #include <cstring>
 
 namespace strata::poly {
@@ -33,6 +34,30 @@ inline void dhq4_launched(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+inline bool dhq4_is_wave32() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    static std::atomic<int> w32[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int v = w32[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        v = (p.warpSize == 32) ? 1 : -1;
+        w32[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+#else
+    return true;
+#endif
 }
 
 __constant__ int8_t kDhq4Iq4Nl[16] = {
@@ -692,6 +717,8 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
 }  // namespace
 
 #if !defined(STRATA_HIP_GFX906)
+bool q4_draft_head_wave32() { return dhq4_is_wave32(); }
+
 namespace {
 __device__ inline float ldw(const half* w, size_t i) { return __half2float(w[i]); }
 
@@ -711,6 +738,7 @@ __global__ void indexed_float_head(const W* w, const int32_t* ids, const float* 
 
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                  float* y, int width, int count, int cols, void* stream) {
+    if (!dhq4_is_wave32()) throw std::runtime_error("indexed float draft head requires warpSize == 32");
     const int threads = width >= 128 ? sum_threads(width) : 32;
     const dim3 grid(count, cols);
     if (type == 0) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const float*>(w), ids, x, y, width, count);
@@ -763,6 +791,8 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream) {
+    if (!dhq4_is_wave32())
+        throw std::runtime_error("q4_draft_head_gemv: requires a Wave32 GPU (warpSize == 32)");
     if (!q4_head || !x || !act_buf || !y || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0 || ncols <= 0)
         throw std::invalid_argument("q4_draft_head_gemv: invalid pointer or shape");
 
@@ -836,6 +866,8 @@ void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, floa
 
 void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf, float* cval, int32_t* cidx, int n_in,
                              int64_t n_rows, int ncols, int n_blocks, float scale, void* stream) {
+    if (!dhq4_is_wave32())
+        throw std::runtime_error("q4_draft_head_gemv_topk: requires a Wave32 GPU (warpSize == 32)");
     if (!q4_head || !x || !act_buf || !cval || !cidx || n_in <= 0 || (n_in % 32) != 0 || n_in > 2048 || n_rows <= 0 ||
         ncols <= 0 || ncols > 8 || n_blocks <= 0)
         throw std::invalid_argument("q4_draft_head_gemv_topk: invalid pointer or shape");

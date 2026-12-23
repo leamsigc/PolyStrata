@@ -21,8 +21,81 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::poly {
+
+/// DFlash2 cumulative confidence cap: return the longest prefix of `p[0..n-1]` whose cumulative
+/// probability product stays >= `conf_cut`. Returns `n` unchanged when `conf_cut <= 0` or non-finite.
+inline int df2_conf_cap(const float* p, int n, float conf_cut) noexcept {
+    if (n <= 0 || !p) return 0;
+    if (!(conf_cut > 0.f) || !std::isfinite(conf_cut)) return n;
+    double chain = 1.0;
+    int keep = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(p[i]) || p[i] <= 0.f) break;
+        chain *= std::min((double) p[i], 1.0);
+        if (chain < (double) conf_cut) break;
+        ++keep;
+    }
+    return keep;
+}
+
+/// Hardware-tier auto threshold for DFlash2 cumulative confidence cutoff (`--dflash2-conf-cut auto`).
+/// Applies steeper cutoffs on partial-cache streaming and lower-core Apple Silicon GPUs while staying
+/// off (0.0f) on high-core flat-verify GPUs (>40 cores) and all-cached non-Metal backends.
+inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached) noexcept {
+    if (!all_cached) return 0.55f;
+    if (gpu_cores > 0 && gpu_cores <= 24) return 0.50f;
+    if (gpu_cores > 24 && gpu_cores <= 40) return 0.35f;
+    return 0.0f;
+}
+
+/// Parse STRATA_POLY_DF2_CONF_CUT value:
+/// - null/empty/whitespace, case-insensitive 0/off/false/no, or non-negative float 0 -> 0.0f (off, *valid = true)
+/// - case-insensitive auto/on/true/yes -> -1.0f (auto, *valid = true)
+/// - finite float x in (0, 1] -> x (*valid = true)
+/// - anything else -> 0.0f (*valid = false, fail closed to off)
+inline float parse_df2_conf_cut_env(const char* raw, bool* valid = nullptr) noexcept {
+    auto finish = [&](float v, bool ok) noexcept {
+        if (valid) *valid = ok;
+        return v;
+    };
+    if (!raw) return finish(0.0f, true);
+    auto is_space = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_space(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end_trim = raw;
+    while (*end_trim) ++end_trim;
+    while (end_trim > raw && is_space(static_cast<unsigned char>(end_trim[-1]))) --end_trim;
+    const size_t len = static_cast<size_t>(end_trim - raw);
+    if (len == 0) return finish(0.0f, true);
+
+    if (len >= 64) return finish(0.0f, false);
+    char buf[64];
+    for (size_t i = 0; i < len; ++i) {
+        const char c = raw[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    buf[len] = '\0';
+
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 ||
+        std::strcmp(buf, "false") == 0 || std::strcmp(buf, "no") == 0) {
+        return finish(0.0f, true);
+    }
+    if (std::strcmp(buf, "auto") == 0 || std::strcmp(buf, "on") == 0 ||
+        std::strcmp(buf, "true") == 0 || std::strcmp(buf, "yes") == 0) {
+        return finish(-1.0f, true);
+    }
+    if (buf[0] == '-') return finish(0.0f, false);
+    char* num_end = nullptr;
+    const float x = std::strtof(buf, &num_end);
+    if (num_end == buf || *num_end != '\0' || !std::isfinite(x) || std::signbit(x) || x < 0.0f || x > 1.0f) {
+        return finish(0.0f, false);
+    }
+    return finish(x == 0.0f ? 0.0f : x, true);
+}
 
 /// Drafter family whose cumulative acceptance bin table is queried (Basalt c30aefe1).
 /// MTP and DFlash2 keep separate calibration tables so MTP's conservative RAM-spill tuning never slows DFlash2
@@ -199,8 +272,9 @@ public:
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
-    int choose_block(const float* p, int n, double ask_ms) {
-        n = std::clamp(n, 0, kMaxD);
+    /// Optional `conf_cut > 0` caps candidate depths via `df2_conf_cap(p, n, conf_cut)`.
+    int choose_block(const float* p, int n, double ask_ms, float conf_cut = 0.0f) {
+        n = p ? std::clamp(n, 0, kMaxD) : 0;
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
             if (ask_ms > 0.0) {
@@ -214,11 +288,9 @@ public:
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
-        static const bool force_max = [] {
-            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
-            return v && v[0] == '1';
-        }();
-        if (force_max) return n;
+        if (dcut_force_max()) return n;
+        const int cap = (conf_cut > 0.0f) ? df2_conf_cap(p, n, conf_cut) : n;
+        if (cap <= 0) return 0;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
@@ -255,7 +327,7 @@ public:
         double best_rate = 1.0 / std::max(1e-6, cost_for(1));
         double joint = 1.0;
         double exp_tok = 1.0;
-        for (int k = 1; k <= n; ++k) {
+        for (int k = 1; k <= cap; ++k) {
             const double pk = std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
             joint *= pk;
             exp_tok += joint;
@@ -280,6 +352,8 @@ public:
     }
 
     bool has_ask_ms() const { return fresh(asked_at_) && ask_ms_ > 0.0; }
+    double ask_ms() const { return (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0; }
+    double round_ask_ms() const { return round_ask_ms_; }
 
     /// Estimated verify window cost (ms) for `t` tokens using live measured latencies + `ask_base` draft cost.
     double estimate_window_ms(int t, double ask_base = -1.0) const {
@@ -374,12 +448,31 @@ public:
         return v[0] == '0' ? 0 : 1;
     }
 
+    /// Set default dcut minimum marginal slope (fraction of one_ per extra token) used when
+    /// STRATA_POLY_DCUT_MIN_SLOPE is unset (default 0.16).
+    void set_default_min_slope(double v) noexcept {
+        if (v > 0.0 && v < 0.9) default_min_slope_ = v;
+    }
+
     static bool dcut_enabled() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_DCUT");
             return !v || v[0] != '0';
         }();
         return on;
+    }
+
+    /// Test-only runtime override for dcut_force_max(): -1 = env, 0 = off, 1 = on.
+    static void set_dcut_force_max_for_test(int mode) noexcept { dcut_force_max_override_() = mode; }
+
+    static bool dcut_force_max() {
+        const int ov = dcut_force_max_override_();
+        if (ov >= 0) return ov != 0;
+        static const bool force_max = [] {
+            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            return v && v[0] == '1';
+        }();
+        return force_max;
     }
 
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
@@ -411,6 +504,10 @@ public:
     }
 
 private:
+    static int& dcut_force_max_override_() noexcept {
+        static int mode = -1;
+        return mode;
+    }
     static constexpr int kMaxD = spec::DraftPolicy::kMaxT;
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
@@ -424,14 +521,15 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            static const double min_slope = [] {
+            static const double env_min_slope = [] {
                 const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
                 if (v && *v) {
                     const double x = std::atof(v);
                     if (x > 0.0 && x < 0.9) return x;
                 }
-                return 0.16;
+                return -1.0;
             }();
+            const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
             return std::clamp(slope, min_slope * one_, 0.95 * one_);
         }
         return 0.25 * one_;
@@ -462,6 +560,7 @@ private:
     int asked_ = 0;
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
+    double default_min_slope_ = 0.16;
 };
 
 }  // namespace strata::poly

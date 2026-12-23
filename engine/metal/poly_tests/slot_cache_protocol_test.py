@@ -363,13 +363,14 @@ with EngineSession(["--batch", "2", "--batch-mtp", *extra]) as sess:
         bd = {}
         pf = None
         bcok_n = None
-        while bcok_n is None:
+        while bcok_n is None or 0 not in adm:
             line = sess.next_line()
             f = line.split()
             if f[0] == "T":
                 pf = int(f[1])
             elif f[0] == "BADM":
                 assert f[1] == "0" and f[2] == "1", line
+                assert bcok_n is not None, f"expected BCOK before BADM 0, saw {line}"
                 adm[0] = pf
                 pf = None
             elif f[0] == "BT":

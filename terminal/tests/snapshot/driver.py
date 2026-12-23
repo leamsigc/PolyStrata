@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+from functools import cache
 from pathlib import Path
 from unittest import mock
 
@@ -78,6 +79,8 @@ def drive_launch(world: World, extra: tuple[str, ...] = (), setup_runs: bool | s
     from strata_cli.launch import catalog as C, runner as R
     seen: dict = {}
     cat = C.Catalog(root=world.install, hardware=world.hardware_report())
+    # The Hy4 sources and files are fixed during this simulated launch. Each restart gets a fresh catalog.
+    cat.strata.hy4_visible = cache(cat.strata.hy4_visible)
 
     def ensure_model(self):
         if fresh:

@@ -614,11 +614,13 @@ void Laguna::dense_ffn(Block& B, int il, int n) {
 void Laguna::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const int threads = sum_threads(n_embd_);
+    hip_xn_f16_rows_ = 0;
     kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
     dbg("attn_in", il, xn_, n_embd_);
     attn(B, pos_, n);
     dbg("attn", il, ao_, n_embd_);
 
+    hip_xn_f16_rows_ = 0;
     kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
     dbg("ffn_in", il, xn_, n_embd_);
     if (!L.moe) {

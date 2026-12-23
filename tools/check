@@ -12,6 +12,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
+On GitHub Actions, pytest steps also list slow files, individual tests and retries in the job summary.
 A step that cannot run because a tool is missing (cmake, a compiler, pytest, torch) is "not run" and says which tool;
 it is never reported as a pass.  The exit code is 1 when anything failed or timed out, and 0 otherwise; --strict makes a
 "not run" step exit 2 too.  Nothing here needs a GPU, a model or the real Strata install.
@@ -24,7 +25,9 @@ Backend, model and browser tests are separate commands (see the CI workflows in 
 """
 import argparse
 import glob
+import html
 import json
+import math
 import os
 import re
 import shutil
@@ -53,6 +56,7 @@ class Result:
         self.seconds = 0.0
         self.failures = []     # test ids or the failing command
         self.flaky = []        # test ids that failed initially and passed on serial retry
+        self.retries = 0
         self.skips = {}        # reason -> count
         self.log = ""
 
@@ -272,6 +276,7 @@ def _retry_flaky(ctx, res, rc, ok, log, t0, timeout_total, build_retry_cmd, cwd,
         with open(log, "ab") as lf:
             lf.write(("\n[tools/check: retrying %d failed test(s) serially (attempt %d/%d)]\n"
                       % (len(still_failing), attempt, ctx.retry_flakes)).encode("utf-8"))
+        res.retries = attempt
         rrc, _ = run_cmd(build_retry_cmd(retry_junit), cwd, env, rem, log)
         res.seconds = time.time() - t0
         if rrc is None:
@@ -393,6 +398,81 @@ def step_cmake(ctx):
     return finish(r, rc, False, log)
 
 
+def write_pytest_summary(summary, junit, result, shard):
+    """Rank the initial run only. Parallel workers' test times overlap."""
+    files, tests = {}, []
+    for case in ET.parse(junit).iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
+        try:
+            seconds = float(case.get("time", "0"))
+        except ValueError:
+            continue
+        if not math.isfinite(seconds) or seconds <= 0:
+            continue
+        filename = case.get("file")
+        if filename:
+            files[filename] = files.get(filename, 0) + seconds
+        tests.append((seconds, case.get("classname", "") + "::" + case.get("name", "")))
+
+    def ranking(title, entries, limit):
+        rows = sorted(entries, reverse=True)[:limit]
+        if not rows:
+            return
+        lines.extend(["", "#### " + title, "<pre>"])
+        for seconds, label in rows:
+            label = " ".join(label.split())[:220]
+            lines.append(f"{seconds:8.2f}s  {html.escape(label)}")
+        lines.append("</pre>")
+
+    label = f"{sys.platform} / {result.name}"
+    if shard:
+        label += f" ({shard[0]}/{shard[1]})"
+    lines = [f"### {label} · {result.seconds:.1f}s elapsed · Serial retries {result.retries}",
+             "", "First attempt, including setup and teardown. Times overlap across workers."]
+    ranking("Slowest files by total test time", ((total, name) for name, total in files.items()), 20)
+    ranking("Slowest tests", tests, 30)
+    if result.flaky:
+        lines.extend(["", "#### Passed on retry", "<pre>"])
+        lines.extend(html.escape(" ".join(name.split())[:220]) for name in result.flaky)
+        lines.append("</pre>")
+    with open(summary, "a", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n\n")
+
+
+# Rough weights from the December 23 M4 py-tests JUnit totals, in units of
+# about three seconds (the mean of the remaining files). Discount the removed
+# runtime waits and omit the slow launcher tests skipped on Windows. Refresh
+# from the Actions slow-file summaries. Never use a runner-local timing cache:
+# the two jobs must agree on the partition, including on a single-job retry.
+PY_TEST_WEIGHTS = {
+    "test_update_with_model.py": 109,
+    "test_launch_tui_walk.py": 85,
+    "test_launch_tui.py": 78,
+    "test_tuiqa_wizard.py": 77,
+    "test_updater.py": 63,
+    "test_runtime.py": 43,
+    "test_tui_stress_screens.py": 31,
+    "test_tui_0217.py": 31,
+    "test_lifecycle_matrix.py": 29,
+    "test_engine_library.py": 25,
+    "test_fix_tui_0216.py": 22,
+    "test_fix2_tui_0216.py": 20,
+}
+
+
+def balance_test_files(files, weights):
+    """Place the longest files first, breaking ties by path and then shard."""
+    shards = ([], [])
+    totals = [0, 0]
+    costs = {f: weights.get(os.path.normpath(f), 1) for f in files}
+    for filename in sorted(files, key=lambda f: (-costs[f], f)):
+        index = 0 if totals[0] <= totals[1] else 1
+        shards[index].append(filename)
+        totals[index] += costs[filename]
+    return shards
+
+
 def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
     def run(ctx):
         r = Result(name)
@@ -406,7 +486,8 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if not paths:
             r.reason = "no test files found for " + " ".join(targets)
             return r
-        if ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
+        balanced = name == "py-tests" and ctx.shard and ctx.shard[1] == 2
+        if ctx.shard:
             i, n = ctx.shard
             files = []
             for pth in paths:
@@ -417,7 +498,12 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
                     files.append(pth)
             skip_dirs = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
             files = sorted({f for f in files if not any(os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
-            paths = files[i - 1::n]
+            if balanced:
+                weights = {os.path.join(TERMINAL, "tests", "terminal", f): cost
+                           for f, cost in PY_TEST_WEIGHTS.items()}
+                paths = balance_test_files(files, weights)[i - 1]
+            else:
+                paths = files[i - 1::n]
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
                 return r
@@ -430,6 +516,9 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if dist == "loadfile" and all(os.path.isfile(p) for p in paths):
             workers = min(workers, len(paths))
         xdist = ["-n", str(workers), "--dist", dist] if workers > 1 and have_module("xdist") else []
+        if balanced and xdist and is_ci(env):
+            # CI pins xdist 3.8. Keep the cost order instead of sorting by test count.
+            xdist.append("--no-loadscope-reorder")
         allow_retry = ctx.retry_flakes > 0 and env.get("STRATA_SNAPSHOT_UPDATE") != "1"
         if allow_retry:
             cache_dir = ctx.scratch.path(name + ".pytest_cache")
@@ -439,7 +528,10 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         else:
             cache_dir_opt = None
             cache_args = ["-p", "no:cacheprovider"]
-        cmd = [sys.executable, "-m", "pytest", "-q", *cache_args, "-o", "junit_family=xunit2",
+        # xunit1 retains the file attribute. Only the parent writes the Actions summary.
+        summary = env.pop("GITHUB_STEP_SUMMARY", None)
+        family = "xunit1" if summary else "xunit2"
+        cmd = [sys.executable, "-m", "pytest", "-q", *cache_args, "-o", "junit_family=" + family,
                "--junitxml=" + junit, "--maxfail=1000000", *xdist, *extra, *paths]
         try:
             os.remove(junit)
@@ -469,6 +561,11 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
                             "--junitxml=" + rj, "--maxfail=1000000", *extra, *paths],
                 cwd or ROOT, env, name, retryable_rc=1,
             )
+        if summary and ok:
+            try:
+                write_pytest_summary(summary, junit, r, ctx.shard)
+            except (OSError, ET.ParseError) as exc:
+                print("Could not write pytest timings: %s" % exc, file=sys.stderr)
         return finish(r, rc, timed_out, log)
     return run
 
@@ -562,7 +659,7 @@ def main(argv=None):
     ap.add_argument("--json", help="also write the result to this file")
     ap.add_argument("--strict", action="store_true", help="exit 2 when a step could not run")
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
-    ap.add_argument("--shard", help="I/N: run every N-th test file of the Python steps (e.g. 1/4), for a machine with short job limits")
+    ap.add_argument("--shard", help="I/N: split Python steps by file (two-way py-tests balances slow files, otherwise every N-th file)")
     ap.add_argument("--jobs", type=int, default=None, help="build/test parallelism (1 runs pytest in a single process)")
     ap.add_argument("--retry-flakes", type=int, default=0,
                     help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)")

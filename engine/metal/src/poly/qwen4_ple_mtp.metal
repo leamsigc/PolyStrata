@@ -262,19 +262,19 @@ kernel void q4_mtp_pick(constant PleMtpArgs& a [[buffer(0)]],
     const uint groups = (nt + 31u) / 32u;
 
     float m = -INFINITY;
-    for (int i = int(tid); i < nv; i += int(nt)) m = max(m, x[i]);
+    for (int i = int(tid); i < nv; i += int(nt)) m = fmax(m, x[i]);
     m = simd_max(m);
     if (!lane) tm[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     m = tm[0];
-    for (uint g = 1u; g < groups; ++g) m = max(m, tm[g]);
+    for (uint g = 1u; g < groups; ++g) m = fmax(m, tm[g]);
 
     float sum = 0.0f;
     int at = nv;
     for (int i = int(tid); i < nv; i += int(nt)) {
         const float v = x[i];
         if (v == m) at = min(at, i);
-        if (v > m - 20.0f) sum += exp(v - m);
+        if (v - m > -20.0f) sum += exp(v - m);
     }
     sum = simd_sum(sum);
     at = simd_min(at);
@@ -293,7 +293,7 @@ kernel void q4_mtp_pick(constant PleMtpArgs& a [[buffer(0)]],
     }
     const int idx = at < nv ? at : 0;
     const int tok = vmap ? vmap[idx] : idx;
-    const float prob = 1.0f / sum;
+    const float prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
     if (tok_next) tok_next[0] = tok;
     if (blk_out) {
         reinterpret_cast<device int*>(blk_out)[0] = tok;

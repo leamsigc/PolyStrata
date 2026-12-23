@@ -28,7 +28,6 @@ BACKENDS = {
     "qwen4exp": "qwen4exp",
     "glm5-next": "glm5-next", "glm5next": "glm5-next",
     "qwen35moe": "qwen35moe",
-    "qwen35": "qwen35",
     "clover_moe": "clover_moe",
     "gemma4": "gemma4",
     "deepseek4": "deepseek4",
@@ -38,8 +37,6 @@ BACKENDS = {
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
-    "spark2_5": "spark2_5",
-    "nanbeige": "nanbeige",
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")

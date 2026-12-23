@@ -40,7 +40,7 @@ void launch(const char* name, const Args& input, void* stream, gpu::metal::Grid 
     }
     static const std::string source = metal_detail::read_source(STRATA_POLY_BASIC_SOURCE);
     std::string error;
-    auto* pipeline = gpu::metal::pipeline("poly_basic", source.c_str(), name, error);
+    auto* pipeline = strata::poly::metal_detail::pipeline("poly_basic", source.c_str(), name, error);
     if (!pipeline) throw std::runtime_error(error);
     if constexpr (std::is_same_v<Args, BasicArgs>) if (!resources.complete) resources = {args.p,4,true};
     auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipeline, &args, sizeof(args), groups,
@@ -368,6 +368,7 @@ static void activation(const float* gate, const float* up, float* out, int n, in
 void swiglu_clamp(const float* g,const float* u,float* o,int n,float limit,void* s) { activation(g,u,o,n,1,limit,5,s); }
 bool swiglu_clamp_half(const float* g,const float* u,void* out_h,int n,float limit,void* s) {
     if (n <= 0) return true;
+    metal_detail::dense_i8_clear_prequant_for_x(out_h);
     activation(g,u,static_cast<float*>(out_h),n,1,limit,15,s);
     return true;
 }
@@ -413,6 +414,7 @@ void swiglu_clamp_rows(const float* gu,float* o,int n,int rows,float limit,void*
 bool swiglu_clamp_half_rows(const float* gu,void* out_h,int n,int rows,float limit,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
+    metal_detail::dense_i8_clear_prequant_for_x(out_h);
     if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,15,limit,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,limit,15,s);
     return true;
@@ -424,6 +426,7 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
     if (!gate || !up || !out_h) throw std::invalid_argument("geglu_half: null pointer");
     if (uint64_t(n) > uint64_t(std::numeric_limits<uint32_t>::max()) - 255ULL)
         throw std::invalid_argument("geglu_half: count overflow");
+    dense_i8_clear_prequant_for_x(out_h);
     BasicArgs a{{gate, up, out_h, nullptr}};
     a.n = 1;
     a.count = uint64_t(n);
@@ -438,6 +441,7 @@ void geglu_rows(const float* gu,float* o,int n,int rows,void* s,const ExpertScal
 bool geglu_half_rows(const float* gu,void* out_h,int n,int rows,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
+    metal_detail::dense_i8_clear_prequant_for_x(out_h);
     if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,16,0,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,0,16,s);
     return true;

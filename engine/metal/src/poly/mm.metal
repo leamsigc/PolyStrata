@@ -197,6 +197,10 @@ struct GemmI8Args {
     device void* p[5];   // x_i8, w_i8, x_scales, w_scales, y_f32
     int m, n, k, pad;
 };
+struct GemmI8SplitKArgs {
+    device void* p[6];   // x_i8, w_i8, x_scales, w_scales, y_f32, part_i32
+    int m, n, k, sk;
+};
 
 template<typename Block, int QK, void Deq(device const Block*, short, thread float4x4&)>
 kernel void poly_dq_i8_k256(constant DqI8Args& a [[buffer(0)]],
@@ -239,7 +243,8 @@ kernel void poly_dq_i8_row(constant DqI8Args& a [[buffer(0)]],
                            uint3 tg [[threadgroup_position_in_grid]],
                            ushort tid [[thread_index_in_threadgroup]],
                            ushort sg [[simdgroup_index_in_threadgroup]],
-                           ushort lane [[thread_index_in_simdgroup]]) {
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort nsg [[simdgroups_per_threadgroup]]) {
     const ulong row = ulong(tg.x);
     if (row >= ulong(a.no)) return;
     threadgroup float s_max[8];
@@ -263,7 +268,7 @@ kernel void poly_dq_i8_row(constant DqI8Args& a [[buffer(0)]],
         if (lane == 0u) s_max[sg] = amax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float m = (lane < 8u) ? s_max[lane] : 0.0f;
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
             m = simd_max(m);
             if (lane == 0u) s_max[0] = m;
         }
@@ -297,7 +302,7 @@ kernel void poly_dq_i8_row(constant DqI8Args& a [[buffer(0)]],
     if (lane == 0u) s_max[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float m = (lane < 8u) ? s_max[lane] : 0.0f;
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
         m = simd_max(m);
         if (lane == 0u) s_max[0] = m;
     }
@@ -330,7 +335,8 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
                                 uint3 tg [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
-                                ushort lane [[thread_index_in_simdgroup]]) {
+                                ushort lane [[thread_index_in_simdgroup]],
+                                ushort nsg [[simdgroups_per_threadgroup]]) {
     const ulong row = ulong(tg.x);
     if (row >= ulong(a.no)) return;
     threadgroup float s_max[8];
@@ -364,7 +370,7 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
         if (lane == 0u) s_max[sg] = amax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float m = (lane < 8u) ? s_max[lane] : 0.0f;
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
             m = simd_max(m);
             if (lane == 0u) s_max[0] = m;
         }
@@ -413,7 +419,7 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
         if (lane == 0u) s_max[sg] = amax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float m = (lane < 8u) ? s_max[lane] : 0.0f;
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
             m = simd_max(m);
             if (lane == 0u) s_max[0] = m;
         }
@@ -460,7 +466,7 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
     if (lane == 0u) s_max[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float m = (lane < 8u) ? s_max[lane] : 0.0f;
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
         m = simd_max(m);
         if (lane == 0u) s_max[0] = m;
     }
@@ -493,6 +499,183 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
                        q8_rescale_pack4(c2, sc), q8_rescale_pack4(c3, sc));
         dst[1] = uint4(q8_rescale_pack4(c4, sc), q8_rescale_pack4(c5, sc),
                        q8_rescale_pack4(c6, sc), q8_rescale_pack4(c7, sc));
+    }
+}
+
+kernel void poly_dq_i8_k256_q8_0_k8(constant DqI8Args& a [[buffer(0)]],
+                                    uint3 tg [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ngrp = uint(a.ni >> 8);
+    const ulong gid = ulong(tg.x) * 16ul + ulong(tid >> 4);
+    if (gid >= ulong(a.no) * ulong(ngrp)) return;
+    const uint sub = uint(tid & 15u);
+    const uint p = sub >> 2u;
+    const uint q = sub & 3u;
+    const ulong row = gid / ulong(ngrp);
+    const uint g = uint(gid % ulong(ngrp));
+    device const uint4* tile = reinterpret_cast<device const uint4*>(
+        static_cast<device const uchar*>(a.p[0]) + row * a.row_bytes + ulong(g) * 272ul);
+    const uint4 u = tile[sub];
+    const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+    float d0 = float(dp.x);
+    float d1 = float(dp.y);
+    if (!isfinite(d0)) d0 = 0.0f;
+    if (!isfinite(d1)) d1 = 0.0f;
+    const char4 c0 = as_type<char4>(u.x);
+    const char4 c1 = as_type<char4>(u.y);
+    const char4 c2 = as_type<char4>(u.z);
+    const char4 c3 = as_type<char4>(u.w);
+    const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+    const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+    const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+    const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+    float amax = max(fabs(d0) * float(qm0), fabs(d1) * float(qm1));
+    amax = max(amax, simd_shuffle_xor(amax, 8u));
+    amax = max(amax, simd_shuffle_xor(amax, 4u));
+    amax = max(amax, simd_shuffle_xor(amax, 2u));
+    amax = max(amax, simd_shuffle_xor(amax, 1u));
+    const float scale = amax * (1.0f / 127.0f);
+    if (sub == 0u) static_cast<device float*>(a.p[2])[gid] = scale;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    float sc0 = d0 * inv;
+    float sc1 = d1 * inv;
+    if (!isfinite(sc0)) sc0 = 0.0f;
+    if (!isfinite(sc1)) sc1 = 0.0f;
+    device uchar* dst = reinterpret_cast<device uchar*>(static_cast<device int8_t*>(a.p[1]) + gid * 256ul)
+                      + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+    *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+    *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+    *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+    *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
+}
+
+kernel void poly_dq_i8_row_q8_0_k8(constant DqI8Args& a [[buffer(0)]],
+                                   uint3 tg [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]],
+                                   ushort nsg [[simdgroups_per_threadgroup]]) {
+    const ulong row = ulong(tg.x);
+    if (row >= ulong(a.no)) return;
+    threadgroup float s_max[8];
+    device const uchar* w_row = static_cast<device const uchar*>(a.p[0]) + row * a.row_bytes;
+    device uchar* dst_row = reinterpret_cast<device uchar*>(static_cast<device int8_t*>(a.p[1]) + row * ulong(a.ni));
+    const uint total_words = uint(a.ni >> 4);
+    const uint stride = uint(nsg) * 32u;
+    if (total_words <= stride) {
+        float d0 = 0.0f, d1 = 0.0f;
+        char4 c0 = char4(0), c1 = char4(0), c2 = char4(0), c3 = char4(0);
+        uint sb = 0u, p = 0u, q = 0u;
+        float amax = 0.0f;
+        if (uint(tid) < total_words) {
+            sb = uint(tid) >> 4u;
+            const uint word = uint(tid) & 15u;
+            p = word >> 2u;
+            q = word & 3u;
+            device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+            const uint4 u = tile[word];
+            const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+            d0 = float(dp.x);
+            d1 = float(dp.y);
+            if (!isfinite(d0)) d0 = 0.0f;
+            if (!isfinite(d1)) d1 = 0.0f;
+            c0 = as_type<char4>(u.x);
+            c1 = as_type<char4>(u.y);
+            c2 = as_type<char4>(u.z);
+            c3 = as_type<char4>(u.w);
+            const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+            const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+            const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+            const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+            amax = max(fabs(d0) * float(qm0), fabs(d1) * float(qm1));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
+            m = simd_max(m);
+            if (lane == 0u) s_max[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = s_max[0];
+        if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+        float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+        if (uint(tid) < total_words) {
+            float sc0 = d0 * inv;
+            float sc1 = d1 * inv;
+            if (!isfinite(sc0)) sc0 = 0.0f;
+            if (!isfinite(sc1)) sc1 = 0.0f;
+            device uchar* dst = dst_row + (ulong(sb) << 8) + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+            *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+            *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+            *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+            *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
+        }
+        return;
+    }
+    float amax = 0.0f;
+    for (uint i = uint(tid); i < total_words; i += stride) {
+        const uint sb = i >> 4u;
+        const uint word = i & 15u;
+        const uint p = word >> 2u;
+        device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+        const uint4 u = tile[word];
+        const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+        float d0 = float(dp.x);
+        float d1 = float(dp.y);
+        if (!isfinite(d0)) d0 = 0.0f;
+        if (!isfinite(d1)) d1 = 0.0f;
+        const char4 c0 = as_type<char4>(u.x);
+        const char4 c1 = as_type<char4>(u.y);
+        const char4 c2 = as_type<char4>(u.z);
+        const char4 c3 = as_type<char4>(u.w);
+        const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+        const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+        const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+        const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+        amax = max(amax, max(fabs(d0) * float(qm0), fabs(d1) * float(qm1)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
+        m = simd_max(m);
+        if (lane == 0u) s_max[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = s_max[0];
+    if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+    float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    for (uint i = uint(tid); i < total_words; i += stride) {
+        const uint sb = i >> 4u;
+        const uint word = i & 15u;
+        const uint p = word >> 2u;
+        const uint q = word & 3u;
+        device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+        const uint4 u = tile[word];
+        const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+        float d0 = float(dp.x);
+        float d1 = float(dp.y);
+        if (!isfinite(d0)) d0 = 0.0f;
+        if (!isfinite(d1)) d1 = 0.0f;
+        float sc0 = d0 * inv;
+        float sc1 = d1 * inv;
+        if (!isfinite(sc0)) sc0 = 0.0f;
+        if (!isfinite(sc1)) sc1 = 0.0f;
+        const char4 c0 = as_type<char4>(u.x);
+        const char4 c1 = as_type<char4>(u.y);
+        const char4 c2 = as_type<char4>(u.z);
+        const char4 c3 = as_type<char4>(u.w);
+        device uchar* dst = dst_row + (ulong(sb) << 8) + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+        *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+        *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+        *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+        *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
     }
 }
 
@@ -534,7 +717,8 @@ kernel void poly_half_to_i8_row(constant HalfToI8Args& a [[buffer(0)]],
                                 uint3 tg [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
-                                ushort lane [[thread_index_in_simdgroup]]) {
+                                ushort lane [[thread_index_in_simdgroup]],
+                                ushort nsg [[simdgroups_per_threadgroup]]) {
     const ulong row = ulong(tg.x);
     if (row >= ulong(a.rows)) return;
     threadgroup float s_max[8];
@@ -568,7 +752,7 @@ kernel void poly_half_to_i8_row(constant HalfToI8Args& a [[buffer(0)]],
         if (lane == 0u) s_max[sg] = amax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float m = (lane < 8u) ? s_max[lane] : 0.0f;
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
             m = simd_max(m);
             if (lane == 0u) s_max[0] = m;
         }
@@ -613,7 +797,7 @@ kernel void poly_half_to_i8_row(constant HalfToI8Args& a [[buffer(0)]],
     if (lane == 0u) s_max[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float m = (lane < 8u) ? s_max[lane] : 0.0f;
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
         m = simd_max(m);
         if (lane == 0u) s_max[0] = m;
     }
@@ -833,12 +1017,73 @@ kernel void poly_gemm_i8_row(constant GemmI8Args& a [[buffer(0)]],
     }
 }
 
+template<int TM, int TN, int SG>
+kernel void poly_gemm_i8_row_splitk(constant GemmI8SplitKArgs& a [[buffer(0)]],
+                                    uint3 tg [[threadgroup_position_in_grid]]) {
+    const int r0 = int(tg.y) * TM;
+    const int f0 = int(tg.x) * TN;
+    const int sp = int(tg.z);
+    if (r0 >= a.m || f0 >= a.n || sp >= a.sk) return;
+    const int total_blocks = a.k >> 8;
+    const int k_begin = ((total_blocks * sp) / a.sk) << 8;
+    const int k_end = ((total_blocks * (sp + 1)) / a.sk) << 8;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.p[0]), dextents<int32_t, 2>(a.k, a.m));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device int8_t*>(a.p[1]), dextents<int32_t, 2>(a.k, a.n));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, 256, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA0 = tA.slice(0, r0);
+    auto mB0 = tB.slice(0, f0);
+    auto ci = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB0)>, int32_t>();
+    for (uint16_t i = 0; i < ci.get_capacity(); ++i) {
+        if (ci.is_valid_element(i)) ci[i] = 0;
+    }
+    for (int k0 = k_begin; k0 < k_end; k0 += 256) {
+        auto mA = tA.slice(k0, r0);
+        auto mB = tB.slice(k0, f0);
+        op.run(mA, mB, ci);
+    }
+    device int32_t* part = static_cast<device int32_t*>(a.p[5]) + ulong(sp) * ulong(a.m) * ulong(a.n);
+    for (uint16_t i = 0; i < ci.get_capacity(); ++i) {
+        if (ci.is_valid_element(i)) {
+            const auto ix = ci.get_multidimensional_index(i);
+            const int r = r0 + int(ix[1]);
+            const int f = f0 + int(ix[0]);
+            if (r < a.m && f < a.n) part[ulong(r) * ulong(a.n) + ulong(f)] = ci[i];
+        }
+    }
+}
+
+kernel void poly_gemm_i8_splitk_reduce(constant GemmI8SplitKArgs& a [[buffer(0)]],
+                                       uint3 tg [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]]) {
+    const int f = int(tg.x) * 64 + int(tid & 63u);
+    const int r = int(tg.y) * 4 + int(tid >> 6u);
+    if (r >= a.m || f >= a.n) return;
+    const ulong off = ulong(r) * ulong(a.n) + ulong(f);
+    const ulong plane = ulong(a.m) * ulong(a.n);
+    device const int32_t* part = static_cast<device const int32_t*>(a.p[5]);
+    int32_t acc = 0;
+    for (int sp = 0; sp < a.sk; ++sp) {
+        acc += part[ulong(sp) * plane + off];
+    }
+    device const float* As = static_cast<device const float*>(a.p[2]);
+    device const float* Bs = static_cast<device const float*>(a.p[3]);
+    static_cast<device float*>(a.p[4])[off] = float(acc) * (As[r] * Bs[f]);
+}
+
 template [[host_name("poly_gemm_i8_k256_64_64")]] kernel decltype(poly_gemm_i8_k256<2, 2>) poly_gemm_i8_k256<2, 2>;
 template [[host_name("poly_gemm_i8_k256_128_32")]] kernel decltype(poly_gemm_i8_k256<4, 1>) poly_gemm_i8_k256<4, 1>;
 template [[host_name("poly_gemm_i8_k256_32_128")]] kernel decltype(poly_gemm_i8_k256<1, 4>) poly_gemm_i8_k256<1, 4>;
 template [[host_name("poly_gemm_i8_row_64_32_4")]] kernel decltype(poly_gemm_i8_row<64, 32, 4>) poly_gemm_i8_row<64, 32, 4>;
 template [[host_name("poly_gemm_i8_row_64_64_4")]] kernel decltype(poly_gemm_i8_row<64, 64, 4>) poly_gemm_i8_row<64, 64, 4>;
 template [[host_name("poly_gemm_i8_row_128_64_4")]] kernel decltype(poly_gemm_i8_row<128, 64, 4>) poly_gemm_i8_row<128, 64, 4>;
+template [[host_name("poly_gemm_i8_row_splitk_64_64_4")]] kernel decltype(poly_gemm_i8_row_splitk<64, 64, 4>) poly_gemm_i8_row_splitk<64, 64, 4>;
+template [[host_name("poly_gemm_i8_row_splitk_128_64_4")]] kernel decltype(poly_gemm_i8_row_splitk<128, 64, 4>) poly_gemm_i8_row_splitk<128, 64, 4>;
 
 // poly_mm_<type>_<TM>_<TN>_<TK>_<SG>: TM rows of a matrix, TN outputs, TK values a step, SG SIMD groups.  Every type
 // has the default tile (64,64,64,4), its 32-row forms (32,64,64,4 and low-register 32,64,64,2), and smaller TK=32 /

@@ -266,7 +266,8 @@ struct Float2 {   // CUDA's float2 in the scratch: the rows' max and sum of a sc
 
 size_t q4_head2_bytes(int64_t n_rows) { return (size_t) n_rows * (kH2RowCodes + 2 * kH2RowScales); }
 
-size_t q4_head2_scratch_bytes(int64_t n_rows) {
+size_t q4_head2_scratch_bytes(int64_t n_rows, int max_rows) {
+    (void) max_rows;  // SYCL q4_head2_pick_batch runs sequentially on an in-order queue, reusing 1 row of scratch.
     const size_t nb = (size_t) ((n_rows + kH2BlockRows - 1) / kH2BlockRows);
     return nb * kH2Keep * (sizeof(float) + sizeof(int32_t)) + nb * sizeof(Float2) + 64;
 }
@@ -500,6 +501,17 @@ void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64
             }
         });
     });
+}
+
+
+void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, int n_batch,
+                         void* scratch, Likeliest* out, void* stream) {
+    if (n_batch <= 0) return;
+    // q(stream) is an in-order queue (runtime.cpp: dpct::get_in_order_queue() / sycl::property::queue::in_order()),
+    // so sequential row launches safely reuse `scratch`.
+    for (int r = 0; r < n_batch; ++r) {
+        q4_head2_pick(copy, head_q6k, x + (size_t) r * kH2In, n_rows, scratch, out + r, stream);
+    }
 }
 
 
